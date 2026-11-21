@@ -33,9 +33,11 @@ Data provider: 內政部 (Ministry of the Interior, Taiwan).
 Misstype keeps only the names (no codes, coordinates or other fields),
 removes names already in its dictionary, adds the stem of a road or village
 name when it is two or more characters (裕農路 → 裕農, 翠屏里 → 翠屏), and
-adds a Bopomofo reading built from each character's best-scored dictionary
-reading. Readings of characters with several pronunciations have not been
-reviewed and may be wrong. The file is offered under the same Open
+adds Bopomofo readings built from each character's dictionary readings:
+every reading within 2 of the character's best score, one row per
+combination, at most 4 per name (so 中和 is reachable as ㄏㄜˊ although the
+dictionary ranks 和 ㄏㄢˋ first). The readings are not hand-reviewed; a name
+whose true reading is a rare one may still be missing it. The file is offered under the same Open
 Government Data License with the attribution above; Misstype's MIT licence
 covers its code only.
 

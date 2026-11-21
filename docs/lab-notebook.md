@@ -1731,3 +1731,12 @@ where the context matches: in the session replay goldens a random fuzz pick
 (很玩才睡) then turns a later 很晚 into 很玩, and 寫城市 into 些城市. Too
 small a gain for a behavior change; `global` stays. The synthetic corpus
 has few multi-character picks, so this needs real typing to decide.
+
+Follow-up (same day): place-name readings. `place_names.py build` took each
+character's best-scored reading, which is wrong where the dictionary ranks a
+colloquial reading first (和 ㄏㄢˋ, so 中和 was ㄓㄨㄥ-ㄏㄢˋ). It now emits one
+row per combination of readings within 2 of each character's best score (at
+most 4 per name): 33,802 names, 42,617 rows. The word model sees text only,
+so it needs no retraining. cv-legacy 81.0 -> 81.1 % toned (可分為中和線
+fixed, nothing broken), toneless unchanged; typing sets identical; external_v1
+one sentence needs one more key (a list one row longer).

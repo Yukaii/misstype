@@ -87,9 +87,10 @@ Last reviewed: 2026-11-26 (latest release v0.6.0, 2026-11-21).
   personal learning and late correction from the kept raw keys.
   Done (2026-11-21): picks keep the text before them, the word model reads
   Chinese after English, place names, learning measured with the model
-  (bonuses unchanged). **Open, in order:** learning multi-character words
-  in context, settling a mid-typing re-split, a reading review of
-  polyphone place names, casual Taiwanese vocabulary.
+  (bonuses unchanged), multi-character words in context (measured, no
+  gain on synthetic typing, not adopted), place names under every common
+  reading. **Open, in order:** calibrate personas from the opt-in key
+  trace, settling a mid-typing re-split, casual Taiwanese vocabulary.
 - **Touch** (`core-zig/src/touch.zig`, `misstype-dev --touch`): on the real
   lexicon coordinate-aware decoding beats keyboard repair by 20–50 pp at
   jitter 0.10–0.12 without touching exact input (`tools/noise.py`,

@@ -18,12 +18,14 @@
   },
   "build": [
     "python3 tools/place_names.py fetch",
-    "python3 tools/place_names.py build --lexicon <shipping lexicon.tsv> --lexicon Resources/local_phrases.tsv --out .cache/gov/places.tsv",
+    "python3 tools/place_names.py build --lexicon <shipping lexicon.tsv> --lexicon Resources/local_phrases.tsv --reading-margin 2 --max-readings 4 --out .cache/gov/places.tsv",
     "Resources/place_names.tsv = a header plus columns 1-3 of .cache/gov/places.tsv"
   ],
   "output": {
-    ".cache/gov/places.tsv": "5e1d87cc5ce468bacc81933bc7263b2b89ab2344080a34c8f68647dee6d7fbef",
-    "Resources/place_names.tsv": "ae8a30bcae1b83f8554cda9af3f61cff34d6b27c0ed50bc26825fcd8bf68ec1b"
+    ".cache/gov/places.tsv": "5752d5316a07076812cc7231eb1fa6a0bfbf0b330ba586626ee57b3c7c251d51",
+    "Resources/place_names.tsv": "f760a4defd0c0bb7e5a940f17b6d0ef6de278309c90041f24cbe37abde581a3a"
   },
-  "rows": 33802
+  "rows": 42617,
+  "names": 33802,
+  "note": "word_model.bin was trained with the single-reading build (same 33,802 names; the model sees text only, so readings do not affect it)"
 }
