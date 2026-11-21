@@ -73,7 +73,8 @@ Last reviewed: 2026-11-26 (latest release v0.6.0, 2026-11-21).
   unreachable through pick semantics (a pick re-decodes text the typist had
   accepted); after the pick fixes one case remains (settling a
   mid-typing re-split). Typist personas are still
-  uncalibrated because the key trace stopped on 2026-10-09.
+  uncalibrated; an opt-in local key trace (Settings > Learning, keycodes
+  only, 2026-11-21) collects the data for `tools/keylog_calibrate.py`.
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /

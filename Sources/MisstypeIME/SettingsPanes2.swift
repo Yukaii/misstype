@@ -92,6 +92,19 @@ final class LearningPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         clearSlips.contentTintColor = .systemRed
         slipRows.append(block(content: UI.hstack([clearSlips, NSView()])))
         group(L("Learned typing slips"), rows: slipRows)
+
+        // Key trace (opt-in, for calibrating the typing simulations).
+        let reveal = UI.button(L("Show in Finder")) {
+            let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+            let file = url.appendingPathComponent("MisstypeIME-keys.log")
+            NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: file.path) ? file : url])
+        }
+        group(rows: [
+            row(L("Record key codes for calibration (experimental)"),
+                detail: L("Writes which keys you press, with Shift and mode state, to a log on this Mac so typing simulations can be calibrated against real typing. Never records characters or text, and never uploads anything; share the file only if you choose to."),
+                control: switchControl(key: KeyTrace.defaultsKey)),
+            block(content: UI.hstack([reveal, NSView()])),
+        ])
     }
 
     override func paneWillShow() {

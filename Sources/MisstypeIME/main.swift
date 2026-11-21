@@ -182,6 +182,10 @@ final class MisstypeInputController: IMKInputController {
         activeController = self
         UpdateController.noteKey(composing: !rendered.preedit.isEmpty)
         let keyCode = Int(event.keyCode)
+        if phase == .press {
+            KeyTrace.record(keyCode: keyCode, flags: event.modifierFlags, english: Runtime.zigEngine.isEnglish,
+                            latin: session.latinActive, composing: !rendered.preedit.isEmpty)
+        }
         let result = session.handle(KeyEvent(MacKeyCode.key(keyCode), phase: phase,
                                              modifiers: Self.modifiers(event.modifierFlags),
                                              text: phase == .press ? event.characters : nil,

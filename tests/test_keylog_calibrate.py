@@ -58,6 +58,12 @@ class KeylogCalibrateTest(unittest.TestCase):
         lines = [line.replace(" en=0 latin=0", "") for line in log("su3!")]
         self.assertEqual(kc.calibrate(lines)["syllables"], 1)
 
+    def test_keytrace_format(self):
+        # The line Sources/MisstypeIME/KeyTrace.swift writes (no trailing fields).
+        lines = [line.split(' sel=')[0] for line in log("su3cl3!")]
+        self.assertEqual(lines[0], f"1760000000.000 key={CODE['s']} flags=0 en=0 latin=0 comp=0")
+        self.assertEqual(kc.calibrate(lines)["syllables"], 2)
+
     def test_picks_counted(self):
         self.assertEqual(kc.calibrate(log("su3__!"))["picks_per_composition"], 2.0)
 

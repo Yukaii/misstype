@@ -149,3 +149,5 @@
 "Copied the theme text." = "テーマをコピーしました。";
 "Pasted the theme." = "テーマをペーストしました。";
 "The clipboard does not hold a theme: four hex colors, or two such lists separated by |." = "クリップボードにテーマがありません。16 進カラー 4 つ、または | で区切った 2 組が必要です。";
+"Record key codes for calibration (experimental)" = "キーコードを記録して較正に使う（実験的）";
+"Writes which keys you press, with Shift and mode state, to a log on this Mac so typing simulations can be calibrated against real typing. Never records characters or text, and never uploads anything; share the file only if you choose to." = "押したキー（Shift とモードの状態を含む）をこの Mac 上のログに書き込み、実際の入力でタイピングシミュレーションを較正します。文字やテキストは記録せず、アップロードもしません。共有するかどうかはあなたが決めます。";
