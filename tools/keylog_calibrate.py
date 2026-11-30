@@ -2,9 +2,12 @@
 
 Question: tools/typing_eval.py's personas (error rate, how often an error is
 noticed, tone habit, error-type mix) are assumptions. What do real key logs
-say? This reads the macOS IME debug log's key trace (`key=<macOS keycode>
-flags= [en= latin=] comp= ...`, written until 2026-10-09; see
-docs/development.md) and reports what can be measured from keys alone:
+say? This reads a macOS key trace (`key=<macOS keycode> flags= [en= latin=]
+comp= ...`): the opt-in trace from Settings > Learning > "Record key codes
+for calibration" (Sources/MisstypeIME/KeyTrace.swift, since 2026-11-21;
+~/Library/Containers/org.misstype.inputmethod.Misstype/Data/Library/Logs/
+MisstypeIME-keys.log, copied out by the user), or the old debug log's lines
+(written until 2026-10-09). It reports what can be measured from keys alone:
 
   - keystrokes in Zhuyin mode, syllables (slot-order segmentation), and the
     share of syllables closed by a tone key (Space counts as first tone)
@@ -21,7 +24,7 @@ The log and every output are personal data: keep them under .cache/ and
 never commit them. The test fixture is synthetic.
 
 Usage:
-  python3 tools/keylog_calibrate.py .cache/keylog/MisstypeIME-debug.log
+  python3 tools/keylog_calibrate.py .cache/keylog/MisstypeIME-keys.log
   python3 tools/keylog_calibrate.py LOG --json .cache/keylog/calibration.json
 """
 
@@ -213,7 +216,7 @@ def main() -> int:
         lines += path.read_text(encoding="utf-8", errors="replace").splitlines()
     result = calibrate(lines)
     if result["keys"] == 0:
-        print("no Zhuyin key events found (key logging stopped on 2026-10-09)", file=sys.stderr)
+        print("no Zhuyin key events found (turn on Settings > Learning > Record key codes for calibration)", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=1))
     if args.json:

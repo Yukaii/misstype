@@ -1705,3 +1705,38 @@ Not measured: real typing (the personas are uncalibrated). Open: learning
 multi-character words in context (only single characters learn a
 previous-word context today), which would generalize where global word
 bonuses leak.
+
+## Context learning for multi-character words (2026-11-21)
+
+Question: a picked word of two or more syllables is learned globally, while
+single characters learn after the word before them. Does learning longer
+words in context (the existing `previous|reading` rules, no file format
+change) help? `user_lexicon.context_words` (developer switch
+`MISSTYPE_CONTEXT_WORDS`): `global` (shipped), `both` (global plus a rule
+after the previous word), `context` (rule only; global when no word precedes
+it in the run). `typing_eval.py --learning` on clean, clean-toneless,
+toneless and partial-tones, picks per 100 characters summed over first,
+repeat and transfer passes:
+
+| mode | with word model | without |
+|---|---|---|
+| global | 14.74 | 25.72 |
+| both | 14.62 | 25.60 |
+| context | 14.68 | 26.12 |
+
+`context` alone loses generalization without the model (transfer improves 2-3
+sentences per persona instead of 8-11). `both` wins 0.12 only through
+repeats; its transfer pass is identical. It is effectively a doubled bonus
+where the context matches: in the session replay goldens a random fuzz pick
+(很玩才睡) then turns a later 很晚 into 很玩, and 寫城市 into 些城市. Too
+small a gain for a behavior change; `global` stays. The synthetic corpus
+has few multi-character picks, so this needs real typing to decide.
+
+Follow-up (same day): place-name readings. `place_names.py build` took each
+character's best-scored reading, which is wrong where the dictionary ranks a
+colloquial reading first (和 ㄏㄢˋ, so 中和 was ㄓㄨㄥ-ㄏㄢˋ). It now emits one
+row per combination of readings within 2 of each character's best score (at
+most 4 per name): 33,802 names, 42,617 rows. The word model sees text only,
+so it needs no retraining. cv-legacy 81.0 -> 81.1 % toned (可分為中和線
+fixed, nothing broken), toneless unchanged; typing sets identical; external_v1
+one sentence needs one more key (a list one row longer).

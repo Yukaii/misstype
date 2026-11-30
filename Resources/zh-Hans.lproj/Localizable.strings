@@ -149,3 +149,5 @@
 "Copied the theme text." = "已拷贝主题文本。";
 "Pasted the theme." = "已粘贴主题。";
 "The clipboard does not hold a theme: four hex colors, or two such lists separated by |." = "剪贴板中没有主题：需要四个十六进制色值，或以 | 分隔的两组色值。";
+"Record key codes for calibration (experimental)" = "记录按键代码以供校准（实验性）";
+"Writes which keys you press, with Shift and mode state, to a log on this Mac so typing simulations can be calibrated against real typing. Never records characters or text, and never uploads anything; share the file only if you choose to." = "将你按下的按键（含 Shift 与模式状态）写入本机的记录文件，用来以真实打字校准打字模拟。不记录任何字符或文字，也不会上传；只有你选择分享时才会交出这个文件。";

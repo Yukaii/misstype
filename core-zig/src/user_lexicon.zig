@@ -450,6 +450,13 @@ pub const LearnedWord = struct { key: []const u8, text: []const u8 };
 
 /// Word-level learning for one learning-grade commit (see Swift
 /// `UserLexicon.learnedWords`). Strings live in `arena`.
+/// How a picked word of two or more syllables is learned (experiment,
+/// docs/lab-notebook.md): `global` everywhere (the shipped rule); `both`
+/// everywhere and after the word before it; `context` only after the word
+/// before it, everywhere when no word precedes it in the run.
+pub const ContextWords = enum { global, both, context };
+pub var context_words: ContextWords = .global;
+
 pub fn learnedWords(arena: Allocator, committed: Candidate, pins: *const UserLexicon, baseline: ?Candidate) ![]LearnedWord {
     var out: std.ArrayList(LearnedWord) = .empty;
     if (committed.unresolved != 0 or committed.alignment.len == 0) return out.toOwnedSlice(arena);
@@ -467,9 +474,10 @@ pub fn learnedWords(arena: Allocator, committed: Candidate, pins: *const UserLex
         };
         var readings: std.ArrayList(u8) = .empty;
         try candidate_mod.appendKey(&readings, arena, committed.syllables[word.syllables.start..word.syllables.end]);
-        if (whole or (word.syllables.len() >= 2 and (pinned or changed))) {
-            try out.append(arena, .{ .key = readings.items, .text = text });
-        } else if (pinned or changed) {
+        const multi = whole or (word.syllables.len() >= 2 and (pinned or changed));
+        if (multi and (whole or context_words != .context)) try out.append(arena, .{ .key = readings.items, .text = text });
+        if (multi and (whole or context_words == .global)) continue;
+        if (pinned or changed) {
             var previous: ?candidate_mod.Span = null;
             var i = committed.alignment.len;
             while (i > 0) {
@@ -480,9 +488,13 @@ pub fn learnedWords(arena: Allocator, committed: Candidate, pins: *const UserLex
                     break;
                 }
             }
-            const prev = previous orelse continue;
-            if (committed.runIndex(prev.syllables.start) != committed.runIndex(word.syllables.start)) continue;
-            if (prev.chars.end > committed.utf16_len) continue;
+            const in_run = if (previous) |p| committed.runIndex(p.syllables.start) == committed.runIndex(word.syllables.start) and p.chars.end <= committed.utf16_len else false;
+            if (!in_run) {
+                // A word with no word before it learns globally under `context`.
+                if (multi and context_words == .context) try out.append(arena, .{ .key = readings.items, .text = text });
+                continue;
+            }
+            const prev = previous.?;
             const before = try unicode.utf16Slice(arena, committed.text, prev.chars.start, prev.chars.end);
             try out.append(arena, .{ .key = try std.fmt.allocPrint(arena, "{s}|{s}", .{ before, readings.items }), .text = text });
         }

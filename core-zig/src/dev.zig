@@ -112,6 +112,7 @@ const Cli = struct {
             std.fmt.parseFloat(f64, std.mem.span(w)) catch 0.5
         else
             0.5;
+        if (std.c.getenv("MISSTYPE_CONTEXT_WORDS")) |m| core.user_lexicon.context_words = std.meta.stringToEnum(core.user_lexicon.ContextWords, std.mem.span(m)) orelse return error.BadContextWords;
         if (std.c.getenv("MISSTYPE_LEARNED_SCALE")) |w| lexicon.learned_scale = try std.fmt.parseFloat(f64, std.mem.span(w));
         if (std.c.getenv("MISSTYPE_WORD_LM")) |path| {
             const bytes = core.storage.readBytes(self.io, self.gpa, std.mem.span(path)) orelse return error.MissingWordModel;

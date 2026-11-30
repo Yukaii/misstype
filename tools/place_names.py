@@ -15,10 +15,11 @@ sent); `build` turns names into lexicon rows:
   - the full name (裕農路, 翠屏里, 三星鄉) and, for a road or a village, its
     stem when the stem is two or more characters (裕農, 翠屏): people type
     裕農路 but also say 翠屏 alone
-  - readings from each character's dictionary entries; a character with
-    several readings takes its best-scored one and the row is flagged
-    `polyphone` so the choice can be reviewed (unknown characters drop the
-    name)
+  - readings from each character's dictionary entries: every reading
+    within --reading-margin of the character's best score counts (和 is
+    ㄏㄢˋ first, so 中和 needs ㄏㄜˊ too), and a name gets one row per
+    combination, best first, at most --max-readings; rows with alternatives
+    are flagged `polyphone` (unknown characters drop the name)
   - one score per kind, a rare-word level calibrated against existing
     place words (--score): a name must not outrank common words
 
@@ -77,9 +78,9 @@ def fetch(args) -> int:
     return 0
 
 
-def char_readings(paths):
-    best = {}
-    many = defaultdict(set)
+def char_readings(paths, margin: float):
+    """char -> readings within `margin` of its best score, best first."""
+    scores = defaultdict(dict)
     for path in paths:
         for line in Path(path).read_text(encoding='utf-8').splitlines():
             if not line or line.startswith('#'):
@@ -91,10 +92,12 @@ def char_readings(paths):
                 score = float(f[2])
             except ValueError:
                 continue
-            many[f[1]].add(f[0])
-            if f[1] not in best or score > best[f[1]][1]:
-                best[f[1]] = (f[0], score)
-    return {c: r for c, (r, _) in best.items()}, many
+            scores[f[1]][f[0]] = max(score, scores[f[1]].get(f[0], -1e9))
+    out = {}
+    for c, rs in scores.items():
+        top = max(rs.values())
+        out[c] = [r for r, v in sorted(rs.items(), key=lambda kv: -kv[1]) if v >= top - margin]
+    return out
 
 
 def words(paths):
@@ -137,7 +140,7 @@ def stem(kind: str, name: str) -> str | None:
 
 
 def build(args) -> int:
-    reading, many = char_readings(args.lexicon)
+    reading = char_readings(args.lexicon, args.reading_margin)
     known = words(args.lexicon)
     rows = {}
     for kind, name in sorted(names()):
@@ -146,17 +149,21 @@ def build(args) -> int:
                 continue
             if any(c not in reading for c in text):
                 continue
-            polyphone = any(len(many[c]) > 1 for c in text)
-            rows[text] = ('-'.join(reading[c] for c in text), args.score, kind, polyphone)
+            combos = [[]]
+            for c in text:  # breadth-first keeps the best-reading combinations first
+                combos = [prefix + [r] for prefix in combos for r in reading[c]][:args.max_readings]
+            rows[text] = (['-'.join(combo) for combo in combos], args.score, kind, len(combos) > 1)
     with args.out.open('w', encoding='utf-8') as fh:
         fh.write('# Taiwan place names, Ministry of the Interior open data (Open Government Data License v1); '
                  'tools/place_names.py. Columns: reading text score kind polyphone\n')
-        for text, (r, score, kind, poly) in sorted(rows.items()):
-            fh.write(f'{r}\t{text}\t{score}\t{kind}\t{poly}\n')
+        for text, (readings, score, kind, poly) in sorted(rows.items()):
+            for r in readings:
+                fh.write(f'{r}\t{text}\t{score}\t{kind}\t{poly}\n')
     by = defaultdict(int)
     for _, _, kind, _ in rows.values():
         by[kind] += 1
-    print(f'{len(rows)} rows -> {args.out}: {dict(by)}; polyphone {sum(r[3] for r in rows.values())}')
+    print(f'{len(rows)} names, {sum(len(r[0]) for r in rows.values())} rows -> {args.out}: {dict(by)}; '
+          f'with alternative readings {sum(r[3] for r in rows.values())}')
     return 0
 
 
@@ -168,6 +175,8 @@ def main() -> int:
     b = sub.add_parser('build')
     b.add_argument('--lexicon', type=Path, action='append', required=True)
     b.add_argument('--score', type=float, default=-14.0)
+    b.add_argument('--reading-margin', type=float, default=2.0)
+    b.add_argument('--max-readings', type=int, default=4)
     b.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     return fetch(args) if args.cmd == 'fetch' else build(args)
