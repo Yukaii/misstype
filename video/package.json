@@ -16,10 +16,10 @@
   },
   "dependencies": {
     "@bjorn3/browser_wasi_shim": "0.4.2",
-    "@remotion/cli": "4.0.534",
+    "@remotion/cli": "4.0.547",
     "react": "19.3.0",
     "react-dom": "19.3.0",
-    "remotion": "4.0.534"
+    "remotion": "4.0.547"
   },
   "devDependencies": {
     "@types/react": "19.3.0",
