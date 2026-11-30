@@ -1,8 +1,8 @@
 import AppKit
 
 /// Opt-in local key trace for calibrating typist models
-/// (tools/keylog_calibrate.py). Off unless the user sets
-///   defaults write org.misstype.inputmethod.Misstype MisstypeKeyTrace -bool true
+/// (tools/keylog_calibrate.py). Off unless the user turns on Settings >
+/// Learning > "Record key codes for calibration" (`MisstypeKeyTrace`).
 /// One line per key press: macOS virtual keycode, raw modifier flags and
 /// mode bits, never characters or committed text. It stays on this Mac
 /// (~/Library/Logs/MisstypeIME-keys.log inside the IME's container) and is
