@@ -690,6 +690,9 @@ fn loadLearned(cli: Cli, engine: *session_mod.Engine) !void {
         defer cli.gpa.free(data);
         engine.channel_learner.deinit();
         engine.channel_learner = core.channel.ChannelLearner.decode(cli.gpa, data) catch .init(cli.gpa);
+        // A channel file is only read when the typist learns slips; naming
+        // one means replaying with it.
+        engine.settings.channel_learning = true;
     };
 }
 

@@ -1815,3 +1815,28 @@ picked back) is not reproduced: one wrong tone in 400 words is always
 reachable, and ㄋㄧˋㄏㄠˇ keeps 膩/逆 in both the list and the syllable
 cursor; it needs the reporter's keys. Fixture:
 `tests/fixtures/typo-reachability.md`.
+
+## A learned slip landed on a user word (2026-12-02)
+
+Report: typing 要改 (`ul4e93`, toneless `ule9`) kept turning into 爆改, which
+no shipped resource contains. Replaying the key trace against copies of the
+typist's state (kept outside the repository) needs two things together: a
+user dictionary word 爆改 ㄅㄠˋ-ㄍㄞˇ without a weight (outranks every
+built-in word) and a learned slip ㄧ-for-ㄅ (`u` -> `1`, cost 3.77 from
+about 2.4 slips over 70 typed ㄅ). Either alone gives 要改. The preview read
+要ㄍ, then 爆改 once 改 was typed. The guard that keeps repairs of a valid
+reading off user words (不識之無, `isUserWord`) only covered the edit tiers;
+learned slips and phonetic confusions ride along on valid readings and
+bypassed it. Fix: `Option.on_valid` marks every repair of a syllable that
+reads as typed, and the guard checks it. 爆改 still comes out when typed as
+ㄅㄠ. `typing_eval` and the golden gates are unchanged (no user words
+there); test: channel_test "a learned slip on a syllable typed right never
+lands on a user word". `misstype-dev --channel` now turns slip learning on,
+or the file was read and ignored.
+
+Open (design, not changed): the slip learner trusts very little evidence.
+In this state about 40 pairs sit below the generic cost 5 on 0.4-2.4
+slips, including pairs that are not neighbors (ㄧ/ㄅ), because the rate is
+per intended key and `prior_opportunities` is 50. An accurate typist's
+one-off slips become standing repairs, and accepting the decoder's repair
+with Return counts as more evidence (0.25 each).

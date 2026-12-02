@@ -235,3 +235,33 @@ test "the session records a backspace retype on commit" {
     try t.expectEqualStrings(before, after);
     try t.expect(s.engine.decoder.channel == null);
 }
+
+// A learned ㄧ-for-ㄅ slip plus a user dictionary word on ㄅ: typing ㄧㄠ
+// must keep 要改, not jump to the user word (2026-12-02, real user state).
+const jump_rows = "ㄧㄠˋ\t要\t-5\nㄍㄞˇ\t改\t-7\nㄧㄠˋ-ㄍㄞˇ\t要改\t-9\nㄅㄠˋ\t爆\t-12\nㄅㄠˋ\t報\t-8\n";
+
+fn slipSession(cost: f64) !*Harness {
+    const s = try Harness.init(jump_rows);
+    errdefer s.deinit();
+    const ud = @import("../user_dictionary.zig");
+    try s.engine.setUserDictionary(try ud.UserDictionary.parse(s.gpa, "爆改 ㄅㄠˋ-ㄍㄞˇ\n", null), false);
+    var json_buf: [160]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf, "{{\"costs\":{{\"u\":{{\"1\":{d}}}}},\"opportunities\":{{\"u\":20}},\"reverts\":{{}},\"slips\":{{\"u\":{{\"1\":10}}}}}}", .{cost});
+    s.engine.channel_learner.deinit();
+    s.engine.channel_learner = try Learner.decode(s.gpa, json);
+    s.settings().channel_learning = true;
+    return s;
+}
+
+test "a learned slip on a syllable typed right never lands on a user word" {
+    // The user's own state: ㄧ for ㄅ learned at cost 3.77.
+    const s = try slipSession(3.77);
+    defer s.deinit();
+    try t.expect(costOf(&s.engine.channel_learner, 'u', '1') != null);
+    try s.typed("ul4e93");
+    try s.expectPreedit("要改");
+    _ = try s.escape();
+    // Typed as the user word's own reading, it still wins.
+    try s.typed("1l4e93");
+    try s.expectPreedit("爆改");
+}

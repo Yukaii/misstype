@@ -52,6 +52,10 @@ pub const Option = struct {
     cost: f64,
     correction: i32,
     word_only: bool = false,
+    /// A repair of a syllable that already reads as typed (a phonetic
+    /// confusion or learned slip on ㄧㄠ). It may never land on a user
+    /// dictionary word, whose weight would outrank the exact input.
+    on_valid: bool = false,
 };
 
 pub const WordOption = struct { text: []const u8, score: f64 };
@@ -321,14 +325,14 @@ pub const Lexicon = struct {
     const Scored = struct {
         list: std.ArrayList(Option) = .empty,
 
-        fn add(self: *Scored, arena: Allocator, reading: ReadingId, cost: f64, correction: i32, word_only: bool) !void {
+        fn add(self: *Scored, arena: Allocator, option: Option) !void {
             for (self.list.items) |*existing| {
-                if (existing.reading != reading) continue;
-                if (existing.cost <= cost) return;
-                existing.* = .{ .reading = reading, .cost = cost, .correction = correction, .word_only = word_only };
+                if (existing.reading != option.reading) continue;
+                if (existing.cost <= option.cost) return;
+                existing.* = option;
                 return;
             }
-            try self.list.append(arena, .{ .reading = reading, .cost = cost, .correction = correction, .word_only = word_only });
+            try self.list.append(arena, option);
         }
     };
 
@@ -351,14 +355,14 @@ pub const Lexicon = struct {
         if (syllable.tone != null) {
             const exact = self.reading_ids.get(reading);
             if (exact) |id| {
-                if (allow_unattested or self.isAttested(id)) try scored.add(arena, id, 0, 0, false);
+                if (allow_unattested or self.isAttested(id)) try scored.add(arena, .{ .reading = id, .cost = 0, .correction = 0 });
             }
             if (tone_tolerance) if (variants) |list| for (list.items) |variant| {
-                if (variant != exact and self.isAttested(variant)) try scored.add(arena, variant, 4.0, 1, false);
+                if (variant != exact and self.isAttested(variant)) try scored.add(arena, .{ .reading = variant, .cost = 4.0, .correction = 1 });
             };
         } else if (variants) |list| {
             for (list.items) |variant| {
-                if (allow_unattested or self.isAttested(variant)) try scored.add(arena, variant, 0.5, 0, false);
+                if (allow_unattested or self.isAttested(variant)) try scored.add(arena, .{ .reading = variant, .cost = 0.5, .correction = 0 });
             }
         }
         if (fuzzy) try self.repairs(arena, syllable, &scored);
@@ -381,20 +385,21 @@ pub const Lexicon = struct {
         tone: ?u8,
         offset: f64,
 
-        fn consider(r: Repair, keys: []const u8, cost_: f64, generic: bool, word_only: bool) !void {
+        /// `word_only` also marks the repair as one of a valid reading.
+        fn consider(r: Repair, keys: []const u8, cost_: f64, generic: bool, word_only: bool, on_valid: bool) !void {
             const cost = if (generic) cost_ + r.offset else cost_;
             var buf: [Syllable.max_reading_bytes]u8 = undefined;
             const repaired = (Syllable{ .keys = keys, .tone = r.tone }).reading(&buf);
             if (r.tone != null) {
                 if (r.lexicon.reading_ids.get(repaired)) |id| {
-                    if (r.lexicon.isAttested(id)) try r.scored.add(r.arena, id, cost, 1, word_only);
+                    if (r.lexicon.isAttested(id)) try r.scored.add(r.arena, .{ .reading = id, .cost = cost, .correction = 1, .word_only = word_only, .on_valid = on_valid or word_only });
                 }
                 return;
             }
             var base_buf: [Syllable.max_reading_bytes]u8 = undefined;
             const list = r.lexicon.toneless.get(keyboard.withoutTone(repaired, &base_buf)) orelse return;
             for (list.items) |variant| {
-                if (r.lexicon.isAttested(variant)) try r.scored.add(r.arena, variant, cost, 1, word_only);
+                if (r.lexicon.isAttested(variant)) try r.scored.add(r.arena, .{ .reading = variant, .cost = cost, .correction = 1, .word_only = word_only, .on_valid = on_valid or word_only });
             }
         }
     };
@@ -413,42 +418,46 @@ pub const Lexicon = struct {
                 if (channel_mod.ChannelModel.has(personal, replacement)) continue;
                 @memcpy(keys[0..base.len], base);
                 keys[index] = replacement;
-                try r.consider(keys[0..base.len], 5, true, false);
+                try r.consider(keys[0..base.len], 5, true, false, !clean_empty);
             }
+            // A learned slip on a syllable that reads as typed (ㄧ for ㄅ
+            // on ㄧㄠ) competes on its cost but may not land on a user
+            // dictionary word: that word's weight, not the slip, would win
+            // (要改 became 爆改 while the typist typed ㄧㄠ).
             for (personal) |sub| {
                 @memcpy(keys[0..base.len], base);
                 keys[index] = sub.intended;
-                try r.consider(keys[0..base.len], sub.cost(), false, false);
+                try r.consider(keys[0..base.len], sub.cost(), false, false, !clean_empty);
             }
         }
         if (clean_empty or self.repair_valid_readings) {
             const word_only = !clean_empty;
             var ordered_buf: [3]u8 = undefined;
             if (!toneless_probe) if (keyboard.slotOrdered(base, &ordered_buf)) |ordered| {
-                try r.consider(ordered, 4, true, word_only);
+                try r.consider(ordered, 4, true, word_only, false);
             };
             for (base, 0..) |typed, index| {
                 for (keyboard.neighbors(typed)) |replacement| {
                     @memcpy(keys[0..base.len], base);
                     keys[index] = replacement;
-                    try r.consider(keys[0..base.len], 5, true, word_only);
+                    try r.consider(keys[0..base.len], 5, true, word_only, false);
                 }
                 if (index + 1 < base.len) {
                     @memcpy(keys[0..base.len], base);
                     std.mem.swap(u8, &keys[index], &keys[index + 1]);
-                    try r.consider(keys[0..base.len], 4, true, word_only);
+                    try r.consider(keys[0..base.len], 4, true, word_only, false);
                 }
                 if (base.len > 1) {
                     @memcpy(keys[0..index], base[0..index]);
                     @memcpy(keys[index .. base.len - 1], base[index + 1 ..]);
-                    try r.consider(keys[0 .. base.len - 1], 6, true, word_only);
+                    try r.consider(keys[0 .. base.len - 1], 6, true, word_only, false);
                 }
             }
         }
         // Dropped key that still spells a valid reading (toned only).
         if (!clean_empty and !toneless_probe) {
             for (try keyboard.slotCompletions(arena, base)) |completed| {
-                try r.consider(completed, 6, true, true);
+                try r.consider(completed, 6, true, true, false);
             }
         }
         // Insertion: the most speculative class, only on no clean reading.
@@ -458,7 +467,7 @@ pub const Lexicon = struct {
                     @memcpy(keys[0..position], base[0..position]);
                     keys[position] = symbol;
                     @memcpy(keys[position + 1 .. base.len + 1], base[position..]);
-                    try r.consider(keys[0 .. base.len + 1], 6, true, false);
+                    try r.consider(keys[0 .. base.len + 1], 6, true, false, false);
                 }
             }
         }
@@ -616,7 +625,7 @@ pub const Lexicon = struct {
                 for (w.options[index]) |o| {
                     if (o.word_only and w.span.len() == 1) continue;
                     const next = w.lexicon.child(node, o.reading) orelse continue;
-                    try w.walk(next, index + 1, penalty + o.cost, valid_repair or o.word_only);
+                    try w.walk(next, index + 1, penalty + o.cost, valid_repair or o.on_valid);
                 }
             }
         };
@@ -1331,7 +1340,7 @@ pub const Lexicon = struct {
                         const child_node = self.child(state.node, option.reading) orelse continue;
                         var grown = State{ .node = child_node, .penalty = state.penalty + option.cost, .repairs = state.repairs + option.correction, .depth = state.depth + 1, .readings = state.readings };
                         grown.learning_tones_match = state.learning_tones_match and learningToneMatches(syllables[end], self.readingName(option.reading));
-                        grown.valid_repair = state.valid_repair or option.word_only;
+                        grown.valid_repair = state.valid_repair or option.on_valid;
                         grown.readings[state.depth] = option.reading;
                         try next.append(arena, grown);
                         if (option.word_only and end == start) continue;
