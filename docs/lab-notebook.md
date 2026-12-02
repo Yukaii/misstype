@@ -1740,3 +1740,78 @@ most 4 per name): 33,802 names, 42,617 rows. The word model sees text only,
 so it needs no retraining. cv-legacy 81.0 -> 81.1 % toned (可分為中和線
 fixed, nothing broken), toneless unchanged; typing sets identical; external_v1
 one sentence needs one more key (a list one row longer).
+
+## Typo recovery lane (2026-12-02, issue #142)
+
+Report: 怎麼辦 typed toneless came out 怎麼背安 and could not be picked back.
+Reproduced as a stray ㄟ (`o`, next to `0`): `ypak1o0` reads ㄗㄣ ㄇㄜ ㄅㄟ ㄢ,
+decodes 怎麼北岸 with zero repairs, and 怎麼辦 is in no candidate list. Then
+looked for the general case. `tools/typo_reach.py` types the 400 most common
+two- and three-character words through the Session with one error each and
+lets the panel corrector (`keys<TAB>expected`) try to reach them. At
+`761261a`:
+
+| class | unreachable (of 400) |
+|---|---|
+| toned, toneless (controls) | 0, 1 |
+| one wrong tone | 0 |
+| stray neighbor key, toneless / toned | 357 / 260 |
+| neighbor key replaced, toneless / toned | 376 / 272 |
+
+Three separate causes, each its own fix:
+
+1. A typo that still spells valid syllables (比方 for 地方, 北岸 for 辦):
+   a clean reading exists, so the repair search never runs. Fix: a recovery
+   lane (`Lexicon.recover`) re-decodes the winning split with repairs of
+   valid readings on (32 options per syllable: with 16, ties broken by
+   reading name cut ㄉㄧ after ㄅㄨ, ㄆㄧ, ㄇㄧ, so even Strong never offered
+   地方), plus up to three variants with a likely stray syllable (a lone
+   final key, or a one-character word in the winning reading) joined to its
+   neighbor, decoded with the usual repairs. Up to three new readings go
+   into the list in room of their own, never above the first candidate.
+   The English pass and the touch beam decode without it (their scores are
+   compared across hypotheses; with the lane, 他傳了一個link給我 lost its
+   English candidate). `repair_requires_no_clean` turns it off too.
+2. A first-syllable typo that spells nothing (ㄍㄛㄖㄣ for 個人):
+   `livePendingCut` converted a long run only from a syllable that reads as
+   typed, so the run stayed raw, the panel empty, and Return committed
+   Zhuyin. Now one substitution, transposition or dropped key on two or more
+   leading keys also converts the run (insertions do not, and a key typed
+   three times running keeps 注音文 such as ㄋㄝㄝㄝ raw).
+3. A last-syllable typo that spells nothing (最ㄑㄡ): the last three keys
+   stay raw as a syllable in progress. Now trailing keys that cannot grow
+   into any reading but read after one such edit convert with the run;
+   ㄏㄏ after text stays raw. A Shift tap still re-reads the keys no clean
+   reading covers (`Session.unread_tail`), or shift-after English (Switch⇧)
+   regressed 2.8 points.
+
+After (same sweep): stray 58 / 56, neighbor 127 / 77, controls and wrong
+tones unchanged, no word newly unreachable. Many of the remaining neighbor
+cases use grid neighbors the core does not model as repairs.
+
+`typing_eval.py --set all` (11,200 cases) against the same-session run of
+`761261a`: first choice unchanged or up everywhere (zh dev 72.7 -> 72.9 %,
+holdout 70.0 -> 70.1 %), unreachable zh dev 11.2 -> 9.2 %, holdout 10.7 ->
+9.2 %, toneless 14.8 -> 11.9 %, sloppy 46.2 -> 39.7 %; clean controls
+unchanged. 160 cases need fewer picks, 1 more (藥吃了沒, one extra pick).
+picks_100 rises (+0.2) because it counts only fixable sentences and the
+newly fixable ones need a pick.
+
+Cost: every keystroke pays one wider decode and the joins. Back to back on a
+loaded machine, per-key p95: zh dev 8.9 -> 11.3 ms, clean-toneless 10.6 ->
+14.4 ms, clean toned 1.5 -> 3.1 ms; on the 60 longest clean-toneless
+sentences alone p50 2.2 -> 3.3 ms, p95 9.0 -> 12.5 ms. Tried and dropped:
+re-segmenting the pending keys with fuzzy repair (two splits, about a third
+of the lane's time, covered by the joins), a trailing window for the wide
+decode (most of the cost is the decode itself, not the options), and 64
+options (no gain over 32). Open: the lane's cost on long toneless runs.
+
+Golden gates: decode.tsv unchanged. Parity: 295 keyboard cases gain 639
+candidates, none lost or reordered, no first candidate changed, touch
+unchanged. Replay transcripts (all four regenerated on Linux): lists grow
+to 19; scripted Down presses now land on lane candidates in some steps.
+Linux C1-C15 (fcitx5, IBus) pass. Issue #143 (a tone repair that cannot be
+picked back) is not reproduced: one wrong tone in 400 words is always
+reachable, and ㄋㄧˋㄏㄠˇ keeps 膩/逆 in both the list and the syllable
+cursor; it needs the reporter's keys. Fixture:
+`tests/fixtures/typo-reachability.md`.

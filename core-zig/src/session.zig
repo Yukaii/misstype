@@ -569,6 +569,9 @@ pub const Session = struct {
     learn_pins: UserLexicon,
     settled_pins: UserLexicon,
     raw_tail: []const u8 = &.{},
+    /// Trailing keys no clean reading covers (the raw tail before typo
+    /// repair converted them): what a Shift tap may re-read as English.
+    unread_tail: usize = 0,
     complete_texts: []const []const u8 = &.{},
     selecting: bool = false,
     symbol_menu: ?SymbolMenu = null,
@@ -746,7 +749,7 @@ pub const Session = struct {
                 // converted syllables are re-read too.
                 if (!self.latin_mode and self.composition.caret == null and
                     ((self.looksLikeMistypedEnglish() and self.composition.convertTailToLatin()) or
-                        (!self.tailShownAsEnglish() and self.composition.convertLastToLatin(self.raw_tail.len))))
+                        (!self.tailShownAsEnglish() and self.composition.convertLastToLatin(self.unread_tail))))
                 {
                     self.resetPicks();
                     try self.refresh(false);
@@ -1337,6 +1340,7 @@ pub const Session = struct {
         const user_lex = self.engine.activeUserLexicon(settings);
         const live = try self.livePreview(a, user_lex);
         self.raw_tail = live.raw_tail;
+        self.unread_tail = live.unread_tail;
         self.candidates = live.candidates;
         self.complete_texts = &.{};
         if (settings.mixed_english and self.composition.caret == null) if (self.engine.english_lexicon) |english| {
@@ -1389,14 +1393,15 @@ pub const Session = struct {
         return true;
     }
 
-    const Live = struct { candidates: []Candidate, raw_tail: []const u8 };
+    const Live = struct { candidates: []Candidate, raw_tail: []const u8, unread_tail: usize };
 
     /// Candidates for everything converted so far plus the raw tail.
     fn livePreview(self: *Session, a: Allocator, user_lex: ?*const UserLexicon) !Live {
         const settings = self.settings;
         const dec = self.decoder();
         const pending = (try self.composition.parsed(a)).pending;
-        const cut = try dec.livePendingCut(a, pending, settings.tone_tolerance);
+        const cut = try dec.livePendingCut(a, pending, settings.fuzzyRepair(), settings.tone_tolerance);
+        const clean_cut = if (settings.fuzzyRepair()) try dec.livePendingCut(a, pending, false, settings.tone_tolerance) else cut;
         // Explicit pins win: settled pins are dropped from runs with one.
         var pins = UserLexicon.init(self.gpa);
         defer pins.deinit();
@@ -1428,7 +1433,7 @@ pub const Session = struct {
             for (candidates) |c| if (c.score > floor) try kept.append(a, c);
             candidates = kept.items;
         }
-        return .{ .candidates = candidates, .raw_tail = try a.dupe(u8, pending[cut..]) };
+        return .{ .candidates = candidates, .raw_tail = try a.dupe(u8, pending[cut..]), .unread_tail = pending.len - clean_cut };
     }
 
     /// `key.split(separator: "#").first` (empty pieces skipped).
@@ -1499,6 +1504,7 @@ pub const Session = struct {
         self.composition.clear();
         self.candidates = &.{};
         self.raw_tail = &.{};
+        self.unread_tail = 0;
         self.complete_texts = &.{};
         self.resetPicks();
         self.selected = 0;
@@ -1535,7 +1541,7 @@ pub const Session = struct {
     }
 
     fn looksLikeMistypedEnglish(self: *const Session) bool {
-        return self.raw_tail.len > 3 or (self.hasSelected() and self.candidates[self.selected].unresolved > 0);
+        return self.unread_tail > 3 or (self.hasSelected() and self.candidates[self.selected].unresolved > 0);
     }
 
     // MARK: Channel evidence

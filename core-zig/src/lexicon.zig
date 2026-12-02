@@ -79,6 +79,9 @@ pub const Lexicon = struct {
     reading_names: std.ArrayList([]const u8) = .empty,
     /// Toneless form -> every toned reading with that base.
     toneless: std.StringHashMapUnmanaged(std.ArrayList(ReadingId)) = .empty,
+    /// Every leading part of a toneless form (ㄍ, ㄍㄨ, ㄍㄨㄛ): keys that
+    /// can still grow into a syllable.
+    reading_prefixes: std.StringHashMapUnmanaged(void) = .empty,
     entry_count: usize = 0,
     unattested: std.AutoHashMapUnmanaged(ReadingId, void) = .empty,
     /// Cost per dictionary word on a path (LexiconLoader sets 0.5).
@@ -89,6 +92,10 @@ pub const Lexicon = struct {
     repair_cost_offset: f64 = 0,
     /// Repairs also run on syllables that already spell a valid reading.
     repair_valid_readings: bool = false,
+    /// Reading options kept per syllable. Repairs of one class tie on cost
+    /// and break ties by reading name, so 16 cuts ㄉㄧ (a neighbor of
+    /// ㄅㄧ) after ㄅㄨ, ㄆㄧ, ㄇㄧ…; the recovery lane keeps more.
+    max_alternatives: usize = beam_width,
     /// Optional homophone word-bigram table (null = byte-identical decode).
     homophone: ?homophone.Table = null,
     word_model: ?word_model.Table = null,
@@ -251,7 +258,14 @@ pub const Lexicon = struct {
         try self.reading_ids.put(a, name, id);
         const base = keyboard.withoutTone(name, try a.alloc(u8, name.len));
         const slot = try self.toneless.getOrPut(a, base);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        if (!slot.found_existing) {
+            slot.value_ptr.* = .empty;
+            var end: usize = 0;
+            while (end < base.len) {
+                end += std.unicode.utf8ByteSequenceLength(base[end]) catch 1;
+                try self.reading_prefixes.put(a, base[0..@min(end, base.len)], {});
+            }
+        }
         try slot.value_ptr.append(a, id);
         return id;
     }
@@ -356,7 +370,7 @@ pub const Lexicon = struct {
                     x.cost < y.cost;
             }
         }.lessThan);
-        scored.list.shrinkRetainingCapacity(@min(scored.list.items.len, beam_width));
+        scored.list.shrinkRetainingCapacity(@min(scored.list.items.len, self.max_alternatives));
         return scored.list.items;
     }
 
@@ -506,17 +520,66 @@ pub const Lexicon = struct {
     }
 
     /// Live conversion: how many leading pending keys to convert now.
-    pub fn livePendingCut(self: *const Lexicon, arena: Allocator, keys: []const u8, tone_tolerance: bool) !usize {
+    /// Up to the last three keys may stay raw while they can still grow
+    /// into a syllable (one still being typed). With `fuzzy`, keys that
+    /// cannot (ㄍㄩㄛ, ㄑㄡ) but read after one edit (below) are a typo,
+    /// not a syllable in progress: the run converts whole and repair reads
+    /// them, or Return would commit them raw. A longer run converts whole once its first syllable reads,
+    /// with `fuzzy` also when two or more leading keys read after one
+    /// substitution, transposition or dropped key: a typo in the first
+    /// syllable (ㄍㄛㄖㄣ for 個人) must not leave the whole run raw, where
+    /// no pick can fix it. Inserting a key does not count and a key typed
+    /// three times in a row rules it out, so 注音文 stays raw (ㄏㄏㄏㄏ,
+    /// ㄋㄝㄝㄝ).
+    pub fn livePendingCut(self: *const Lexicon, arena: Allocator, keys: []const u8, fuzzy: bool, tone_tolerance: bool) !usize {
         if (keys.len == 0) return 0;
+        const repairable = fuzzy and !stretched(keys);
         var cut = keys.len;
         while (true) : (cut -= 1) {
-            if (try self.clean(arena, keys[0..cut], tone_tolerance)) return cut;
+            if (try self.clean(arena, keys[0..cut], tone_tolerance)) {
+                const tail = keys[cut..];
+                if (tail.len >= 2 and repairable and !self.canGrow(tail) and
+                    try self.readsAfterOneEdit(arena, tail, tone_tolerance)) return keys.len;
+                return cut;
+            }
             if (cut == 0 or cut == keys.len -| 3) break;
         }
         for (1..@min(max_syllable_keys, keys.len) + 1) |count| {
             if (try self.clean(arena, keys[0..count], tone_tolerance)) return keys.len;
         }
+        if (repairable) for (2..@min(max_syllable_keys, keys.len) + 1) |count| {
+            if (try self.readsAfterOneEdit(arena, keys[0..count], tone_tolerance)) return keys.len;
+        };
         return 0;
+    }
+
+    /// Whether symbol keys are the start of some reading.
+    fn canGrow(self: *const Lexicon, keys: []const u8) bool {
+        if (keys.len > max_syllable_keys) return false;
+        var buf: [Syllable.max_reading_bytes]u8 = undefined;
+        return self.reading_prefixes.contains((Syllable{ .keys = keys, .tone = null }).reading(&buf));
+    }
+
+    /// A reading after one substitution or transposition (repair cost
+    /// below 6), or after dropping one key; not after inserting one.
+    fn readsAfterOneEdit(self: *const Lexicon, arena: Allocator, keys: []const u8, tone_tolerance: bool) !bool {
+        const options = try self.alternativesWith(arena, .{ .keys = keys, .tone = null }, true, tone_tolerance, false);
+        if (options.len > 0 and options[0].cost < 6 + self.repair_cost_offset) return true;
+        if (keys.len < 3) return false;
+        const shorter = try arena.alloc(u8, keys.len - 1);
+        for (0..keys.len) |drop| {
+            @memcpy(shorter[0..drop], keys[0..drop]);
+            @memcpy(shorter[drop..], keys[drop + 1 ..]);
+            if ((try self.alternativesWith(arena, .{ .keys = shorter, .tone = null }, false, tone_tolerance, false)).len > 0) return true;
+        }
+        return false;
+    }
+
+    /// One key three times in a row: a stretched 注音文 (ㄋㄝㄝㄝ), not a typo.
+    fn stretched(keys: []const u8) bool {
+        if (keys.len < 3) return false;
+        for (2..keys.len) |i| if (keys[i] == keys[i - 1] and keys[i] == keys[i - 2]) return true;
+        return false;
     }
 
     fn clean(self: *const Lexicon, arena: Allocator, keys: []const u8, tone_tolerance: bool) !bool {
@@ -715,6 +778,11 @@ pub const Lexicon = struct {
         /// model with a `<latin>` symbol scores its first word after that
         /// instead of after sentence start.
         after_latin: bool = false,
+        /// Run the recovery lane (`recover`): typo readings one pick away
+        /// in the candidate list. Off where scores are compared across
+        /// hypotheses (the English pass), since the lane's are placed, not
+        /// earned.
+        recover: bool = true,
     };
 
     /// Decode tone-terminated syllables plus an unsegmented pending key run.
@@ -788,6 +856,10 @@ pub const Lexicon = struct {
                 }
             }
         }
+        // The experimental gate keeps all repair search off while a clean
+        // candidate exists; the recovery lane is repair search too.
+        if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
+            try self.recover(arena, &merger, tone_tolerance);
         return merger.finish();
     }
 
@@ -856,7 +928,7 @@ pub const Lexicon = struct {
             return items;
         }
 
-        fn sameSplit(a: []const Syllable, b: []const Syllable) bool {
+        pub fn sameSplit(a: []const Syllable, b: []const Syllable) bool {
             if (a.len != b.len) return false;
             for (a, b) |x, y| {
                 if (!std.mem.eql(u8, x.keys, y.keys) or x.tone != y.tone) return false;
@@ -873,7 +945,14 @@ pub const Lexicon = struct {
                     m.plain_split = syllables;
                 }
             }
-            if (syllables.len == 1 and !m.unbounded) {
+            try m.insert(syllables.len, decoded, 0);
+            m.budget -= 1;
+        }
+
+        /// `room`: beam slots beyond `beam_width` (the recovery lane's, so
+        /// its candidates never evict the decoder's own).
+        fn insert(m: *Merger, syllable_count: usize, decoded: []const Candidate, room: usize) !void {
+            if (syllable_count == 1 and !m.unbounded) {
                 m.unbounded = true;
                 for (m.merged.items, 0..) |existing, i| {
                     try m.by_text.put(m.arena, existing.text, i);
@@ -910,11 +989,96 @@ pub const Lexicon = struct {
                         return candidate_mod.better(a, b);
                     }
                 }.lt);
-                m.merged.shrinkRetainingCapacity(@min(m.merged.items.len, beam_width));
+                m.merged.shrinkRetainingCapacity(@min(m.merged.items.len, beam_width + room));
             }
-            m.budget -= 1;
         }
     };
+
+    const recovery_room: usize = 3;
+    /// Reading options per syllable in the recovery lane (`max_alternatives`).
+    const recovery_alternatives = 32;
+    const recovery_joins = 3;
+
+    /// Recovery lane. A clean reading of the keys hides a typo that still
+    /// spells valid syllables, and no pick could reach the intended text:
+    /// ㄅ for ㄉ reads 比方 and never offers 地方; a stray ㄟ in ㄅㄟㄢ reads
+    /// 北岸 and never offers 辦 (issue #142). Decode the winning split once
+    /// more with repairs of valid readings on, and up to three variants of
+    /// it with a stray key's syllable joined to its neighbor, and add the
+    /// best three new readings to the list. They never rank above the
+    /// current first candidate (a reading that scores higher is moved just
+    /// below it, the lane shifted as a block to keep its order), rank among
+    /// the rest by their own score, and come with room of their own
+    /// (`recovery_room`), so no candidate of the decoder drops out.
+    fn recover(self: *const Lexicon, arena: Allocator, merger: *Merger, tone_tolerance: bool) !void {
+        const top = merger.best() orelse return;
+        const split = merger.plain_split;
+        var lane_lexicon = self.*;
+        lane_lexicon.repair_valid_readings = true;
+        lane_lexicon.max_alternatives = recovery_alternatives;
+        var lane: Merger = .{ .lexicon = &lane_lexicon, .arena = arena, .opts = merger.opts };
+        try lane.merge(split);
+        // A stray key read as a syllable of its own (ㄅㄟ|ㄢ for ㄅㄢ,
+        // ㄨㄟ|ㄤ in 為昂什麼, ㄇㄣ|ㄤ˙ for ㄇㄣ˙): join it to its neighbor and
+        // let the usual repair drop it. Each join is a decode of the whole
+        // run, so only where the stray is likely: a one-key syllable that is
+        // a final (ㄢ, ㄤ; rarely a syllable of its own, unlike 一 or 是), or
+        // a syllable the winning reading leaves as a one-character word.
+        // The variants need only the usual repairs: decode them at normal cost.
+        var variants: Merger = .{ .lexicon = self, .arena = arena, .opts = merger.opts };
+        const words = if (Merger.sameSplit(top.syllables, split)) top.alignment else &.{};
+        var joined: usize = 0;
+        for (0..split.len -| 1) |i| {
+            if (joined == recovery_joins) break;
+            const a = split[i];
+            const b = split[i + 1];
+            if (a.tone != null or a.keys.len + b.keys.len > max_syllable_keys) continue;
+            const stray = loneFinal(a) or loneFinal(b) or
+                (words.len > 0 and (loneWord(words, i) or loneWord(words, i + 1)));
+            if (!stray) continue;
+            const one_syllable = Syllable{ .keys = try std.mem.concat(arena, u8, &.{ a.keys, b.keys }), .tone = b.tone };
+            if ((try self.alternativesWith(arena, one_syllable, false, tone_tolerance, false)).len > 0) continue;
+            const variant = try arena.dupe(Syllable, split[0 .. split.len - 1]);
+            variant[i] = one_syllable;
+            @memcpy(variant[i + 1 ..], split[i + 2 ..]);
+            try variants.merge(variant);
+            joined += 1;
+        }
+        const found = try std.mem.concat(arena, Candidate, &.{ lane.finish(), variants.finish() });
+        if (found.len == 0) return;
+        std.mem.sort(Candidate, found, {}, struct {
+            fn lt(_: void, x: Candidate, y: Candidate) bool {
+                return candidate_mod.better(x, y);
+            }
+        }.lt);
+        const shift = @max(0, found[0].score - top.score + 1e-3);
+        var added: std.ArrayList(Candidate) = .empty;
+        for (found) |c| {
+            if (hasText(merger.merged.items, c.text) or hasText(added.items, c.text)) continue;
+            var moved = c;
+            moved.score -= shift;
+            moved.recovered = true;
+            try added.append(arena, moved);
+            if (added.items.len == recovery_room) break;
+        }
+        try merger.insert(split.len, added.items, merger.merged.items.len -| beam_width + recovery_room);
+    }
+
+    fn hasText(candidates: []const Candidate, text: []const u8) bool {
+        for (candidates) |c| if (unicode.equal(c.text, text)) return true;
+        return false;
+    }
+
+    /// A syllable of one final key (ㄢ, ㄤ, ㄟ…).
+    fn loneFinal(syllable: Syllable) bool {
+        return syllable.keys.len == 1 and keyboard.slot(syllable.keys[0]) == 2;
+    }
+
+    /// Whether syllable `index` is a one-syllable word of its own.
+    fn loneWord(words: []const Span, index: usize) bool {
+        for (words) |w| if (w.syllables.contains(index)) return w.syllables.len() == 1;
+        return false;
+    }
 
     /// Decode an ordered mixed span: Zhuyin runs convert, punctuation and
     /// Latin pass through in place.
@@ -955,8 +1119,10 @@ pub const Lexicon = struct {
         for (run_tops, base) |tops, *b| b.* = tops[0];
         var out: std.ArrayList(Candidate) = .empty;
         try out.append(arena, try render(arena, base, seps.items));
+        var room: usize = 0;
         outer: for (run_tops, 0..) |tops, index| {
-            const limit = if (keep_all) tops.len else @min(tops.len, beam_width);
+            for (tops) |t| room += @intFromBool(t.recovered);
+            const limit = if (keep_all) tops.len else @min(tops.len, beam_width + recovery_room);
             for (tops[1..limit]) |alt| {
                 const picks = try arena.dupe(Candidate, base);
                 picks[index] = alt;
@@ -969,7 +1135,8 @@ pub const Lexicon = struct {
                 return candidate_mod.better(a, b);
             }
         }.lt);
-        return if (keep_all) out.items else out.items[0..@min(out.items.len, beam_width)];
+        // The recovery lane's candidates come with room of their own.
+        return if (keep_all) out.items else out.items[0..@min(out.items.len, @as(usize, beam_width) + @min(room, recovery_room))];
     }
 
     fn render(arena: Allocator, picks: []const Candidate, seps: []const []const u8) !Candidate {
@@ -982,7 +1149,9 @@ pub const Lexicon = struct {
         var syllables: std.ArrayList(Syllable) = .empty;
         var runs: std.ArrayList(Range) = .empty;
         var syl_base: u32 = 0;
+        var recovered = false;
         for (picks, 0..) |pick, index| {
+            recovered = recovered or pick.recovered;
             const char_base = utf16_len;
             for (pick.alignment) |span| {
                 try alignment.append(arena, .{
@@ -1013,6 +1182,7 @@ pub const Lexicon = struct {
             .alignment = alignment.items,
             .syllables = syllables.items,
             .runs = runs.items,
+            .recovered = recovered,
         };
     }
 

@@ -380,7 +380,7 @@ const Hypotheses = struct {
             }
         }
         const pending = (try c.parsed(arena)).pending;
-        const cut = if (h.opts.live_tail) try h.decoder.livePendingCut(arena, pending, h.opts.tone_tolerance) else pending.len;
+        const cut = if (h.opts.live_tail) try h.decoder.livePendingCut(arena, pending, false, h.opts.tone_tolerance) else pending.len;
         var tail: std.ArrayList(u8) = .empty;
         for (pending[cut..]) |k| try tail.appendSlice(arena, keyboard.symbol(k).?);
         const tail_count: f64 = @floatFromInt(pending.len - cut);
@@ -388,6 +388,7 @@ const Hypotheses = struct {
             .fuzzy = h.opts.fuzzy,
             .tone_tolerance = h.opts.tone_tolerance,
             .user_lexicon = h.opts.user_lexicon,
+            .recover = false,
         });
         var extra: f64 = 0;
         for (chosen) |s| extra = extra + s.score - h.opts.switch_penalty;

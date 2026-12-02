@@ -39,4 +39,5 @@ test {
     _ = @import("tests/touch_test.zig");
     _ = @import("tests/channel_test.zig");
     _ = @import("tests/dictionary_test.zig");
+    _ = @import("tests/recovery_test.zig");
 }

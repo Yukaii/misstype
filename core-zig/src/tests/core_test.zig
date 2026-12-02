@@ -1358,7 +1358,7 @@ test "the live pending cut leaves only the syllable in progress raw" {
     defer d.deinit();
     const cut = struct {
         fn at(dd: *Dec, keys: []const u8) !usize {
-            return dd.lex.livePendingCut(dd.a(), keys, true);
+            return dd.lex.livePendingCut(dd.a(), keys, true, true);
         }
     }.at;
     try t.expectEqual(@as(usize, 4), try cut(d, "sucl")); // 你好: all converts

@@ -123,7 +123,8 @@ pub fn decodeBeam(dec: *const lexicon.Lexicon, a: A, taps: []const Hypothesis, o
         var c: composition.Composition = .{};
         for (combo.keys) |key| _ = try c.append(a, key);
         const parsed = try c.parsed(a);
-        const decoded = try dec.decodeSegments(a, try c.segments(a), parsed.pending, .{ .fuzzy = opts.fuzzy, .tone_tolerance = opts.tone_tolerance, .user_lexicon = opts.user_lexicon });
+        // No recovery lane: these scores are compared across tap combinations.
+        const decoded = try dec.decodeSegments(a, try c.segments(a), parsed.pending, .{ .fuzzy = opts.fuzzy, .tone_tolerance = opts.tone_tolerance, .user_lexicon = opts.user_lexicon, .recover = false });
         for (decoded[0..@min(decoded.len, 4)]) |sentence| try merge(a, &out, .{ .sentence = sentence, .keys = combo.keys, .spatial_cost = combo.cost });
     }
     std.mem.sort(TouchCandidate, out.items, {}, TouchCandidate.better);
