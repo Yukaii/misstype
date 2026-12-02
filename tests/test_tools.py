@@ -28,6 +28,7 @@ cursor_replay = load_tool("cursor_replay")
 learned = load_tool("learned")
 typing_eval = load_tool("typing_eval")
 reserve_eval = load_tool("reserve_eval")
+typo_reach = load_tool("typo_reach")
 _spec = importlib.util.spec_from_file_location(
     "prepare_lexicon", TOOLS.parent / "script" / "prepare_lexicon.py")
 assert _spec is not None and _spec.loader is not None
@@ -44,6 +45,22 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(selected, reserve_eval.sample(list(reversed(rows)), {"已知句子"}, 1, 1))
         with self.assertRaises(ValueError):
             reserve_eval.sample(rows, {"已知句子"}, legacy=1, count=2)
+
+    def test_typo_reach_makes_one_typo_per_class(self):
+        import random
+        z2k = {"ㄋ": "s", "ㄧ": "u", "ㄏ": "c", "ㄠ": "l"}
+        cases = typo_reach.typo_cases("ㄋㄧˇ-ㄏㄠˇ", "你好", random.Random(1), z2k)
+        by_class = {cls: keys for cls, _, keys in cases}
+        self.assertEqual("su3cl3", by_class["toned"])
+        self.assertEqual("sucl", by_class["toneless"])
+        self.assertEqual(set(typo_reach.CLASSES), set(by_class))
+        # One edit each: a tone key swapped, a key added, a key replaced.
+        self.assertEqual(len("su3cl3"), len(by_class["tone"]))
+        self.assertNotEqual("su3cl3", by_class["tone"])
+        self.assertEqual(len("sucl") + 1, len(by_class["stray"]))
+        self.assertEqual(len("sucl"), len(by_class["neighbor"]))
+        self.assertNotEqual("sucl", by_class["neighbor"])
+        self.assertEqual(cases, typo_reach.typo_cases("ㄋㄧˇ-ㄏㄠˇ", "你好", random.Random(1), z2k))
 
     def test_cer_counts_character_edits(self):
         self.assertEqual(bench.cer("你好", "你好"), 0.0)

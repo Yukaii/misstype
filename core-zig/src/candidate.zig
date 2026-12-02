@@ -57,6 +57,9 @@ pub const Candidate = struct {
     unresolved: i32,
     /// Part of `score` from learned (context-free) word picks.
     learned: f64 = 0,
+    /// Added by the recovery lane (`Lexicon.recover`): a typo reading
+    /// placed below the first candidate, in room of its own.
+    recovered: bool = false,
     alignment: []const Span = &.{},
     syllables: []const Syllable = &.{},
     runs: []const Range = &.{},

@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-11-26 (latest release v0.6.0, 2026-11-21).
+Last reviewed: 2026-12-02 (latest release v0.6.0, 2026-11-21).
 
 ## Platforms
 
@@ -89,8 +89,23 @@ Last reviewed: 2026-11-26 (latest release v0.6.0, 2026-11-21).
   Chinese after English, place names, learning measured with the model
   (bonuses unchanged), multi-character words in context (measured, no
   gain on synthetic typing, not adopted), place names under every common
-  reading. **Open, in order:** calibrate personas from the opt-in key
-  trace, settling a mid-typing re-split, casual Taiwanese vocabulary.
+  reading. Typo recovery (2026-12-02, issue #142): a one-key typo that
+  spells other valid syllables (比方 for 地方, a stray ㄟ making 怎麼北岸 of
+  怎麼辦) is offered one pick away below the first candidate, and live
+  conversion no longer leaves a typo in the first or last syllable raw;
+  first choice unchanged, 160 fewer / 1 more pick cases, unreachable
+  -2.0 / -1.5 points dev / holdout, at +27 % per-key p95 on dev
+  (`lab-notebook.md`, `tools/typo_reach.py`). Issue #143 (a tone repair
+  that cannot be picked back) is not reproduced yet: 400 wrong-tone words
+  all stay reachable; needs the reporter's keys. Learned typing slips
+  (experimental, off by default) are stricter (2026-12-02): about three
+  recent re-types or picks before a pair counts, Return on the decoder's own
+  repair is no evidence, evidence halves over 1,500 keys, and no repair of
+  a syllable typed right lands on a user dictionary word (要改 had become
+  爆改). **Open, in order:**
+  calibrate personas from the opt-in key trace, settling a mid-typing
+  re-split, casual Taiwanese vocabulary, the recovery lane's cost on long
+  toneless runs.
 - **Touch** (`core-zig/src/touch.zig`, `misstype-dev --touch`): on the real
   lexicon coordinate-aware decoding beats keyboard repair by 20–50 pp at
   jitter 0.10–0.12 without touching exact input (`tools/noise.py`,

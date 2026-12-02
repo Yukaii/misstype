@@ -317,7 +317,7 @@ fn replayRun(lexicon: *const core.Lexicon, a: Allocator, segments: []const core.
 
 fn replay(cli: Cli, a: Allocator, lexicon: *const core.Lexicon, composition: core.composition.Composition, expected: []const u8, user_lexicon: ?*const core.user_lexicon.UserLexicon) !void {
     const parsed = try composition.parsed(a);
-    const cut = try lexicon.livePendingCut(a, parsed.pending, true);
+    const cut = try lexicon.livePendingCut(a, parsed.pending, true, true);
     const segments = try composition.segments(a);
     for ([_]Model{ .aligned, .start_at_cursor }) |model| {
         const outcome = try replayRun(lexicon, a, segments, parsed.pending[0..cut], expected, model, user_lexicon);
@@ -690,6 +690,9 @@ fn loadLearned(cli: Cli, engine: *session_mod.Engine) !void {
         defer cli.gpa.free(data);
         engine.channel_learner.deinit();
         engine.channel_learner = core.channel.ChannelLearner.decode(cli.gpa, data) catch .init(cli.gpa);
+        // A channel file is only read when the typist learns slips; naming
+        // one means replaying with it.
+        engine.settings.channel_learning = true;
     };
 }
 
