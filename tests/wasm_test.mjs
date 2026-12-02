@@ -174,7 +174,11 @@ console.log("Test 10: Learned phrases and dictionary round trip...");
   if (ime.learnedCount() !== 0) throw new Error("clearLearned left phrases");
   if (!ime.loadLearned(saved) || ime.learnedCount() !== phrases.length) throw new Error("learned data did not round-trip");
   if (ime.loadLearned("not json")) throw new Error("malformed learned data was accepted");
-  const channel = fs.readFileSync(path.resolve(ROOT, "tests/capi/golden/swift/channel_model.json"), "utf8");
+  // The frozen Swift file's layout; its single slip is below a habit
+  // (about three since 2026-12-02), so it loads with no learned pair.
+  const frozen = fs.readFileSync(path.resolve(ROOT, "tests/capi/golden/swift/channel_model.json"), "utf8");
+  if (!ime.loadChannel(frozen) || ime.channelCount() !== 0) throw new Error("one-slip channel file did not load as no habit");
+  const channel = frozen.replace('"slips":{"m":{"u":1}}', '"slips":{"m":{"u":3}}');
   if (!ime.loadChannel(channel) || ime.channelCount() === 0 || ime.channelPairs().length !== ime.channelCount()) throw new Error("channel model did not load");
 
   if (!ime.setUserDictionary("測試 ㄘㄜˋ-ㄕˋ\n")) throw new Error("setUserDictionary failed");

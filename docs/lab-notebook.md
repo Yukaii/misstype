@@ -1834,9 +1834,22 @@ there); test: channel_test "a learned slip on a syllable typed right never
 lands on a user word". `misstype-dev --channel` now turns slip learning on,
 or the file was read and ignored.
 
-Open (design, not changed): the slip learner trusts very little evidence.
+Then the learner itself (same day, the typist's call: an accurate typist's
+slips are passing, not habits). The slip learner trusted very little evidence.
 In this state about 40 pairs sit below the generic cost 5 on 0.4-2.4
 slips, including pairs that are not neighbors (ㄧ/ㄅ), because the rate is
 per intended key and `prior_opportunities` is 50. An accurate typist's
 one-off slips become standing repairs, and accepting the decoder's repair
 with Return counts as more evidence (0.25 each).
+
+Changed: a pair is learned only from about three recent net slips
+(`min_slips` 2.5; evidence decays), only what the typist did counts (a
+Backspace re-type or a picked repair; Return on the decoder's own repair no
+longer adds 0.25), and evidence halves over 1,500 typed keys instead of
+3,000. A saved file drops its under-evidenced costs on load and keeps the
+counts. The reporter's file loses all of its about 40 pairs (none reached
+2.5); 要改 stays without the user-word guard too, and 爆改 still comes out
+for ㄅㄠ. No typing_eval persona learns slips, so the checks are the channel
+tests (one-off slips, load pruning, Return evidence) and the replay of the
+reporter's state. A real habit now needs about three re-types or picks
+before the decoder repairs it more readily.

@@ -189,12 +189,16 @@ test "evidence reads repairs and reverts" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     for (0..60) |_| try s.engine.channel_learner.observe(&(try retype(arena.allocator(), '/', 'p', "p")));
-    // Unchallenged repair: one weak slip, ㄕㄣ as the opportunity.
+    // Unchallenged repair: accepting the decoder's own repair with Return
+    // is no slip (it used to count 0.25 and fed on itself); ㄕㄣ still
+    // counts as an opportunity.
     const slips_before = pairValue(s.engine.channel_learner.slips, '/', 'p');
+    const opportunities_before = s.engine.channel_learner.opportunities.get('p') orelse 0;
     try s.typed("g/ ");
     try s.expectPreedit("深");
     try t.expectEqualStrings("深", (try s.enter()).commit.?);
-    try t.expect(pairValue(s.engine.channel_learner.slips, '/', 'p') > slips_before);
+    try t.expect(pairValue(s.engine.channel_learner.slips, '/', 'p') <= slips_before);
+    try t.expect((s.engine.channel_learner.opportunities.get('p') orelse 0) > opportunities_before);
     // The user picked the exact text over the repair: a revert.
     const reverts_before = pairValue(s.engine.channel_learner.reverts, '/', 'p');
     try s.typed("g/ ");
@@ -264,4 +268,31 @@ test "a learned slip on a syllable typed right never lands on a user word" {
     // Typed as the user word's own reading, it still wins.
     try s.typed("1l4e93");
     try s.expectPreedit("爆改");
+}
+
+test "one-off slips are not a habit" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var l = Learner.init(t.allocator);
+    defer l.deinit();
+    // Two re-types: no learned pair yet, however few ㄣ were typed.
+    for (0..2) |_| try l.observe(&(try retype(arena.allocator(), '/', 'p', "p")));
+    try t.expect(costOf(&l, '/', 'p') == null);
+    try t.expect(l.model() == null);
+    // The third makes it a habit: the repair gets cheaper than generic.
+    try l.observe(&(try retype(arena.allocator(), '/', 'p', "p")));
+    try t.expect(l.model() != null);
+    try t.expect(costOf(&l, '/', 'p').? < Learner.generic_cost);
+}
+
+test "a saved pair learned on too little evidence is dropped on load" {
+    // The reporter's file: ㄧ-for-ㄅ at cost 3.77 on 2.4 slips.
+    var l = try Learner.decode(t.allocator,
+        \\{"costs":{"u":{"1":3.774802301198429},"/":{"p":1.5}},"opportunities":{"1":69.8,"p":40},"reverts":{},"slips":{"u":{"1":2.4126505432469214},"/":{"p":12}}}
+    );
+    defer l.deinit();
+    try t.expect(costOf(&l, 'u', '1') == null);
+    // Evidence stays, so a real habit can still form; a strong pair stays.
+    try t.expect(pairValue(l.slips, 'u', '1') > 2);
+    try t.expectApproxEqAbs(@as(f64, 1.5), costOf(&l, '/', 'p').?, 1e-9);
 }

@@ -97,8 +97,10 @@ class Engine:
     def learn(self):
         self.type('su3'); self.send('tab'); self.send('d')
         assert self.send('enter')[1] == '尼'
-        self.type('sm'); self.send('bs'); self.type('u3')
-        assert self.send('enter')[1] == '尼'  # learned pick remains the top
+        # Three re-types (typed ㄩ, meant ㄧ): about three make a slip habit.
+        for _ in range(3):
+            self.type('sm'); self.send('bs'); self.type('u3')
+            assert self.send('enter')[1] == '尼'  # learned pick remains the top
 
     def mark(self):
         self.type('su3cl3')
@@ -117,6 +119,12 @@ def snapshot(directory):
         data = path.read_text()
         if name.endswith('.json'):
             data = json.loads(data)
+            if name == 'channel_model.json':
+                # The counts follow the learner's rules (stricter since
+                # 2026-12-02: about three slips before a cost), so compare
+                # the layout and the pairs, not the values.
+                data = {field: {k: sorted(v) if isinstance(v, dict) else None for k, v in data[field].items()}
+                        for field in sorted(data)}
             if name == 'user_phrases.json':
                 for entries in data.get('entries', {}).values():
                     for record in entries.values():
@@ -149,7 +157,8 @@ def run(path):
             engine = Engine(api, resources, directory)
             try:
                 assert engine.top('su3') == '尼'
-                assert api.engine_channel_pair_count(engine.engine) == 1
+                # The frozen Swift file holds one slip: kept, below a habit.
+                assert api.engine_channel_pair_count(engine.engine) == (1 if source is zig_dir else 0)
                 engine.type('su3cl3'); engine.send('left', 1); engine.send('left', 1)
                 assert engine.view()[5] == 2  # restart sees filed phrase, offers removal
                 engine.send('enter'); engine.send('esc'); engine.send('esc')

@@ -97,7 +97,12 @@ Last reviewed: 2026-12-02 (latest release v0.6.0, 2026-11-21).
   -2.0 / -1.5 points dev / holdout, at +27 % per-key p95 on dev
   (`lab-notebook.md`, `tools/typo_reach.py`). Issue #143 (a tone repair
   that cannot be picked back) is not reproduced yet: 400 wrong-tone words
-  all stay reachable; needs the reporter's keys. **Open, in order:**
+  all stay reachable; needs the reporter's keys. Learned typing slips
+  (experimental, off by default) are stricter (2026-12-02): about three
+  recent re-types or picks before a pair counts, Return on the decoder's own
+  repair is no evidence, evidence halves over 1,500 keys, and no repair of
+  a syllable typed right lands on a user dictionary word (要改 had become
+  爆改). **Open, in order:**
   calibrate personas from the opt-in key trace, settling a mid-typing
   re-split, casual Taiwanese vocabulary, the recovery lane's cost on long
   toneless runs.

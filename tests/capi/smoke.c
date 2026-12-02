@@ -480,8 +480,9 @@ void run_settings(const char *res) {
     misstype_engine_free(eng);
 }
 
-/* Personal channel model: a one-key Backspace re-type (typed ㄩ, meant ㄧ)
- * is learned only when enabled, survives set_settings, and clears. */
+/* Personal channel model: one-key Backspace re-types (typed ㄩ, meant ㄧ)
+ * are learned only when enabled and after about three of them (one is not a
+ * habit), survive set_settings, and clear. */
 static void retype_ni(misstype_session *s) {
     misstype_string_free(send(s, MISSTYPE_KEY_CHARACTER, "s", 0).commit);
     misstype_string_free(send(s, MISSTYPE_KEY_CHARACTER, "m", 0).commit);
@@ -526,6 +527,9 @@ void run_channel(const char *res) {
     misstype_engine_set_channel_learning(eng, 1);
     misstype_settings st = misstype_settings_default();
     misstype_engine_set_settings(eng, &st); /* keeps the channel flag */
+    retype_ni(s);
+    ASSERT(misstype_engine_channel_pair_count(eng) == 0, "one re-type is not a habit");
+    retype_ni(s);
     retype_ni(s);
     int32_t learned = misstype_engine_channel_pair_count(eng);
     ASSERT(learned == 1, "channel learns the re-type");

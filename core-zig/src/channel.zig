@@ -79,11 +79,21 @@ fn pairKey(typed: u8, intended: u8) u16 {
 pub const ChannelLearner = struct {
     pub const generic_cost = 5.0;
     pub const learned_floor = 1.2;
-    pub const half_life = 3000.0;
+    /// Typed keys over which evidence halves: a slip the typist stops
+    /// making fades within a day or two of typing (was 3000).
+    pub const half_life = 1500.0;
     pub const prior_opportunities = 50.0;
+    /// Net slips (after reverts) before a pair is learned at all, about
+    /// three recent ones (evidence decays): a one-off slip of an accurate
+    /// typist is not a habit. With 0.4-2.4 slips, about
+    /// 40 pairs of one real user had become standing repairs, ㄧ-for-ㄅ
+    /// among them, and turned 要改 into 爆改 (2026-12-02).
+    pub const min_slips = 2.5;
     pub const retype_weight = 1.0;
+    /// Only what the typist did counts: a Backspace re-type or a picked
+    /// repair. Accepting the decoder's own repair with Return is no
+    /// evidence (it used to count 0.25 and fed on itself).
     pub const picked_repair_weight = 1.0;
-    pub const unchallenged_repair_weight = 0.25;
     pub const revert_weight = 3.0;
     pub const step_down = 0.2;
     pub const step_up = 1.0;
@@ -151,6 +161,7 @@ pub const ChannelLearner = struct {
     pub fn target(self: *const ChannelLearner, typed: u8, intended: u8) f64 {
         const key = pairKey(typed, intended);
         const slip = @max(0, (self.slips.get(key) orelse 0) - revert_weight * (self.reverts.get(key) orelse 0));
+        if (slip < min_slips) return generic_cost;
         const prior = prior_opportunities;
         const rate = (slip + prior * exp(-generic_cost)) / ((self.opportunities.get(intended) orelse 0) + prior);
         return @min(generic_cost, @max(learned_floor, -log(rate)));
@@ -173,8 +184,9 @@ pub const ChannelLearner = struct {
             if (!slot.found_existing) slot.value_ptr.* = 0;
             slot.value_ptr.* += 1;
         }
-        const repair_weight: f64 = if (evidence.explicit) picked_repair_weight else unchallenged_repair_weight;
-        for (evidence.repaired.items) |pair| if (valid(pair)) try addTo(&self.slips, gpa, pair, repair_weight);
+        if (evidence.explicit) for (evidence.repaired.items) |pair| {
+            if (valid(pair)) try addTo(&self.slips, gpa, pair, picked_repair_weight);
+        };
         for (evidence.retypes) |pair| if (valid(pair)) try addTo(&self.slips, gpa, pair, retype_weight);
         for (evidence.reverts.items) |pair| if (valid(pair)) try addTo(&self.reverts, gpa, pair, 1);
         // Step every known pair toward its target.
@@ -278,6 +290,15 @@ pub const ChannelLearner = struct {
         try readPairs(gpa, root.get("slips") orelse return error.InvalidFormat, &out.slips);
         try readPairs(gpa, root.get("reverts") orelse return error.InvalidFormat, &out.reverts);
         try readPairs(gpa, root.get("costs") orelse return error.InvalidFormat, &out.costs);
+        // A file from before `min_slips` may hold pairs learned on too little
+        // evidence: drop their costs now, keep the counts.
+        var i: usize = 0;
+        while (i < out.costs.count()) {
+            const key = out.costs.keys()[i];
+            if (out.target(@intCast(key >> 8), @intCast(key & 0xFF)) >= generic_cost) {
+                out.costs.swapRemoveAt(i);
+            } else i += 1;
+        }
         try out.rebuildModel();
         return out;
     }
