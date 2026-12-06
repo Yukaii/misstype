@@ -1898,3 +1898,25 @@ unchanged (0 pick changes; the persona draws only its own seeds).
 / 12.2), which overstated toneless syllables and slips. Decoder changes
 should now report `measured` first. Limits: one typist, one week, Mac only;
 unnoticed slips are invisible to the trace, so the error rate is a floor.
+
+Follow-up (same day): which Fuzzy repair level suits which typist?
+`typing_eval.py --repair-strength` (new; passes the setting to the typed
+sessions), zh track, exact % / picks per 100 characters / unreachable %:
+
+| persona | off | light (Gentle) | standard | strong |
+|---|---|---|---|---|
+| clean | 88.2 / 1.72 / 0.0 | 88.2 / 1.72 / 0.0 | 88.2 / 1.72 / 0.0 | 87.4 / 1.84 / 0.0 |
+| clean-toneless | 71.5 / 4.55 / 1.0 | 71.5 / 4.55 / 1.0 | 71.5 / 4.55 / 1.0 | 70.2 / 4.74 / 1.2 |
+| careful | 85.6 / 1.79 / 2.7 | 86.0 / 1.88 / 1.5 | 86.0 / 1.88 / 1.5 | 85.3 / 2.00 / 1.4 |
+| measured | 81.7 / 2.50 / 2.5 | 82.3 / 2.56 / 1.2 | 82.3 / 2.56 / 1.2 | 81.6 / 2.65 / 1.5 |
+| average | 72.0 / 2.47 / 15.0 | 75.9 / 2.83 / 7.2 | 76.3 / 2.83 / 6.7 | 77.7 / 2.77 / 5.7 |
+| toneless | 60.3 / 4.55 / 16.9 | 62.4 / 4.79 / 12.0 | 62.4 / 4.81 / 11.9 | 62.6 / 5.00 / 10.1 |
+| sloppy | 36.2 / 4.45 / 51.9 | 39.9 / 5.84 / 40.7 | 39.8 / 6.04 / 39.7 | 41.4 / 6.41 / 35.6 |
+
+Gentle and Standard are nearly the same everywhere. Strong pays off only
+from about 3 % slips per key (average, sloppy) and costs accurate typists
+about a point of first choice plus twice the per-key p95 (measured 7.3 ->
+12.9 ms). For the measured typist Standard (the default) is best; Off
+leaves twice as many sentences unreachable. A habit-driven level would
+therefore only need one decision: Strong or not, from the typist's own
+noticed slip rate.

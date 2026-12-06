@@ -69,6 +69,7 @@ def cer(expected: str, got: str) -> float:
     return previous[-1] / max(len(expected), 1)
 
 CORPUS = Path(__file__).resolve().parent / "eval" / "typing_corpus.tsv"
+REPAIR: str | None = None  # --repair-strength
 PUNCT = set("，。？！：")
 
 
@@ -291,7 +292,8 @@ BIN = APP_BIN
 
 
 def run_batch(cases: list[Case], mixed_english: bool) -> None:
-    command = [str(BIN), "--session-batch", "-", "--show"] + (["--mixed-english"] if mixed_english else [])
+    command = [str(BIN), "--session-batch", "-", "--show"] + (["--mixed-english"] if mixed_english else []) \
+        + (["--repair-strength", REPAIR] if REPAIR else [])
     stdin = "".join(f"{case.keys}\t{case.expected}\n" for case in cases)
     proc = subprocess.run(command, input=stdin, capture_output=True, text=True, check=True, timeout=1800)
     lines = proc.stdout.splitlines()
@@ -497,6 +499,8 @@ def main() -> int:
     parser.add_argument("--failures", type=int, default=0, help="print N failing cases per track")
     parser.add_argument("--save", type=Path, help="write summary + per-case results (a baseline)")
     parser.add_argument("--baseline", type=Path, help="compare against a saved run")
+    parser.add_argument("--repair-strength", choices=["off", "light", "standard", "strong"],
+                        help="Fuzzy repair setting for the typed sessions (default: the engine's, standard)")
     parser.add_argument("--limit", type=int, default=15, help="fixed/broken cases to print")
     parser.add_argument("--fail-on-regression", action="store_true")
     parser.add_argument("--learning", default="",
@@ -510,6 +514,8 @@ def main() -> int:
     args = parser.parse_args()
     global BIN
     BIN = args.bin
+    global REPAIR
+    REPAIR = args.repair_strength
     if not BIN.exists():
         print("missing build: (cd core-zig && zig build -Doptimize=ReleaseFast)")
         return 2
