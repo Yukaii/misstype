@@ -69,6 +69,7 @@ def cer(expected: str, got: str) -> float:
     return previous[-1] / max(len(expected), 1)
 
 CORPUS = Path(__file__).resolve().parent / "eval" / "typing_corpus.tsv"
+REPAIR: str | None = None  # --repair-strength
 PUNCT = set("，。？！：")
 
 
@@ -80,6 +81,9 @@ class Persona:
     notice: float  # chance an error is fixed at once (Backspace, retype)
     tone_error: float = 0.0  # wrong tone key (toned styles)
     tone_omit: float = 0.5  # "partial": chance a syllable's tone is skipped
+    last_tone_omit: float | None = None  # "partial": the same for a run's last syllable
+    kinds: tuple = ()  # error-kind weights; () means ERROR_KINDS
+    run_styles: tuple = ()  # "partial": (style, weight) drawn per run of Chinese
 
 
 PERSONAS = [
@@ -92,6 +96,16 @@ PERSONAS = [
     Persona("toneless", "none", 0.03, 0.6),
     Persona("partial-tones", "partial", 0.03, 0.6, tone_error=0.02),
     Persona("sloppy", "none", 0.07, 0.3),
+    # Measured from the maintainer's opt-in key trace (tools/keylog_calibrate.py,
+    # 2,853 syllables, 2026-12; lab notebook): a fifth of syllables inside a
+    # run toneless, a third of last syllables; ~0.9 % of keys noticed slips,
+    # fixed on the next key; far-key substitutions as common as neighbours.
+    # Tones are chosen per run: 56 % of runs fully toned, 11 % toneless, the
+    # rest mixed.
+    Persona("measured", "partial", 0.013, 0.9, tone_error=0.002, tone_omit=0.3, last_tone_omit=0.28,
+            kinds=(("substitute", 0.28), ("substitute-far", 0.29), ("omit", 0.21),
+                   ("insert", 0.16), ("transpose", 0.05)),
+            run_styles=(("all", 0.56), ("none", 0.11), ("partial", 0.33))),
 ]
 # How mixed English is entered: Shift tap before the word, the word typed in
 # Zhuyin mode and Shift tapped after it, or no switch (mixed recognition).
@@ -99,6 +113,9 @@ ENGLISH_METHODS = ("shift-first", "shift-after", "no-switch")
 # Relative weights of error kinds (substitution of a neighbour dominates
 # keyboard typos; transpositions and omissions follow).
 ERROR_KINDS = (("substitute", 0.55), ("transpose", 0.2), ("omit", 0.15), ("insert", 0.1))
+# Keys a far substitution draws from: the Zhuyin symbol keys (a far slip is
+# usually the wrong symbol, ㄣ for ㄥ, not a random key).
+FAR_KEYS = sorted(set(ZHUYIN_TO_KEY.values()) - set("3467 "))
 
 
 @dataclass
@@ -155,9 +172,12 @@ class Typist:
                 self.keys.append(key)
                 i += 1
                 continue
-            kind = self.rng.choices([k for k, _ in ERROR_KINDS], [w for _, w in ERROR_KINDS])[0]
+            kinds = self.p.kinds or ERROR_KINDS
+            kind = self.rng.choices([k for k, _ in kinds], [w for _, w in kinds])[0]
             noticed = self.rng.random() < self.p.notice
             near = NEIGHBORS.get(key.lower(), [])
+            if kind == "substitute-far":  # a wrong Zhuyin key away from this one
+                near = [k for k in FAR_KEYS if k != key.lower() and k not in near] if key.lower() in FAR_KEYS else near
             if kind == "transpose" and i + 1 < len(word):
                 self.errors += 1
                 self.keys += [word[i + 1], key] + (["⌫", "⌫", key, word[i + 1]] if noticed else [])
@@ -178,10 +198,18 @@ class Typist:
             i += 1
 
     def chinese(self, readings: str) -> None:
-        for syllable in readings.split():
+        syllables = readings.split()
+        style = self.p.tones
+        if style == "partial" and self.p.run_styles:
+            style = self.rng.choices([k for k, _ in self.p.run_styles], [w for _, w in self.p.run_styles])[0]
+        for n, syllable in enumerate(syllables):
             base, tone = split_tone(syllable)
             self.letters([ZHUYIN_TO_KEY[s] for s in base])
-            if self.p.tones == "none" or (self.p.tones == "partial" and self.rng.random() < self.p.tone_omit):
+            omit = {"all": 0.0, "none": 1.0}.get(style, self.p.tone_omit)
+            if n == len(syllables) - 1 and self.p.last_tone_omit is not None and style != "none":
+                omit = max(omit, self.p.last_tone_omit)
+            # No draw when the style decides (keeps other personas' seeds stable).
+            if omit >= 1 or (omit and self.rng.random() < omit):
                 continue
             tone_key = TONE_TO_KEY[tone]
             if self.rng.random() < self.p.tone_error:
@@ -264,7 +292,8 @@ BIN = APP_BIN
 
 
 def run_batch(cases: list[Case], mixed_english: bool) -> None:
-    command = [str(BIN), "--session-batch", "-", "--show"] + (["--mixed-english"] if mixed_english else [])
+    command = [str(BIN), "--session-batch", "-", "--show"] + (["--mixed-english"] if mixed_english else []) \
+        + (["--repair-strength", REPAIR] if REPAIR else [])
     stdin = "".join(f"{case.keys}\t{case.expected}\n" for case in cases)
     proc = subprocess.run(command, input=stdin, capture_output=True, text=True, check=True, timeout=1800)
     lines = proc.stdout.splitlines()
@@ -470,6 +499,8 @@ def main() -> int:
     parser.add_argument("--failures", type=int, default=0, help="print N failing cases per track")
     parser.add_argument("--save", type=Path, help="write summary + per-case results (a baseline)")
     parser.add_argument("--baseline", type=Path, help="compare against a saved run")
+    parser.add_argument("--repair-strength", choices=["off", "light", "standard", "strong"],
+                        help="Fuzzy repair setting for the typed sessions (default: the engine's, standard)")
     parser.add_argument("--limit", type=int, default=15, help="fixed/broken cases to print")
     parser.add_argument("--fail-on-regression", action="store_true")
     parser.add_argument("--learning", default="",
@@ -483,6 +514,8 @@ def main() -> int:
     args = parser.parse_args()
     global BIN
     BIN = args.bin
+    global REPAIR
+    REPAIR = args.repair_strength
     if not BIN.exists():
         print("missing build: (cd core-zig && zig build -Doptimize=ReleaseFast)")
         return 2

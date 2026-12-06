@@ -1853,3 +1853,70 @@ for ㄅㄠ. No typing_eval persona learns slips, so the checks are the channel
 tests (one-off slips, load pruning, Return evidence) and the replay of the
 reporter's state. A real habit now needs about three re-types or picks
 before the decoder repairs it more readily.
+
+## A persona measured from a real key trace (2026-12-06)
+
+Question: `typing_eval.py`'s personas are assumptions. What does a week of
+the maintainer's real typing (opt-in key trace, keycodes only, kept under
+`.cache/keylog/`, never committed) say, and does a persona built from it
+reproduce those numbers?
+
+Trace: 58k key presses over a week, 8,660 in Zhuyin compositions, 2,853
+syllables, 1,082 compositions. `keylog_calibrate.py` now splits the tone
+habit and stops counting one pattern as a slip:
+
+- Tone habit: inside a composition 63 % of syllables end in a tone key, 16 %
+  in Space (first tone), 21 % toneless; the last syllable before commit is
+  toneless 36 %. Per multi-syllable composition 56 % are fully toned, 33 %
+  mixed, 11 % fully toneless: tones are chosen per run, not per syllable.
+  (An earlier self-report said "mostly toneless"; on the Mac it is mostly
+  toned.)
+- `tone-drop`: a tone deleted and replaced by the next syllable's initial
+  (24 cases) is the typist going toneless on purpose. Earlier these counted
+  as far-key substitutions; the noticed slip rate falls from 1.15 % to
+  0.88 % of keys.
+- Noticed slips: neighbour substitution 28 %, far substitution 29 %,
+  omission 21 %, insertion 16 %, transposition 5 %, tone change 1 %. 94 % are
+  fixed on the very next key. A candidate pick in 10 % of compositions, 6
+  Escapes in the week.
+
+Persona `measured`: partial tones drawn per run (all 0.56 / none 0.11 /
+partial 0.33 with 0.3 omission), last syllable toneless 0.28 otherwise,
+error 1.3 % per symbol key (tone and Space keys carry no slips in the
+typist, so this matches 0.88 % of all keys), notice 0.9, the measured kind
+mix with a new `substitute-far` kind (another Zhuyin key). Round trip
+(corpus typed by the persona, read back by the calibrator): inner
+63/16/21 %, last 52/12/36 %, runs 63/26/12 % (measured 56/33/11). Noticed
+omissions are retyped in place by the typist, so the calibrator cannot see
+them; the mix it reads back is only substitutions.
+
+`typing_eval` (ReleaseFast, all sets, 2 seeds): every other persona
+unchanged (0 pick changes; the persona draws only its own seeds).
+`measured` on zh: exact 82.3 %, picks 2.56 per 100 characters, fix keys
+0.74, unreachable 1.2 %; between `careful` (86.0 / 1.88 / 1.5) and
+`average` (76.3 / 2.83 / 6.7), far better than `partial-tones` (66.9 / 3.60
+/ 12.2), which overstated toneless syllables and slips. Decoder changes
+should now report `measured` first. Limits: one typist, one week, Mac only;
+unnoticed slips are invisible to the trace, so the error rate is a floor.
+
+Follow-up (same day): which Fuzzy repair level suits which typist?
+`typing_eval.py --repair-strength` (new; passes the setting to the typed
+sessions), zh track, exact % / picks per 100 characters / unreachable %:
+
+| persona | off | light (Gentle) | standard | strong |
+|---|---|---|---|---|
+| clean | 88.2 / 1.72 / 0.0 | 88.2 / 1.72 / 0.0 | 88.2 / 1.72 / 0.0 | 87.4 / 1.84 / 0.0 |
+| clean-toneless | 71.5 / 4.55 / 1.0 | 71.5 / 4.55 / 1.0 | 71.5 / 4.55 / 1.0 | 70.2 / 4.74 / 1.2 |
+| careful | 85.6 / 1.79 / 2.7 | 86.0 / 1.88 / 1.5 | 86.0 / 1.88 / 1.5 | 85.3 / 2.00 / 1.4 |
+| measured | 81.7 / 2.50 / 2.5 | 82.3 / 2.56 / 1.2 | 82.3 / 2.56 / 1.2 | 81.6 / 2.65 / 1.5 |
+| average | 72.0 / 2.47 / 15.0 | 75.9 / 2.83 / 7.2 | 76.3 / 2.83 / 6.7 | 77.7 / 2.77 / 5.7 |
+| toneless | 60.3 / 4.55 / 16.9 | 62.4 / 4.79 / 12.0 | 62.4 / 4.81 / 11.9 | 62.6 / 5.00 / 10.1 |
+| sloppy | 36.2 / 4.45 / 51.9 | 39.9 / 5.84 / 40.7 | 39.8 / 6.04 / 39.7 | 41.4 / 6.41 / 35.6 |
+
+Gentle and Standard are nearly the same everywhere. Strong pays off only
+from about 3 % slips per key (average, sloppy) and costs accurate typists
+about a point of first choice plus twice the per-key p95 (measured 7.3 ->
+12.9 ms). For the measured typist Standard (the default) is best; Off
+leaves twice as many sentences unreachable. A habit-driven level would
+therefore only need one decision: Strong or not, from the typist's own
+noticed slip rate.
