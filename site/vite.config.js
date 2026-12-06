@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync, writeFileSync, copyFileSync, mkdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv } from "vite";
 
 const here = import.meta.dirname;
 // What the editor was built from. Pages sets GITHUB_SHA, Vercel sets
@@ -48,27 +48,61 @@ function editorPwa() {
   };
 }
 
+// Injects GA4 gtag.js into the landing pages and editor when
+// VITE_GA_MEASUREMENT_ID is set. editor/oauth.html is excluded so OAuth
+// callback URLs are never sent to analytics.
+function googleAnalytics(measurementId) {
+  const id = (measurementId || "").trim();
+  if (!id) return null;
+  if (!/^G-[A-Z0-9]+$/i.test(id)) {
+    throw new Error(`Invalid VITE_GA_MEASUREMENT_ID: ${id}`);
+  }
+  const tracked = new Set(["index.html", "en/index.html", "editor/index.html"]);
+  return {
+    name: "misstype-google-analytics",
+    transformIndexHtml(_html, ctx) {
+      const rel = relative(here, ctx.filename).split("\\").join("/");
+      if (!tracked.has(rel)) return;
+      return [
+        {
+          tag: "script",
+          attrs: { async: true, src: `https://www.googletagmanager.com/gtag/js?id=${id}` },
+          injectTo: "head",
+        },
+        {
+          tag: "script",
+          children: `window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments)}gtag("js",new Date());gtag("config",${JSON.stringify(id)});`,
+          injectTo: "head",
+        },
+      ];
+    },
+  };
+}
+
 // Static pages, no framework. Relative base so the build works on a
 // GitHub Pages project URL (/misstype/) or a custom domain alike.
-export default defineConfig({
-  base: "./",
-  define: { __MISSTYPE_BUILD__: JSON.stringify(build) },
-  plugins: [editorPwa()],
-  resolve: {
-    // The misstype-wasm package lives outside site/ and has no node_modules of its own.
-    alias: { "@bjorn3/browser_wasi_shim": resolve(here, "node_modules/@bjorn3/browser_wasi_shim") },
-  },
-  server: { fs: { allow: [resolve(here, "..")] } },
-  build: {
-    // Keep the icon a cached file instead of inlining it into pages.
-    assetsInlineLimit: 0,
-    rollupOptions: {
-      input: {
-        main: resolve(here, "index.html"),
-        en: resolve(here, "en/index.html"),
-        editor: resolve(here, "editor/index.html"),
-        oauth: resolve(here, "editor/oauth.html"),
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, here, "VITE_");
+  return {
+    base: "./",
+    define: { __MISSTYPE_BUILD__: JSON.stringify(build) },
+    plugins: [editorPwa(), googleAnalytics(env.VITE_GA_MEASUREMENT_ID)].filter(Boolean),
+    resolve: {
+      // The misstype-wasm package lives outside site/ and has no node_modules of its own.
+      alias: { "@bjorn3/browser_wasi_shim": resolve(here, "node_modules/@bjorn3/browser_wasi_shim") },
+    },
+    server: { fs: { allow: [resolve(here, "..")] } },
+    build: {
+      // Keep the icon a cached file instead of inlining it into pages.
+      assetsInlineLimit: 0,
+      rollupOptions: {
+        input: {
+          main: resolve(here, "index.html"),
+          en: resolve(here, "en/index.html"),
+          editor: resolve(here, "editor/index.html"),
+          oauth: resolve(here, "editor/oauth.html"),
+        },
       },
     },
-  },
+  };
 });

@@ -1,7 +1,8 @@
 # Landing page
 
-Two plain HTML pages built with Vite (no framework, no web fonts, no
-trackers). `index.html` is Traditional Chinese, `en/index.html` English; both
+Two plain HTML pages built with Vite (no framework, no web fonts; optional GA4
+via `VITE_GA_MEASUREMENT_ID` on the landing pages and editor, disabled when
+unset). `index.html` is Traditional Chinese, `en/index.html` English; both
 share `style.css` and `demo.js`. Files in `public/` are copied as-is; the live
 demo's `misstype.wasm` and lexicons there are generated (gitignored) by
 `script/build_site_assets.sh`, which Pages runs before building. Run it once
