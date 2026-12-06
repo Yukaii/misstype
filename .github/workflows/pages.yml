@@ -94,6 +94,8 @@ jobs:
           # Public OAuth app key / client ID for the editor's cloud sync (docs/editor.md); unset hides it.
           VITE_DROPBOX_APP_KEY: ${{ vars.DROPBOX_APP_KEY }}
           VITE_GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          # Optional GA4 measurement ID for landing pages and editor; unset disables analytics.
+          VITE_GA_MEASUREMENT_ID: ${{ vars.GA_MEASUREMENT_ID }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site/dist
