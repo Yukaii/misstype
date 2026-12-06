@@ -1853,3 +1853,48 @@ for ㄅㄠ. No typing_eval persona learns slips, so the checks are the channel
 tests (one-off slips, load pruning, Return evidence) and the replay of the
 reporter's state. A real habit now needs about three re-types or picks
 before the decoder repairs it more readily.
+
+## A persona measured from a real key trace (2026-12-06)
+
+Question: `typing_eval.py`'s personas are assumptions. What does a week of
+the maintainer's real typing (opt-in key trace, keycodes only, kept under
+`.cache/keylog/`, never committed) say, and does a persona built from it
+reproduce those numbers?
+
+Trace: 58k key presses over a week, 8,660 in Zhuyin compositions, 2,853
+syllables, 1,082 compositions. `keylog_calibrate.py` now splits the tone
+habit and stops counting one pattern as a slip:
+
+- Tone habit: inside a composition 63 % of syllables end in a tone key, 16 %
+  in Space (first tone), 21 % toneless; the last syllable before commit is
+  toneless 36 %. Per multi-syllable composition 56 % are fully toned, 33 %
+  mixed, 11 % fully toneless: tones are chosen per run, not per syllable.
+  (An earlier self-report said "mostly toneless"; on the Mac it is mostly
+  toned.)
+- `tone-drop`: a tone deleted and replaced by the next syllable's initial
+  (24 cases) is the typist going toneless on purpose. Earlier these counted
+  as far-key substitutions; the noticed slip rate falls from 1.15 % to
+  0.88 % of keys.
+- Noticed slips: neighbour substitution 28 %, far substitution 29 %,
+  omission 21 %, insertion 16 %, transposition 5 %, tone change 1 %. 94 % are
+  fixed on the very next key. A candidate pick in 10 % of compositions, 6
+  Escapes in the week.
+
+Persona `measured`: partial tones drawn per run (all 0.56 / none 0.11 /
+partial 0.33 with 0.3 omission), last syllable toneless 0.28 otherwise,
+error 1.3 % per symbol key (tone and Space keys carry no slips in the
+typist, so this matches 0.88 % of all keys), notice 0.9, the measured kind
+mix with a new `substitute-far` kind (another Zhuyin key). Round trip
+(corpus typed by the persona, read back by the calibrator): inner
+63/16/21 %, last 52/12/36 %, runs 63/26/12 % (measured 56/33/11). Noticed
+omissions are retyped in place by the typist, so the calibrator cannot see
+them; the mix it reads back is only substitutions.
+
+`typing_eval` (ReleaseFast, all sets, 2 seeds): every other persona
+unchanged (0 pick changes; the persona draws only its own seeds).
+`measured` on zh: exact 82.3 %, picks 2.56 per 100 characters, fix keys
+0.74, unreachable 1.2 %; between `careful` (86.0 / 1.88 / 1.5) and
+`average` (76.3 / 2.83 / 6.7), far better than `partial-tones` (66.9 / 3.60
+/ 12.2), which overstated toneless syllables and slips. Decoder changes
+should now report `measured` first. Limits: one typist, one week, Mac only;
+unnoticed slips are invisible to the trace, so the error rate is a floor.

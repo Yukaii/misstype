@@ -10,10 +10,14 @@ MisstypeIME-keys.log, copied out by the user), or the old debug log's lines
 (written until 2026-10-09). It reports what can be measured from keys alone:
 
   - keystrokes in Zhuyin mode, syllables (slot-order segmentation), and the
-    share of syllables closed by a tone key (Space counts as first tone)
+    share of syllables closed by a tone key (Space counts as first tone);
+    split into tone keys and Space, syllables inside a composition and the
+    last one, and compositions fully toned, mixed or toneless
   - noticed errors: a run of Backspaces followed by retyped keys is aligned
     against the keys it deleted and classified as substitution (neighbour
-    key or not), transposition, omission, insertion, tone change or rewrite
+    key or not), transposition, omission, insertion, tone change or rewrite.
+    A tone deleted and replaced by the next syllable is `tone-drop`: the
+    typist chose to go toneless, not a slip, so it is not counted as one
   - candidate interaction: Down/arrow picks per composition, Escape aborts
 
 What it cannot see: errors the typist never noticed (the IME repaired or
@@ -76,24 +80,41 @@ def slot(key: str) -> int | None:
     return None
 
 
-def syllables(keys: list[str]) -> tuple[int, int]:
-    """(syllables, closed by a tone key) by Zhuyin slot order."""
-    count = toned = 0
+def closers(keys: list[str]) -> list[str]:
+    """How each syllable ended, by Zhuyin slot order: "tone" (ˊˇˋ˙),
+    "space" (first tone) or "none"."""
+    out: list[str] = []
     last = -1
     open_ = False
     for k in keys:
         if k in TONES and open_:
-            toned += 1
+            out[-1] = "space" if k == " " else "tone"
             open_, last = False, -1
             continue
         s = slot(k)
         if s is None:
             continue
         if not open_ or s <= last:
-            count += 1
+            out.append("none")
             open_ = True
         last = s
-    return count, toned
+    return out
+
+
+def syllables(keys: list[str]) -> tuple[int, int]:
+    """(syllables, closed by a tone key or Space)."""
+    ends = closers(keys)
+    return len(ends), sum(e != "none" for e in ends)
+
+
+def starts_syllable(before: list[str], key: str) -> bool:
+    """Whether `key` after `before` (the keys deleted ahead of it) opens a
+    new syllable rather than finishing the one left without its tone."""
+    s = slot(key)
+    if s is None:
+        return False
+    prior = slot(before[-1]) if before else None
+    return s == 0 or prior is None or s <= prior
 
 
 def classify(deleted: list[str], retyped: list[str]) -> str:
@@ -106,6 +127,8 @@ def classify(deleted: list[str], retyped: list[str]) -> str:
             a, b = deleted[diffs[0]], retyped[diffs[0]]
             if a in TONES and b in TONES:
                 return "tone"
+            if a in TONES and diffs[0] == len(deleted) - 1 and starts_syllable(deleted[:-1], b):
+                return "tone-drop"  # the tone went, the next syllable came instead
             return "substitution-neighbour" if neighbours(a, b) else "substitution-far"
         if len(diffs) == 2 and diffs[1] == diffs[0] + 1 and \
                 deleted[diffs[0]] == retyped[diffs[1]] and deleted[diffs[1]] == retyped[diffs[0]]:
@@ -165,7 +188,7 @@ def analyse(keys: list[str], stats: Counter, kinds: Counter) -> None:
             if deleted and retyped:
                 # Retyping may run on into new text; keep the best-matching prefix.
                 best = min((classify(deleted, retyped[:n]) for n in range(max(1, len(deleted) - 1), len(retyped) + 1)),
-                           key=lambda kind: ["unchanged", "tone", "substitution-neighbour", "transposition",
+                           key=lambda kind: ["unchanged", "tone", "tone-drop", "substitution-neighbour", "transposition",
                                              "omission", "insertion", "substitution-far", "rewrite"].index(kind))
                 kinds[best] += 1
             continue
@@ -179,10 +202,32 @@ def analyse(keys: list[str], stats: Counter, kinds: Counter) -> None:
         elif k in "←→":
             stats["cursor_moves"] += 1
         i += 1
-    count, toned = syllables(typed)
-    stats["syllables"] += count
-    stats["toned_syllables"] += toned
+    ends = closers(typed)
+    stats["syllables"] += len(ends)
+    stats["toned_syllables"] += sum(e != "none" for e in ends)
+    for n, end in enumerate(ends):
+        stats[f"{'last' if n == len(ends) - 1 else 'inner'}_{end}"] += 1
+    if len(ends) > 1:
+        inner = sum(e != "none" for e in ends[:-1])
+        stats["shape_" + ("toned" if inner == len(ends) - 1 else "toneless" if inner == 0 else "mixed")] += 1
     stats["compositions"] += 1
+
+
+NOT_SLIPS = ("unchanged", "rewrite", "tone-drop")
+
+
+def tone_habit(stats: Counter) -> dict:
+    """Tone keys vs Space vs none, inside a composition and on its last
+    syllable (often left toneless before Return or punctuation), and the
+    share of multi-syllable compositions whose inner syllables are all
+    toned, mixed or all toneless."""
+    out = {}
+    for where in ("inner", "last"):
+        total = max(sum(stats[f"{where}_{e}"] for e in ("tone", "space", "none")), 1)
+        out[where] = {e: round(stats[f"{where}_{e}"] / total, 3) for e in ("tone", "space", "none")}
+    shapes = max(sum(stats[f"shape_{s}"] for s in ("toned", "mixed", "toneless")), 1)
+    out["compositions"] = {s: round(stats[f"shape_{s}"] / shapes, 3) for s in ("toned", "mixed", "toneless")}
+    return out
 
 
 def calibrate(lines) -> dict:
@@ -190,15 +235,16 @@ def calibrate(lines) -> dict:
     kinds: Counter = Counter()
     for keys in compositions(lines):
         analyse(keys, stats, kinds)
-    slips = sum(v for k, v in kinds.items() if k not in ("unchanged", "rewrite"))
+    slips = sum(v for k, v in kinds.items() if k not in NOT_SLIPS)
     keys = max(stats["keys"], 1)
     return {
         "keys": stats["keys"], "compositions": stats["compositions"], "syllables": stats["syllables"],
         "tone_rate": round(stats["toned_syllables"] / max(stats["syllables"], 1), 3),
         "backspace_per_100_keys": round(100 * stats["backspaces"] / keys, 2),
         "noticed_slip_rate": round(slips / keys, 4),
+        "tones": tone_habit(stats),
         "noticed_mix": {k: round(v / max(slips, 1), 3) for k, v in sorted(kinds.items())
-                        if k not in ("unchanged", "rewrite")},
+                        if k not in NOT_SLIPS},
         "fix_kinds": dict(sorted(kinds.items())),
         "picks_per_composition": round(stats["picks"] / max(stats["compositions"], 1), 3),
         "escapes": stats["escapes"], "cursor_moves": stats["cursor_moves"],

@@ -64,6 +64,18 @@ class KeylogCalibrateTest(unittest.TestCase):
         self.assertEqual(lines[0], f"1760000000.000 key={CODE['s']} flags=0 en=0 latin=0 comp=0")
         self.assertEqual(kc.calibrate(lines)["syllables"], 2)
 
+    def test_tone_drop_is_not_a_slip(self):
+        # ㄋㄧˇ, the tone deleted, then ㄏㄠ: going toneless on purpose.
+        result = kc.calibrate(log("su3<cl!"))
+        self.assertEqual(result["fix_kinds"], {"tone-drop": 1})
+        self.assertEqual(result["noticed_slip_rate"], 0)
+
+    def test_tone_habit_split(self):
+        tones = kc.calibrate(log("su3cl!", "su cl3!", "sucl!"))["tones"]
+        self.assertEqual(tones["inner"], {"tone": 0.333, "space": 0.333, "none": 0.333})
+        self.assertEqual(tones["last"], {"tone": 0.333, "space": 0.0, "none": 0.667})
+        self.assertEqual(tones["compositions"], {"toned": 0.667, "mixed": 0.0, "toneless": 0.333})
+
     def test_picks_counted(self):
         self.assertEqual(kc.calibrate(log("su3__!"))["picks_per_composition"], 2.0)
 

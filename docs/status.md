@@ -72,9 +72,12 @@ Last reviewed: 2026-12-02 (latest release v0.6.0, 2026-11-21).
   59.2 -> 66.2 %, picks per 100 characters 5.87 -> 4.47, but 3 cases became
   unreachable through pick semantics (a pick re-decodes text the typist had
   accepted); after the pick fixes one case remains (settling a
-  mid-typing re-split). Typist personas are still
-  uncalibrated; an opt-in local key trace (Settings > Learning, keycodes
-  only, 2026-11-21) collects the data for `tools/keylog_calibrate.py`.
+  mid-typing re-split). An opt-in local key trace (Settings > Learning,
+  keycodes only, 2026-11-21) feeds `tools/keylog_calibrate.py`; the
+  `measured` persona (2026-12-06) is calibrated from a week of the
+  maintainer's typing: tones chosen per run (most runs toned, a tenth
+  toneless), ~0.9 % of keys noticed slips fixed at once. The other personas
+  stay as assumptions for comparison.
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /
@@ -103,7 +106,7 @@ Last reviewed: 2026-12-02 (latest release v0.6.0, 2026-11-21).
   repair is no evidence, evidence halves over 1,500 keys, and no repair of
   a syllable typed right lands on a user dictionary word (要改 had become
   爆改). **Open, in order:**
-  calibrate personas from the opt-in key trace, settling a mid-typing
+  settling a mid-typing
   re-split, casual Taiwanese vocabulary, the recovery lane's cost on long
   toneless runs.
 - **Touch** (`core-zig/src/touch.zig`, `misstype-dev --touch`): on the real
