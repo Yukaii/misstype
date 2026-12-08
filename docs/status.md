@@ -106,7 +106,7 @@ Last reviewed: 2026-12-08 (latest release v0.6.4, 2026-12-02).
   stronger evidence than Space (2026-12-08): reading it as another tone
   costs 5.0 instead of 4.0, so ㄗˋㄩㄢˊ stays 字元 instead of 資源; 25
   fewer / 17 more pick cases, every loss an injected wrong tone
-  (`lab-notebook.md`). Learned typing slips
+  (`lab-notebook.md`). `[` `]` type 「 」 (were 『 』). Learned typing slips
   (experimental, off by default) are stricter (2026-12-02): about three
   recent re-types or picks before a pair counts, Return on the decoder's own
   repair is no evidence, evidence halves over 1,500 keys, and no repair of
