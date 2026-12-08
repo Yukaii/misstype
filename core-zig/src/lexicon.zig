@@ -414,8 +414,11 @@ pub const Lexicon = struct {
         }
     };
 
+    const tone_mismatch_key_cost: f64 = 5.0;
+    const tone_mismatch_space_cost: f64 = 4.0;
+
     /// Reading options of one syllable, cheapest first (at most 16): exact
-    /// 0, toneless 0.5, explicit-tone mismatch 4.0, and with `fuzzy` the
+    /// 0, toneless 0.5, explicit-tone mismatch 5.0 (4.0 after Space), and with `fuzzy` the
     /// edit repairs (transpose 4, substitute/phonetic 5, insert/delete 6,
     /// generic tiers shifted by `repair_cost_offset`).
     pub fn alternatives(self: *const Lexicon, arena: Allocator, syllable: Syllable, fuzzy: bool, tone_tolerance: bool) ![]Option {
@@ -435,8 +438,13 @@ pub const Lexicon = struct {
             if (exact) |id| {
                 if (allow_unattested or self.isAttested(id)) try scored.add(arena, .{ .reading = id, .cost = 0, .correction = 0 });
             }
+            // A tone key (ˊˇˋ˙) is a deliberate choice; Space also ends a
+            // syllable before English or punctuation, so its first tone is
+            // weaker evidence (ㄗˋㄩㄢˊ 字元 must not become 資源; lab notebook,
+            // 2026-12-08).
+            const mismatch: f64 = if (syllable.tone.? == ' ') tone_mismatch_space_cost else tone_mismatch_key_cost;
             if (tone_tolerance) if (variants) |list| for (list.items) |variant| {
-                if (variant != exact and self.isAttested(variant)) try scored.add(arena, .{ .reading = variant, .cost = 4.0, .correction = 1 });
+                if (variant != exact and self.isAttested(variant)) try scored.add(arena, .{ .reading = variant, .cost = mismatch, .correction = 1 });
             };
         } else if (variants) |list| {
             for (list.items) |variant| {
