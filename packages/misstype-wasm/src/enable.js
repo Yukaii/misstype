@@ -301,7 +301,11 @@ export async function enable(options = {}) {
   }
 
   function flush() {
-    if (state?.preedit && ime.commit()) sync();
+    // commit() even with nothing composed (contract §4): it also ends the
+    // core's left context, so a word committed before a click or in another
+    // field never steers the next composition.
+    const composing = Boolean(state?.preedit);
+    if (ime.commit() && composing) sync();
   }
 
   function onKeyDown(e) {

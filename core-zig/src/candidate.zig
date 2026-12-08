@@ -60,6 +60,9 @@ pub const Candidate = struct {
     /// Added by the recovery lane (`Lexicon.recover`): a typo reading
     /// placed below the first candidate, in room of its own.
     recovered: bool = false,
+    /// Word-model ID of the last word, set and read only inside one
+    /// `Lexicon.decodeOptions` (its history for the next word).
+    lm_history: u32 = 0,
     alignment: []const Span = &.{},
     syllables: []const Syllable = &.{},
     runs: []const Range = &.{},

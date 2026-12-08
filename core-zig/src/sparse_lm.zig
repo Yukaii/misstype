@@ -45,6 +45,14 @@ pub const Table = struct {
         _ = table.lookup(full.key("</s>")) orelse return error.BadSparseModel;
         table.unknown = table.lookup(full.key("<unk>")) orelse return error.BadSparseModel;
         if (table.rowStart(0) != 0 or table.rowStart(n) != m) return error.BadSparseModel;
+        // Every pair's direct mass, by q, computed once (5M pairs, 16K q):
+        // the same `directPacked` values, so the same sums. Without the
+        // buffer each pair pays its own `@exp`.
+        const direct = std.heap.page_allocator.alloc(f64, @as(usize, 1) << pack.q_bits) catch null;
+        defer if (direct) |d| std.heap.page_allocator.free(d);
+        if (direct) |d| for (d, 0..) |*v, q| {
+            v.* = table.directPacked(@intCast(q));
+        };
         var unigram: f64 = 0;
         var previous_hash: u64 = 0;
         for (0..n) |id| {
@@ -68,7 +76,8 @@ pub const Table = struct {
                 if (target >= n or target == table.bos) return error.BadSparseModel;
                 if (previous_target) |last| if (target <= last) return error.BadSparseModel;
                 previous_target = target;
-                mass += table.directPacked(packed_pair & ((@as(u32, 1) << pack.q_bits) - 1));
+                const q = packed_pair & ((@as(u32, 1) << pack.q_bits) - 1);
+                mass += if (direct) |d| d[q] else table.directPacked(q);
             }
             if (@abs(mass - 1) > 1e-5) return error.BadSparseModel;
         }
@@ -91,6 +100,29 @@ pub const Table = struct {
     pub fn lookup(self: Table, want: u64) ?usize {
         var lo: usize = 0;
         var hi = self.vocabulary;
+        // Word hashes are sorted and near uniform: start where `want` would
+        // sit and widen a bracket around it (a few probes, not 17), then
+        // search inside it. Same answer as a search over the whole table.
+        const n = self.vocabulary;
+        if (n > 64) {
+            const guess: usize = @min(n - 1, @as(usize, @intCast((@as(u128, want) * n) >> 64)));
+            var step: usize = 32;
+            if (u64at(self.word(guess), 0) < want) {
+                lo = guess + 1;
+                while (lo < n and u64at(self.word(@min(n - 1, lo + step - 1)), 0) < want) {
+                    lo = @min(n, lo + step);
+                    step *= 2;
+                }
+                hi = @min(n, lo + step);
+            } else {
+                hi = guess + 1;
+                while (hi > 0 and u64at(self.word(hi -| step), 0) > want) {
+                    hi -|= step;
+                    step *= 2;
+                }
+                lo = hi -| step;
+            }
+        }
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const have = u64at(self.word(mid), 0);
@@ -184,6 +216,32 @@ pub const Table = struct {
 };
 
 pub const fixture = [_]u8{ 77, 83, 76, 77, 1, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 232, 63, 211, 237, 100, 102, 27, 62, 30, 26, 85, 85, 213, 62, 0, 0, 128, 63, 94, 83, 145, 103, 27, 232, 98, 30, 171, 170, 170, 61, 0, 0, 128, 63, 18, 76, 227, 47, 24, 138, 212, 111, 0, 0, 0, 0, 51, 51, 51, 62, 153, 234, 39, 212, 26, 1, 212, 123, 171, 170, 234, 62, 0, 0, 128, 63, 225, 185, 111, 214, 77, 224, 1, 230, 171, 170, 42, 61, 0, 0, 128, 63, 2, 0, 0, 0, 0, 0, 0, 0, 51, 51, 83, 63 };
+
+test "the bracketed lookup finds what a linear scan finds" {
+    const n = 5000;
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    var hashes: [n]u64 = undefined;
+    for (&hashes) |*h| h.* = random.int(u64);
+    // Clustered keys too: the guess can land far from them.
+    for (hashes[0..200], 0..) |*h, i| h.* = 0xffff_ff00_0000_0000 + i * 3;
+    std.mem.sort(u64, &hashes, {}, std.sort.asc(u64));
+    var words: [n * 16]u8 = @splat(0);
+    for (hashes, 0..) |h, i| std.mem.writeInt(u64, words[i * 16 ..][0..8], h, .little);
+    const table: Table = .{ .words = &words, .pairs = &.{}, .vocabulary = n };
+    for (hashes, 0..) |h, i| {
+        if (i > 0 and hashes[i - 1] == h) continue;
+        try std.testing.expectEqual(@as(?usize, i), table.lookup(h));
+    }
+    for ([_]u64{ 0, 1, std.math.maxInt(u64), hashes[0] -| 1, hashes[n - 1] +| 1, 0xffff_ff00_0000_0001 }) |missing| {
+        if (std.mem.indexOfScalar(u64, &hashes, missing) != null) continue;
+        try std.testing.expectEqual(@as(?usize, null), table.lookup(missing));
+    }
+    for (0..2000) |_| {
+        const probe = random.int(u64);
+        try std.testing.expectEqual(std.mem.indexOfScalar(u64, &hashes, probe), table.lookup(probe));
+    }
+}
 
 test "sparse backoff stays normalized after dropping all other pairs" {
     const table = try Table.parse(&fixture);

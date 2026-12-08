@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-02 (latest release v0.6.0, 2026-11-21).
+Last reviewed: 2026-12-08 (latest release v0.6.4, 2026-12-02).
 
 ## Platforms
 
@@ -64,15 +64,17 @@ Last reviewed: 2026-12-02 (latest release v0.6.0, 2026-11-21).
   candidates (`lab-notebook.md`). A pruned HPLT word-pair model
   (MSLM v2, 22 MB, evaluation sentences excluded from training) lifts that
   to 82.2 % / 64.5 % and halves dev/holdout picks, at +1 ms per-key p95.
-  It ships in `Resources/` (2026-11-21, MSLM v3, 22.8 MB, CC0) with
+  It ships in `Resources/` (2026-11-21, MSLM v3, 22.8 MB, CC0; rebuilt
+  2026-12-08 with Kneser-Ney backoff, converted documents at 0.6 and the
+  everyday vocabulary below, same size and per-key cost) with
   `place_names.tsv` (33,802 Taiwan road, village and district names, Open
   Government Data License v1), which the core loads only together with the
   model; macOS and Linux bundle both, the web demo does not.
   `MISSTYPE_NO_WORD_MODEL` turns both off. Spent `external_v1` on it (2026-11-21): zh exact
   59.2 -> 66.2 %, picks per 100 characters 5.87 -> 4.47, but 3 cases became
   unreachable through pick semantics (a pick re-decodes text the typist had
-  accepted); after the pick fixes one case remains (settling a
-  mid-typing re-split). An opt-in local key trace (Settings > Learning,
+  accepted); after the pick fixes and the settling fix (2026-12-08) none
+  remains. An opt-in local key trace (Settings > Learning,
   keycodes only, 2026-11-21) feeds `tools/keylog_calibrate.py`; the
   `measured` persona (2026-12-06) is calibrated from a week of the
   maintainer's typing: tones chosen per run (most runs toned, a tenth
@@ -105,10 +107,44 @@ Last reviewed: 2026-12-02 (latest release v0.6.0, 2026-11-21).
   recent re-types or picks before a pair counts, Return on the decoder's own
   repair is no evidence, evidence halves over 1,500 keys, and no repair of
   a syllable typed right lands on a user dictionary word (要改 had become
-  爆改). **Open, in order:**
-  settling a mid-typing
-  re-split, casual Taiwanese vocabulary, the recovery lane's cost on long
-  toneless runs.
+  爆改). Decoder speed (2026-12-08): the same candidates at about a fifth
+  of the time; per-key p95 with the word model 8.4 -> 1.4 ms (single
+  process; `typing_eval` zh dev 33.9 -> 4.9 ms under 8 jobs), below where
+  it stood before the recovery lane; model load 156 -> 119 ms and peak RSS
+  -19 MB through the C ABI (`lab-notebook.md`). Skipping the lane while the
+  list is hidden would save about 40 % more but changes what `View`
+  reports, a contract decision. Correctness on top of it (2026-12-08,
+  `lab-notebook.md`; with the model per-key p95 +0.04 ms, none without):
+  only the clean head of a run settles, so a repaired word can no longer
+  hold a syllable split the whole input left (天氣即時預報粉絲團 reachable
+  again), and a pick from the word cursor's list no longer turns a
+  toneless head raw (a bug since before the model): with the model 20
+  fewer / 0 more picks on `typing_eval`. The word model reads the word the
+  session last committed as a composition's left context (a clause after
+  Return or chunked auto-commit: cv-legacy second clauses +1.3 / +2.1
+  points toned / toneless), mixed with sentence start by the model's own
+  end-of-sentence chance, so an unrelated next sentence loses nothing; it
+  ends on focus loss, any key the app receives and punctuation.
+  `prepare_lexicon.py` adds everyday Taiwanese readings to words the
+  dictionary has, never on a reading another word owns: 這/那/哪 fusions
+  (這個 ㄓㄟˋ-ㄍㄜ˙, 那些 ㄋㄟˋ-ㄒㄧㄝ), 垃圾 ㄌㄚ-ㄐㄧ and four more, 不 words
+  with the citation ㄅㄨˋ; colloquially typed sentences 72.7 -> 83.8 %
+  toned, 60.6 -> 74.7 % toneless, dictionary readings unchanged.
+  Everyday vocabulary (2026-12-08, `lab-notebook.md`): 109 words the
+  dictionary lacked (已讀不回, 載具, 統編, 連假, 補班, 手搖飲, 半糖, 一卡通,
+  閃退, 網紅 ...) in `local_phrases.tsv`, scored by a frequency fit, and the
+  word model rebuilt with them as words plus a Kneser-Ney lower order
+  (no format or runtime change). With the model, against the build before:
+  cv-legacy 81.1 -> 82.3 % toned, 64.2 -> 65.4 % toneless; everyday
+  sentences 53.7 -> 80.0 % / 27.4 -> 51.6 %; `typing_eval` 55 more exact
+  sentences and 63 fewer picks (clean-toneless picks per 100 characters
+  2.49 -> 2.32), 3 sloppy cases newly unreachable and 9 newly reachable;
+  per-key p95 unchanged (1.4 ms). Without the model 25 fewer / 0 more
+  picks.
+  **Open, in order:** the 3 sloppy cases the rebuild made unreachable, and
+  vocabulary from real typing rather than one curated pass; the colloquial
+  readings that collide with another word (那個 ㄋㄟˋ vs 內閣, 不是 ㄅㄨˋ),
+  measured on real typing.
 - **Touch** (`core-zig/src/touch.zig`, `misstype-dev --touch`): on the real
   lexicon coordinate-aware decoding beats keyboard repair by 20–50 pp at
   jitter 0.10–0.12 without touching exact input (`tools/noise.py`,

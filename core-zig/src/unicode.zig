@@ -211,8 +211,15 @@ pub fn equal(a: []const u8, b: []const u8) bool {
     if (std.mem.eql(u8, a, b)) return true;
     // Distinct stable starters cannot become canonically equivalent. Stop
     // at their first difference instead of scanning both complete sentences.
-    var a_it = scalars(a);
-    var b_it = scalars(b);
+    // Equal scalars are equal bytes, so skip the shared byte prefix (decoder
+    // candidates share most of theirs) and start at the scalar holding the
+    // first differing byte: the same first differing pair as a full walk.
+    var start = std.mem.indexOfDiff(u8, a, b) orelse return true;
+    if (start < a.len and start < b.len) {
+        while (start > 0 and a[start] & 0xC0 == 0x80) start -= 1;
+    }
+    var a_it: std.unicode.Utf8Iterator = .{ .bytes = a, .i = start };
+    var b_it: std.unicode.Utf8Iterator = .{ .bytes = b, .i = start };
     while (true) {
         const ac = a_it.nextCodepoint() orelse return false;
         const bc = b_it.nextCodepoint() orelse return false;
@@ -233,6 +240,14 @@ test "canonical equality preserves original spelling" {
     try std.testing.expect(equal("é", "e\u{301}"));
     try std.testing.expect(equal("각", "각"));
     try std.testing.expect(!equal("你", "尼"));
+    // A shared prefix is skipped by bytes; the first difference still decides.
+    try std.testing.expect(equal("今天café", "今天cafe\u{301}"));
+    try std.testing.expect(!equal("今天你好", "今天尼好"));
+    try std.testing.expect(!equal("今天", "今天好"));
+    try std.testing.expect(!equal("今天好", "今天"));
+    // Same lead byte, different continuation bytes (你 E4 BD A0, 佢 E4 BD A2).
+    try std.testing.expect(!equal("我你", "我佢"));
+    try std.testing.expect(equal("ㄅe\u{301}x", "ㄅéx"));
 }
 
 fn simpleScalar(cp: u21) bool {
@@ -255,7 +270,9 @@ fn graphemeBreak(previous: u21, current: u21, state: *i32) bool {
     }
     return utf8proc_grapheme_break_stateful(previous, current, state);
 }
-fn canonicalStable(text: []const u8) bool {
+/// Only scalars without decomposition or combining class: canonical
+/// equality with another stable text is byte equality.
+pub fn canonicalStable(text: []const u8) bool {
     var it = scalars(text);
     while (it.nextCodepoint()) |cp| if (!(cp < 128 or simpleScalar(cp))) return false;
     return true;

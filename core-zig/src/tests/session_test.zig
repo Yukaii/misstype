@@ -1168,3 +1168,146 @@ test "Return after the run is closed, or on a backtick run, stays Chinese" {
         try t.expect(!s.engine.english);
     }
 }
+
+// MARK: Committed context, settling, picks in a cursor walk (2026-12-08)
+
+/// MWLM built by tools/word_lm.py `export` from 4 x 跑 得 快, 6 x 我 的 書,
+/// 6 x 好: 的 is the commoner word, but 得 follows 跑.
+const context_model = [_]u8{ 77, 87, 76, 77, 1, 0, 0, 0, 11, 0, 0, 0, 10, 0, 0, 0, 52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 232, 63, 235, 209, 181, 129, 242, 91, 91, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70, 169, 99, 102, 27, 204, 27, 26, 6, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 23, 10, 170, 102, 27, 178, 111, 26, 4, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 210, 224, 174, 102, 27, 62, 116, 26, 4, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 80, 111, 35, 109, 27, 193, 212, 39, 6, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 250, 161, 108, 116, 27, 74, 75, 51, 6, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 118, 203, 153, 116, 27, 91, 127, 51, 6, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 18, 76, 227, 47, 24, 138, 212, 111, 0, 0, 0, 0, 16, 0, 0, 0, 3, 0, 0, 0, 153, 234, 39, 212, 26, 1, 212, 123, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 67, 36, 217, 165, 27, 241, 86, 138, 4, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 225, 185, 111, 214, 77, 224, 1, 230, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70, 169, 99, 102, 27, 204, 27, 26, 153, 234, 39, 212, 26, 1, 212, 123, 6, 0, 0, 0, 23, 10, 170, 102, 27, 178, 111, 26, 210, 224, 174, 102, 27, 62, 116, 26, 4, 0, 0, 0, 210, 224, 174, 102, 27, 62, 116, 26, 153, 234, 39, 212, 26, 1, 212, 123, 4, 0, 0, 0, 80, 111, 35, 109, 27, 193, 212, 39, 250, 161, 108, 116, 27, 74, 75, 51, 6, 0, 0, 0, 250, 161, 108, 116, 27, 74, 75, 51, 153, 234, 39, 212, 26, 1, 212, 123, 6, 0, 0, 0, 118, 203, 153, 116, 27, 91, 127, 51, 80, 111, 35, 109, 27, 193, 212, 39, 6, 0, 0, 0, 18, 76, 227, 47, 24, 138, 212, 111, 70, 169, 99, 102, 27, 204, 27, 26, 6, 0, 0, 0, 18, 76, 227, 47, 24, 138, 212, 111, 118, 203, 153, 116, 27, 91, 127, 51, 6, 0, 0, 0, 18, 76, 227, 47, 24, 138, 212, 111, 67, 36, 217, 165, 27, 241, 86, 138, 4, 0, 0, 0, 67, 36, 217, 165, 27, 241, 86, 138, 23, 10, 170, 102, 27, 178, 111, 26, 4, 0, 0, 0 };
+
+const context_rows = h.tsv(
+    \\ㄆㄠˇ|跑|-5
+    \\ㄉㄜ˙|的|-4
+    \\ㄉㄜ˙|得|-4
+    \\ㄨㄛˇ|我|-5
+    \\ㄏㄠˇ|好|-5
+    \\
+);
+
+fn contextSession() !*Harness {
+    const s = try Harness.init(context_rows);
+    errdefer s.deinit();
+    try s.engine.decoder.setWordModel(&context_model);
+    s.engine.decoder.word_model_weight = 0.5;
+    return s;
+}
+
+test "the word committed before a composition is its context" {
+    const s = try contextSession();
+    defer s.deinit();
+    // Fresh: 的, the commoner word.
+    try s.typed("2k7");
+    try s.expectPreedit("的");
+    _ = try s.escape();
+    try s.typed("ql3");
+    try t.expectEqualStrings("跑", (try s.enter()).commit.?);
+    // After a committed 跑 the model reads 得.
+    try s.typed("2k7");
+    try s.expectPreedit("得");
+    try t.expectEqualStrings("得", (try s.enter()).commit.?);
+    // Off: sentence start again.
+    s.engine.decoder.committed_context = false;
+    try s.typed("ql3");
+    _ = try s.enter();
+    try s.typed("2k7");
+    try s.expectPreedit("的");
+}
+
+test "committed context ends with focus loss, Escape, a passed key or punctuation" {
+    const s = try contextSession();
+    defer s.deinit();
+    const Step = enum { host_commit, escape, passed_key, punctuation };
+    for ([_]Step{ .host_commit, .escape, .passed_key, .punctuation }) |step| {
+        try s.typed("ql3");
+        switch (step) {
+            // Focus loss and client resets reach the core as `commit()`.
+            .host_commit => _ = try s.session.commit(),
+            .escape => {
+                _ = try s.enter();
+                try s.typed("ji3");
+                _ = try s.escape();
+            },
+            .passed_key => {
+                _ = try s.enter();
+                try t.expect(!(try s.left()).consumed);
+            },
+            .punctuation => {
+                _ = try s.chr(",", session_mod.mod_shift, ",");
+                _ = try s.escape(); // the punctuation menu
+                try t.expectEqualStrings("跑，", (try s.enter()).commit.?);
+            },
+        }
+        try s.typed("2k7");
+        s.session.settings = s.engine.settings;
+        try s.expectPreedit("的");
+        _ = try s.escape();
+    }
+}
+
+test "a chunked auto-commit leaves its last word as the rest's context" {
+    const s = try contextSession();
+    defer s.deinit();
+    s.settings().auto_commit_syllables = 2;
+    var chunk: ?[]const u8 = null;
+    for (try s.typeKeys("ji3ql32k7")) |r| if (r.commit) |c| {
+        chunk = c;
+    };
+    // The head went out as a chunk; the rest is decoded after its last word.
+    try t.expect(chunk != null);
+    try t.expectEqual(.word, s.session.before);
+    try t.expect(std.mem.endsWith(u8, chunk.?, s.session.before_word[0..s.session.before_len]));
+}
+
+const settle_rows = h.tsv(
+    \\ㄋㄧˇ|你|-5
+    \\ㄏㄠˇ|好|-5
+    \\ㄋㄧˇ-ㄏㄠˇ|你好|-3
+    \\ㄇㄚ˙|嗎|-4
+    \\
+);
+
+test "only the clean head of a run settles" {
+    const s = try Harness.init(settle_rows);
+    defer s.deinit();
+    // Typed right: 你好 is three syllables back and settles.
+    try s.typed("su3cl3a87su3cl3a87");
+    try s.expectPreedit("你好嗎你好嗎");
+    try t.expect(!s.session.settled_pins.isEmpty());
+    _ = try s.escape();
+    // ㄇ for ㄋ: the same text through a repair. Its split may still change,
+    // and characters after it are pinned by offset behind it, so nothing in
+    // the run settles.
+    try s.typed("au3cl3a87su3cl3a87");
+    try s.expectPreedit("你好嗎你好嗎");
+    try t.expect(s.session.settled_pins.isEmpty());
+    _ = try s.escape();
+    s.engine.decoder.settle_requires_clean = false;
+    try s.typed("au3cl3a87su3cl3a87");
+    try t.expect(!s.session.settled_pins.isEmpty());
+}
+
+test "a selection key in the word cursor decodes without the walk's caret" {
+    const s = try Harness.init(h.tsv(
+        \\ㄋㄧˇ|你|-5
+        \\ㄏㄠˇ|好|-5
+        \\ㄋㄧˇ-ㄏㄠˇ|你好|-3
+        \\ㄇㄚ˙|嗎|-4
+        \\ㄇㄚˊ|麻|-6
+        \\
+    ));
+    defer s.deinit();
+    // Toneless, the first syllable mistyped (ㄇ for ㄋ).
+    try s.typed("aucla8");
+    try s.expectPreedit("你好嗎");
+    _ = try s.left(); // focus 嗎: the caret parks after ㄇㄧㄏㄠ
+    _ = try s.down();
+    // Picking 麻 with a selection key re-decodes; with the caret still
+    // there ㄇㄧㄏㄠ was one raw syllable (ㄇㄧㄏㄠ麻).
+    const listed = (try s.view()).candidates;
+    var slot: ?usize = null;
+    for (listed, 0..) |c, i| if (std.mem.eql(u8, c, "麻")) {
+        slot = i;
+    };
+    _ = try s.chr(session_mod.default_keys[slot.?..][0..1], 0, session_mod.default_keys[slot.?..][0..1]);
+    try s.expectPreedit("你好麻");
+}

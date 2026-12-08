@@ -249,15 +249,19 @@ pub const UserLexicon = struct {
     /// every word of the last run ending `keep` syllables before its end
     /// (`keep_single` for one-character words), one per UTF-16 unit
     /// ("run#@offset" -> unit).
-    pub fn settled(gpa: Allocator, top: Candidate, keep: usize, keep_single: usize) !UserLexicon {
+    /// `eligible`, when given, is per word of `top.alignment`: a word it
+    /// marks false never settles (the session passes false for words read
+    /// through a repair, which may still re-split).
+    pub fn settled(gpa: Allocator, top: Candidate, keep: usize, keep_single: usize, eligible: ?[]const bool) !UserLexicon {
         var out = UserLexicon.init(gpa);
         errdefer out.deinit();
         if (top.runs.len == 0) return out;
         const last_run = top.runs[top.runs.len - 1];
         var key_buf: std.ArrayList(u8) = .empty;
         defer key_buf.deinit(gpa);
-        for (top.alignment) |word| {
+        for (top.alignment, 0..) |word, index| {
             if (word.chars.end > top.utf16_len) continue;
+            if (eligible) |e| if (!e[index]) continue;
             const in_last = last_run.contains(word.syllables.start);
             const word_keep = if (word.chars.end - word.chars.start == 1) keep_single else keep;
             if (in_last and @as(i64, word.syllables.end) > @as(i64, last_run.end) - @as(i64, @intCast(word_keep))) continue;

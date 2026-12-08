@@ -2,6 +2,8 @@
 
 No downloads. Counts every pair, including BOS/EOS, with absolute-discount
 backoff and add-one unigram smoothing. Decoding lives exclusively in Zig.
+`--split-converted` writes native and machine-converted documents as two
+full models for `prune_word_lm.py --weights` (smoothing is chosen there).
 """
 import argparse
 from collections import Counter
@@ -40,19 +42,29 @@ EXCLUDED = '<excluded>'  # count of skipped runs, popped before export
 exclude = frozenset()
 
 
-def initialize(path, excluded=(), drop=False):
-    global lex, exclude, drop_converted
+def initialize(path, excluded=(), drop=False, split=False):
+    global lex, exclude, drop_converted, split_converted
     lex = Lex(Path(path))
     exclude = frozenset(excluded)
     drop_converted = drop
+    split_converted = split
+
+
+split_converted = False
 
 
 def count_batch(texts):
-    uni, pairs = Counter(), Counter()
+    """(unigram, pair) counters; with split_converted, a list of two such
+    pairs: [native documents, documents with a conversion marker]."""
+    classes = [(Counter(), Counter()) for _ in range(2 if split_converted else 1)]
     for text in texts:
-        if drop_converted and CONVERTED.search(text):
-            uni[CONVERTED_DOC] += 1  # machine-converted from Simplified (any marker): not native usage
+        converted = bool((drop_converted or split_converted) and CONVERTED.search(text))
+        if converted and drop_converted:
+            classes[0][0][CONVERTED_DOC] += 1  # machine-converted from Simplified (any marker): not native usage
             continue
+        uni, pairs = classes[1 if converted and split_converted else 0]
+        if converted:
+            uni[CONVERTED_DOC] += 1
         # A clause is Han text with English words or numbers inside it, up to
         # punctuation; each latin run is one LATIN token, so the model learns
         # what follows `check` in 幫我check一下 rather than a sentence start.
@@ -73,7 +85,7 @@ def count_batch(texts):
             words.append(EOS)
             uni.update(words)
             pairs.update(zip([BOS] + words[:-1], words))
-    return uni, pairs
+    return classes if split_converted else classes[0]
 
 
 def export(vocab, uni, pairs):
@@ -115,6 +127,9 @@ def main():
                         'tools/place_names.py output; their hashes go into the manifest')
     p.add_argument('--drop-converted', action='store_true',
                    help='skip documents with any Simplified->Traditional conversion marker (這里, 關系, 對于, ...)')
+    p.add_argument('--split-converted', action='store_true',
+                   help='count documents with a conversion marker into a second model: writes OUT-native.bin and '
+                        'OUT-converted.bin, which prune_word_lm.py --source ... --weights combines')
     p.add_argument('--exclude', type=Path, action='append', default=[],
                    help='text file, one sentence per line (first TSV field): Han runs equal to one are not counted')
     args = p.parse_args()
@@ -140,14 +155,18 @@ def main():
                       if line and not line.startswith('#')]
         combined.write_text(''.join(parts), encoding='utf-8')
         args.lexicon = combined
-    unigram, pairs, provenance = Counter(), Counter(), []
+    if args.drop_converted and args.split_converted:
+        raise ValueError('--drop-converted and --split-converted exclude each other')
+    classes = [(Counter(), Counter()) for _ in range(2 if args.split_converted else 1)]
+    provenance = []
     names = {}  # one string object per word: a full-shard count holds tens of millions of pairs
 
     def intern(word):
         return names.setdefault(word, word)
 
     limit = args.documents or None
-    with Pool(args.jobs, initializer=initialize, initargs=(str(args.lexicon), excluded, args.drop_converted)) as pool:
+    with Pool(args.jobs, initializer=initialize,
+              initargs=(str(args.lexicon), excluded, args.drop_converted, args.split_converted)) as pool:
         for name, expected in sources['files'].items():
             path = args.shards / Path(name).name
             digest = hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()
@@ -158,27 +177,32 @@ def main():
                 texts.extend(batch.column(0).to_pylist()[:(limit or 1 << 62) - len(texts)])
                 if limit and len(texts) == limit:
                     break
-            for u, b in pool.imap(count_batch, [texts[i:i+100] for i in range(0, len(texts), 100)]):
-                unigram.update(u)
-                for (prev, word), count in b.items():
-                    pairs[(intern(prev), intern(word))] += count
+            for result in pool.imap(count_batch, [texts[i:i+100] for i in range(0, len(texts), 100)]):
+                for (unigram, pairs), (u, b) in zip(classes, result if args.split_converted else [result]):
+                    unigram.update(u)
+                    for (prev, word), count in b.items():
+                        pairs[(intern(prev), intern(word))] += count
             provenance.append({'file': name, 'sha256': digest, 'documents': len(texts)})
-            print(f'{name}: {len(texts)} documents; {sum(unigram.values())} target tokens; '
-                  f'{len(pairs)} pairs', flush=True)
-    excluded_runs = unigram.pop(EXCLUDED, 0)
-    converted_docs = unigram.pop(CONVERTED_DOC, 0)
+            print(f'{name}: {len(texts)} documents; ' + '; '.join(
+                f'{sum(u.values())} target tokens, {len(b)} pairs' for u, b in classes), flush=True)
     vocab = Lex(args.lexicon).score
-    data = export(vocab, unigram, pairs)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(data)
-    manifest = {'version': 1, 'sources': provenance, 'lexicon_sha256': lex_hash, 'extra_lexicons': extra_hashes,
-                'discount': DISCOUNT, 'unigram_smoothing': 1, 'vocabulary': len(vocab)+4, 'latin_token': LATIN,
-                'target_tokens': sum(unigram.values()), 'pairs': len(pairs),
-                'excluded_sentences': len(excluded), 'excluded_runs': excluded_runs,
-                'drop_converted': args.drop_converted, 'converted_documents': converted_docs,
-                'model_sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
-    args.out.with_suffix('.json').write_text(json.dumps(manifest, indent=2)+'\n')
-    print(json.dumps(manifest, indent=2))
+    outputs = [args.out] if len(classes) == 1 else [
+        args.out.with_name(args.out.stem + '-native.bin'), args.out.with_name(args.out.stem + '-converted.bin')]
+    for out, kind, (unigram, pairs) in zip(outputs, ('all', 'native', 'converted')[len(classes) - 1:], classes):
+        excluded_runs = unigram.pop(EXCLUDED, 0)
+        converted_docs = unigram.pop(CONVERTED_DOC, 0)
+        data = export(vocab, unigram, pairs)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(data)
+        manifest = {'version': 1, 'sources': provenance, 'lexicon_sha256': lex_hash, 'extra_lexicons': extra_hashes,
+                    'discount': DISCOUNT, 'unigram_smoothing': 1, 'vocabulary': len(vocab)+4, 'latin_token': LATIN,
+                    'target_tokens': sum(unigram.values()), 'pairs': len(pairs),
+                    'excluded_sentences': len(excluded), 'excluded_runs': excluded_runs,
+                    'drop_converted': args.drop_converted, 'converted_documents': converted_docs,
+                    'documents': kind if args.split_converted else ('native' if args.drop_converted else 'all'),
+                    'model_sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+        out.with_suffix('.json').write_text(json.dumps(manifest, indent=2)+'\n')
+        print(json.dumps(manifest, indent=2))
 
 
 if __name__ == '__main__':

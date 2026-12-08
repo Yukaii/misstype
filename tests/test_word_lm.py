@@ -76,6 +76,22 @@ class WordModelTests(unittest.TestCase):
         self.assertEqual(u.pop(word_lm.CONVERTED_DOC), 1)
         self.assertEqual(u['里'], 0)
 
+    def test_converted_documents_split(self):
+        class FakeLex:
+            score = {'這': -5, '裡': -5, '里': -5}
+            def segment(self, text):
+                return list(text)
+        word_lm.lex = FakeLex()
+        word_lm.split_converted = True
+        try:
+            (native, native_pairs), (converted, converted_pairs) = word_lm.count_batch(['這裡', '這里', '這里'])
+        finally:
+            word_lm.split_converted = False
+        self.assertEqual(converted.pop(word_lm.CONVERTED_DOC), 2)
+        self.assertNotIn(word_lm.CONVERTED_DOC, native)
+        self.assertEqual((native['裡'], native['里'], converted['里']), (1, 0, 2))
+        self.assertEqual(converted_pairs[('這', '里')], 2)
+
     def test_incomplete_counts_rejected(self):
         with self.assertRaises(ValueError):
             word_lm.export(['你'], Counter({'你': 2}), Counter({(word_lm.BOS, '你'): 1}))

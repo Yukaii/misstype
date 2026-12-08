@@ -579,6 +579,17 @@ pub const Session = struct {
     retype_before: ?[]Key = null,
     retypes: std.ArrayList(channel_mod.Pair) = .empty,
     unpicked_top: ?Candidate = null,
+    /// What this session last committed in place, as the next
+    /// composition's left context (`Lexicon.DecodeOptions.before`): its last
+    /// word (`before_word`), English or digits, or nothing. In memory only;
+    /// back to nothing whenever the text before the caret may have changed
+    /// without us: a key the app receives, Escape, punctuation or raw
+    /// Zhuyin at the end, and `commit()` (focus loss, client reset).
+    before: enum { start, latin, word } = .start,
+    before_word: [max_before_bytes]u8 = undefined,
+    before_len: u8 = 0,
+
+    const max_before_bytes = 48;
 
     pub fn create(engine: *Engine) !*Session {
         const gpa = engine.gpa;
@@ -770,10 +781,17 @@ pub const Session = struct {
             return .handled;
         }
         _ = self.engine.shift_tap.feed(null, mods & mod_shift != 0, true, other_mods, now);
-        const event = resolveBinding(&self.engine.bindings, event_) orelse return self.pass(true);
+        const event = resolveBinding(&self.engine.bindings, event_) orelse {
+            const passed = try self.pass(true);
+            self.forgetBefore();
+            return passed;
+        };
         if (self.composition.isEmpty()) try self.engine.reloadUserDictionaryIfChanged();
         if (event.kind == .modifier and (event.text == null or event.text.?.len == 0)) return .handled;
         var result = try self.typeKey(event);
+        // The app received the key (a caret move, an edit, English typing,
+        // a shortcut): what precedes the caret is no longer known.
+        if (!result.consumed) self.forgetBefore();
         if (result.consumed and !result.beep and result.commit == null) {
             if (try self.commitSettledHead()) |chunk| result.commit = chunk;
         }
@@ -826,6 +844,8 @@ pub const Session = struct {
         const chunk = try unicode.utf16Slice(self.result_arena.allocator(), shown.text, 0, c.chars.end);
         if (chunk.len == 0) return null;
         const owned = try self.result_arena.allocator().dupe(u8, chunk);
+        // The rest of the composition continues after the committed chunk.
+        self.noteCommitted(owned, shown);
         self.composition.dropHead(cut_index);
         self.clearRetypeBefore();
         self.candidates = &.{};
@@ -860,7 +880,11 @@ pub const Session = struct {
     pub fn commit(self: *Session) !?[]const u8 {
         _ = self.result_arena.reset(.retain_capacity);
         self.settings = self.engine.settings;
-        return self.commitText(false);
+        const text = try self.commitText(false);
+        // Focus loss or a client reset (every adapter calls this then, with
+        // or without a composition): the next text goes somewhere else.
+        self.forgetBefore();
+        return text;
     }
 
     pub fn resetModifierState(self: *Session) void {
@@ -1045,6 +1069,7 @@ pub const Session = struct {
                 return .handled;
             }
             self.clear(true);
+            self.forgetBefore();
             return .handled;
         }
         // Ctrl (± Shift) on a mark key types the mark (macOS Zhuyin parity);
@@ -1136,7 +1161,12 @@ pub const Session = struct {
         if (shift and (event.zhuyinLabel() == null or self.composition.isEmpty())) return self.pass(true);
         if (event.zhuyinLabel()) |label| {
             if (label == ' ') {
-                if (self.composition.isEmpty()) return .{ .consumed = true, .commit = " " };
+                if (self.composition.isEmpty()) {
+                    // A space after English keeps `<latin>`; after Chinese it
+                    // ends the clause.
+                    if (self.before != .latin) self.forgetBefore();
+                    return .{ .consumed = true, .commit = " " };
+                }
                 if (!pendingIn(self.composition.beforeCaret()) and self.hasSelected()) {
                     self.setPinnedPick(self.candidates[self.selected].text);
                 }
@@ -1352,7 +1382,7 @@ pub const Session = struct {
         if (self.composition.caret != null) {
             self.settled_pins.clear();
         } else if (self.candidates.len > 0 and !self.isComplete(self.candidates[0].text)) {
-            const settled = try UserLexicon.settled(self.gpa, self.candidates[0], settle_distance, settle_distance + dec.settle_single_extra);
+            const settled = try UserLexicon.settled(self.gpa, self.candidates[0], settle_distance, settle_distance + dec.settle_single_extra, try self.settleEligible(a, self.candidates[0]));
             self.settled_pins.deinit();
             self.settled_pins = settled;
         } else if (self.candidates.len > 0 and self.isComplete(self.candidates[0].text)) {
@@ -1385,6 +1415,40 @@ pub const Session = struct {
         if (self.cursor != null) {
             try self.focusSegment();
         } else self.clearSegment();
+    }
+
+    /// Which words of `top` may settle: the clean head of each run, every
+    /// word up to the first one whose characters are not a clean reading of
+    /// its own syllables (the test `commitSettledHead` uses). A word read
+    /// through a repair or left raw may sit on a syllable split the whole
+    /// input no longer prefers (土耳其 over ㄊㄧ|ㄦ|ㄑㄧ, where 天氣 reads ㄊㄧㄦ
+    /// as one mistyped ㄊㄧㄢ). Words after it stay unsettled too: settled
+    /// characters are pinned by offset in the run, and an offset behind an
+    /// unsettled word assumes that word's length (及 at offset 3 exists only
+    /// after 土耳其), so it would hold the old split all the same.
+    fn settleEligible(self: *Session, a: Allocator, top: Candidate) !?[]const bool {
+        const dec = self.decoder();
+        if (!dec.settle_requires_clean) return null;
+        const out = try a.alloc(bool, top.alignment.len);
+        // Words of the last run this close to its end never settle
+        // (`UserLexicon.settled`; earlier runs settle whole): no need to
+        // read them, nor the words after them.
+        const last_run: ?Range = if (top.runs.len > 0) top.runs[top.runs.len - 1] else null;
+        var blocked_run: ?usize = null;
+        for (top.alignment, out) |word, *ok| {
+            ok.* = false;
+            if (last_run) |r| if (r.contains(word.syllables.start) and
+                @as(i64, word.syllables.end) > @as(i64, r.end) - @as(i64, @intCast(settle_distance))) break;
+            const run = top.runIndex(word.syllables.start) orelse continue;
+            if (blocked_run != null and blocked_run.? == run) continue;
+            blocked_run = run;
+            if (word.chars.end > top.utf16_len) continue;
+            const text = (try top.slice(a, word.chars)) orelse continue;
+            if ((try dec.readingsOf(a, text, top.syllables, word.syllables, false, self.settings.tone_tolerance)) == null) continue;
+            ok.* = true;
+            blocked_run = null;
+        }
+        return out;
     }
 
     fn sameTexts(a: []const Candidate, b: []const Candidate) bool {
@@ -1426,6 +1490,7 @@ pub const Session = struct {
             .tone_tolerance = settings.tone_tolerance,
             .user_lexicon = user_lex,
             .locked = if (pins.isEmpty()) null else &pins,
+            .before = self.beforeContext(),
         });
         if (!pins.isEmpty() and candidates.len > 0) {
             const floor = candidates[0].score - user_lexicon.pin_bonus / 2;
@@ -1467,6 +1532,55 @@ pub const Session = struct {
         self.retypes.append(self.gpa, .{ .typed = before[i].key, .intended = now[i].key }) catch {};
     }
 
+    fn beforeContext(self: *const Session) Lexicon.Before {
+        if (!self.engine.decoder.committed_context) return .start;
+        return switch (self.before) {
+            .start => .start,
+            .latin => .latin,
+            .word => .{ .word = self.before_word[0..self.before_len] },
+        };
+    }
+
+    fn forgetBefore(self: *Session) void {
+        self.before = .start;
+        self.before_len = 0;
+    }
+
+    /// Record `text`, just committed, as the next composition's left
+    /// context. `shown` is the candidate it came from (or null for raw
+    /// keys): its word ending where `text` ends is the context; text ending
+    /// in an ASCII letter or digit is `<latin>`; anything else (punctuation,
+    /// Zhuyin, a symbol) starts a new clause.
+    fn noteCommitted(self: *Session, text: []const u8, shown: ?Candidate) void {
+        self.forgetBefore();
+        if (text.len == 0) return;
+        const last = text[text.len - 1];
+        if (last < 0x80) {
+            if (std.ascii.isAlphanumeric(last)) self.before = .latin;
+            return;
+        }
+        const c = shown orelse return;
+        if (!std.mem.startsWith(u8, c.text, text)) return;
+        const end = unicode.utf16Len(text);
+        for (c.alignment) |span| {
+            if (span.chars.end != end or span.chars.isEmpty()) continue;
+            const word = unicode.utf16Slice(self.arena(), c.text, span.chars.start, span.chars.end) catch return;
+            if (word.len == 0 or word.len > max_before_bytes) return;
+            // A raw reading (an unresolved syllable) is not a word.
+            if (word[0] < 0x80 or isZhuyin(word)) return;
+            @memcpy(self.before_word[0..word.len], word);
+            self.before_len = @intCast(word.len);
+            self.before = .word;
+            return;
+        }
+    }
+
+    fn isZhuyin(text: []const u8) bool {
+        var it = (std.unicode.Utf8View.init(text) catch return false).iterator();
+        while (it.nextCodepoint()) |cp| if ((cp >= 0x3105 and cp <= 0x312F) or (cp >= 0x02C7 and cp <= 0x02D9)) return true;
+        return false;
+    }
+
     fn commitText(self: *Session, raw: bool) !?[]const u8 {
         if (self.composition.isEmpty()) return null;
         const r = self.result_arena.allocator();
@@ -1480,6 +1594,7 @@ pub const Session = struct {
                 .tone_tolerance = self.settings.tone_tolerance,
                 .user_lexicon = self.engine.activeUserLexicon(self.settings),
                 .locked = if (self.session_pins.isEmpty()) null else &self.session_pins,
+                .before = self.beforeContext(),
             });
             text = if (decoded.len > 0) try r.dupe(u8, decoded[0].text) else try self.composition.rawPhonetic(r);
         }
@@ -1494,6 +1609,7 @@ pub const Session = struct {
             var evidence = try self.channelEvidence(self.candidates[self.selected], if (corrected) self.unpicked_top else null, corrected);
             try self.engine.observeChannel(&evidence);
         }
+        self.noteCommitted(text, if (!raw and self.hasSelected()) self.candidates[self.selected] else null);
         self.clear(false);
         return text;
     }
@@ -1812,6 +1928,12 @@ pub const Session = struct {
     fn pinAdvance(self: *Session, index: usize) !void {
         const option = (try self.pinSegment(index, false)) orelse return;
         self.cursor = option.span.end;
+        // The walk parks the caret on the cursor (`focusSegment`), and a
+        // mid-composition caret ends a syllable: decoding with it there reads
+        // a toneless run as one raw syllable (ㄑㄨㄥㄅㄚㄐㄧㄢ after picking 簡報
+        // in 請把健保寄給我). A pick is not an edit; the refresh parks the
+        // caret again at the new cursor, as Return's `confirmSegment` does.
+        self.composition.moveCaret(null);
         try self.refresh(true);
     }
 
