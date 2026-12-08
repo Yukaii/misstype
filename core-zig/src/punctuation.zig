@@ -119,7 +119,8 @@ pub fn choices(literal: []const u8, out: *[16][]const u8) []const []const u8 {
 }
 
 /// `'` and Shift+`'` pair themselves within the composition: 「 opens, and
-/// stays 」 while a 「 is unclosed (Shift: 『 』). Ctrl+Shift+`'` is the
+/// stays 」 while a 「 is unclosed (Shift: 『 』). `[` `]` type 「 」 directly,
+/// as in the macOS Zhuyin IME; 『 』 are Shift+`'` or the symbol menu. Ctrl+Shift+`'` is the
 /// same as Shift+`'`; Ctrl+`'` alone is not a quote.
 pub fn smartQuote(label: []const u8, shift: bool, ctrl: bool, keys_literals: []const ?[]const u8) ?[]const u8 {
     if (!std.mem.eql(u8, label, "'") or (ctrl and !shift)) return null;
@@ -179,8 +180,8 @@ pub fn output(label: []const u8, shift: bool, ctrl: bool) ?[]const u8 {
         if (s) |text| return text;
     }
     return switch (label[0]) {
-        ']' => "』",
-        '[' => "『",
+        ']' => "」",
+        '[' => "「",
         '\'' => "「",
         '\\' => "、",
         else => null,

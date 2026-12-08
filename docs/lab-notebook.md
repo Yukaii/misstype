@@ -2431,3 +2431,12 @@ where a repaired reading left the cut, and scripted Down presses landing on
 the reordered rows; later cases differ only through what those picks taught
 the shared engine (movie toned picked 殿影, so movie toneless then shows 殿).
 Offline, no LLM; per-key cost unchanged (one constant).
+
+## Bracket keys type 「 」 (2026-12-08)
+
+User request: 「」 should come before 『』. `[` `]` typed 『 』 and the
+symbol menu puts the typed mark first, so 『 headed the list. They now type
+「 」, as in the macOS Zhuyin IME, and the menu after `[` starts with 「;
+『 』 stay on Shift+`'` (paired like `'`) and second in the menu. Session
+replay `400_1` regenerated on Linux: only the transcripts of seeded fuzz
+cases that press `[` or `]` change. Linux C1-C15 pass.

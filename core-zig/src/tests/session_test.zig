@@ -569,9 +569,9 @@ test "smart quotes open then close and nest with shift" {
     _ = try s.chr("'", h.shift, "\"");
     _ = try s.chr("'", h.shift, "\"");
     try s.expectPreedit("「你好」『』");
-    // The direct bracket keys keep working.
+    // The direct bracket keys type the single corner brackets.
     _ = try s.chr("[", 0, "[");
-    try s.expectPreedit("「你好」『』『");
+    try s.expectPreedit("「你好」『』「");
 }
 
 test "Ctrl reaches the marks alongside Shift" {
