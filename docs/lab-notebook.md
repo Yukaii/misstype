@@ -2388,3 +2388,46 @@ Limits: the probes are written by the maintainer's assistant, not typed by
 people. The vocabulary is one pass of judgment, not a frequency list of
 Taiwanese chat (HPLT has little; 網紅 occurs 13 times in 440M tokens, 已讀不回
 never). The unigram floor rests on that. The three sloppy cases stay open.
+
+## A typed tone key against a more frequent word one tone away (2026-12-08)
+
+Report: 字元 typed with its tones (ㄗˋㄩㄢˊ, `y4m06`) came out 資源 (ㄗ
+ㄩㄢˊ). Replay: `misstype-dev --decode y4m06` ranked 資源 -13.308 (one tone
+repair) over the exact 字元 -13.363. 資源 is 4.05 more likely in the
+lexicon, and a tone mismatch cost 4.0 whichever key ended the syllable.
+
+Hypothesis: a tone key (ˊˇˋ˙) is deliberate, so a word on another tone
+should need a larger frequency lead; the `measured` persona, calibrated from
+the maintainer's keys, gets 0.2 % of tones wrong. Falsifier: raising the
+cost loses more pick cases than it wins.
+
+`typing_eval.py --baseline` (12,600 cases, ReleaseFast):
+
+| tone mismatch cost | fewer / more pick cases | clean exact | measured exact / picks_100 |
+|---|---|---|---|
+| 4.0 (before) | - | 88.4 % | 82.4 % / 2.50 |
+| 5.0 for every tone | 25 / 51 | 88.6 % | 82.5 % / 2.51 |
+| 5.0 after a tone key, 4.0 after Space | 25 / 17 | 88.6 % | 82.5 % / 2.50 |
+| 6.0 after a tone key, 4.0 after Space | 29 / 18 | 88.6 % | 82.6 % / 2.48 |
+
+With the cost raised for every tone, most losses were Space before English:
+toneless 我們用 Slack typed `m/ ⇧Slack` reads Space as first tone, and
+用 (ㄩㄥˋ) then lost to 庸. Space also separates syllables from English and
+punctuation, so it is weaker evidence than a tone key and keeps 4.0. With
+that split, the 17 losses are all injected wrong-tone typos (average,
+partial-tones, careful: 在 typed ㄗㄞˇ now shows 載); the wins are clean
+input (記得帶傘 no longer 帶三, 這個bug我明天修, 我不太懂你的意思 with partial
+tones) and three previously unreachable cases. Chose 5.0, the smaller step;
+6.0 adds 4 wins and 1 loss and makes 晚安 with a wrong tone unreachable.
+
+`tools/typo_reach.py`: one wrong tone in 400 words stays 0 unreachable;
+stray-toned 56 -> 57, neighbor-toned 77 -> 76. `y4m06` now gives 字元
+(資源 -14.308 drops to third).
+
+Golden gates regenerated on Linux: decode.tsv 32 of 84 cases change list
+order (tone-repaired readings move down), no top-1 changes. Parity: candidate
+order in toned cases. Replay `400_1`: lists one row longer
+where a repaired reading left the cut, and scripted Down presses landing on
+the reordered rows; later cases differ only through what those picks taught
+the shared engine (movie toned picked 殿影, so movie toneless then shows 殿).
+Offline, no LLM; per-key cost unchanged (one constant).

@@ -733,6 +733,35 @@ test "a space-terminated first tone ranks exact first" {
     try expectTop(toneless_space, "你好");
 }
 
+test "a typed tone key outweighs a more frequent word one tone away" {
+    // User report 2026-12-08: ㄗˋㄩㄢˊ (y4m06) gave 資源 (ㄗ ㄩㄢˊ). Real
+    // lexicon scores: 資源 is 4.05 more likely than 字元, so a 4.0 tone
+    // repair let it win; a tone key now costs 5.0. Space, which also
+    // separates a syllable from English, keeps 4.0.
+    const d = try Dec.init(h.tsv(
+        \\ㄗ-ㄩㄢˊ|資源|-8.808249
+        \\ㄗˋ-ㄩㄢˊ|字元|-12.863125
+        \\ㄗ|資|-20
+        \\ㄗˋ|字|-20
+        \\ㄩㄢˊ|元|-20
+        \\
+    ));
+    defer d.deinit();
+    const typed = try d.decodeComplete(&.{ d.syl("y", h.t4), d.syl("m0", h.t2) }, .{});
+    try expectTop(typed, "字元");
+    try t.expectEqual(@as(i32, 0), typed[0].repairs);
+    var space_cost: f64 = 0;
+    var key_cost: f64 = 0;
+    for (try d.lex.alternatives(d.a(), d.syl("y", h.first_tone), false, true)) |o| {
+        if (std.mem.eql(u8, d.lex.readingName(o.reading), "ㄗˋ")) space_cost = o.cost;
+    }
+    for (try d.lex.alternatives(d.a(), d.syl("y", h.t4), false, true)) |o| {
+        if (std.mem.eql(u8, d.lex.readingName(o.reading), "ㄗ")) key_cost = o.cost;
+    }
+    try approx(4.0, space_cost);
+    try approx(5.0, key_cost);
+}
+
 test "strict tone rejects a mismatch" {
     // tone_tolerance off: su4 (ㄋㄧˋ) must NOT resolve to 你; with tolerance
     // it does (repairs 1). Ultra-strict falls back to raw.
