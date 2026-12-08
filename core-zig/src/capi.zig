@@ -154,12 +154,13 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     // (docs/lab-notebook.md, 2026-11-21). MISSTYPE_NO_WORD_MODEL skips both.
     const model_path = try joinPath(dir, "word_model.bin");
     defer gpa.free(model_path);
-    const model: ?[]u8 = if (std.c.getenv("MISSTYPE_NO_WORD_MODEL") == null) storage.readBytes(io(), gpa, model_path) else null;
+    // Validated once here; the decoder then adopts the bytes (no copy).
+    var model: ?[]u8 = if (std.c.getenv("MISSTYPE_NO_WORD_MODEL") == null) storage.readBytes(io(), gpa, model_path) else null;
     defer if (model) |m| gpa.free(m);
-    const model_ok = if (model) |m| wordModelAcceptable(m) else false;
+    const model_table: ?core.word_model.Table = if (model) |m| acceptableWordModel(m) else null;
     const places_path = try joinPath(dir, "place_names.tsv");
     defer gpa.free(places_path);
-    const places: ?[]u8 = if (model_ok) storage.read(io(), gpa, places_path) else null;
+    const places: ?[]u8 = if (model_table != null) storage.read(io(), gpa, places_path) else null;
     defer if (places) |p| gpa.free(p);
     const decoder = try core.Lexicon.create(gpa, &.{ tsv, supplement orelse "", places orelse "" }, toneless orelse "");
     decoder.word_penalty = 0.5;
@@ -174,7 +175,13 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
         decoder.setHomophoneTable(bytes) catch {};
     }
     // The model replaces the homophone rerank. Absent or malformed = decode as before.
-    if (model_ok) _ = loadWordModel(decoder, model.?, default_word_model_weight);
+    if (model_table) |table| {
+        const bytes = model.?;
+        model = null; // the decoder owns it now, even if adopting fails
+        if (decoder.adoptWordModel(table, bytes)) |_| {
+            decoder.word_model_weight = default_word_model_weight;
+        } else |_| {}
+    }
     return decoder;
 }
 
@@ -829,14 +836,19 @@ const max_word_model_bytes = 48 * 1024 * 1024;
 /// (best on cv-legacy and typing_eval, 2026-11-21).
 const default_word_model_weight = 0.5;
 
-fn wordModelAcceptable(model: []const u8) bool {
-    if (model.len > max_word_model_bytes or model.len < 4 or !std.mem.eql(u8, model[0..4], "MSLM")) return false;
-    _ = core.word_model.Table.parse(model) catch return false;
-    return true;
+/// An `MSLM` model within the size limit, parsed (one validation pass).
+fn acceptableWordModel(model: []const u8) ?core.word_model.Table {
+    if (!wordModelShape(model)) return null;
+    return core.word_model.Table.parse(model) catch null;
+}
+
+fn wordModelShape(model: []const u8) bool {
+    return model.len <= max_word_model_bytes and model.len >= 4 and std.mem.eql(u8, model[0..4], "MSLM");
 }
 
 fn loadWordModel(decoder: *core.Lexicon, model: []const u8, weight: f64) bool {
-    if (decoder.word_model != null or !wordModelAcceptable(model) or !std.math.isFinite(weight) or weight < 0 or weight > 1) return false;
+    if (decoder.word_model != null or !wordModelShape(model) or !std.math.isFinite(weight) or weight < 0 or weight > 1) return false;
+    // `setWordModel` validates (once) and leaves the decoder as it was on failure.
     decoder.setWordModel(model) catch return false;
     decoder.word_model_weight = weight;
     return true;

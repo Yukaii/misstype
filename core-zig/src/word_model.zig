@@ -11,6 +11,33 @@ pub const Table = union(enum) {
         if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "MSLM")) return .{ .sparse = try sparse.Table.parse(bytes) };
         return .{ .full = try full.Table.parse(bytes) };
     }
+    /// The same table over `new`, a byte-identical copy of the `old` it was
+    /// parsed from: no second validation pass over 22 MB.
+    pub fn rebase(self: Table, old: []const u8, new: []const u8) Table {
+        std.debug.assert(old.len == new.len);
+        const move = struct {
+            fn slice(s: []const u8, from: []const u8, to: []const u8) []const u8 {
+                if (s.len == 0) return s;
+                const at = @intFromPtr(s.ptr) - @intFromPtr(from.ptr);
+                return to[at..][0..s.len];
+            }
+        }.slice;
+        return switch (self) {
+            .full => |t| blk: {
+                var moved = t;
+                moved.words = move(t.words, old, new);
+                moved.pairs = move(t.pairs, old, new);
+                break :blk .{ .full = moved };
+            },
+            .sparse => |t| blk: {
+                var moved = t;
+                moved.words = move(t.words, old, new);
+                moved.pairs = move(t.pairs, old, new);
+                moved.offsets = move(t.offsets, old, new);
+                break :blk .{ .sparse = moved };
+            },
+        };
+    }
     pub fn probability(self: Table, previous: []const u8, word: []const u8) f64 {
         return switch (self) {
             .full => |table| table.probability(previous, word),
@@ -45,6 +72,62 @@ pub const Table = union(enum) {
         };
     }
 };
+
+/// Memo of ln P(w | h) for one model: a direct-mapped table. Every key
+/// re-decodes the composition several times over (each split, the recovery
+/// lane, the previous key's text again), scoring mostly the same pairs; a
+/// row search in a 22 MB table is a few cache misses each. A hit returns
+/// the very value `@log(conditional(h, w))` computed, so decoding is
+/// unchanged. Not thread-safe, like the engine (docs/cross-platform.md).
+pub const LogCache = struct {
+    keys: [slots]u64 = @splat(empty),
+    values: [slots]f64 = undefined,
+
+    pub const slots = 1 << 14;
+    const empty = std.math.maxInt(u64);
+
+    pub fn logConditional(cache: *LogCache, table: Table, h: u32, w: u32) f64 {
+        const key = @as(u64, h) << 32 | w;
+        const slot: usize = @intCast((key *% 0x9E3779B97F4A7C15) >> (64 - @ctz(@as(u64, slots))));
+        if (cache.keys[slot] == key) return cache.values[slot];
+        const value = @log(table.conditional(h, w));
+        cache.keys[slot] = key;
+        cache.values[slot] = value;
+        return value;
+    }
+};
+
+test "a rebased table scores like a fresh parse of the copy" {
+    inline for (.{ &full.fixture, &sparse.fixture, &sparse.fixture_v2, &sparse.fixture_v3 }) |bytes| {
+        const table = try Table.parse(bytes);
+        const copy = try std.testing.allocator.dupe(u8, bytes);
+        defer std.testing.allocator.free(copy);
+        const moved = table.rebase(bytes, copy);
+        const fresh = try Table.parse(copy);
+        for ([_][]const u8{ "", "你", "妳", "unseen" }) |previous| {
+            for ([_][]const u8{ "你", "妳", "</s>", "absent" }) |word| {
+                try std.testing.expectEqual(fresh.probability(previous, word), moved.probability(previous, word));
+            }
+        }
+        // Nothing of the moved table still points into the original bytes.
+        const slices: []const []const u8 = switch (moved) {
+            .full => |t| &.{ t.words, t.pairs },
+            .sparse => |t| &.{ t.words, t.pairs, t.offsets },
+        };
+        for (slices) |s| if (s.len > 0) {
+            try std.testing.expect(@intFromPtr(s.ptr) >= @intFromPtr(copy.ptr) and @intFromPtr(s.ptr) + s.len <= @intFromPtr(copy.ptr) + copy.len);
+        };
+    }
+}
+
+test "the log cache returns what it would compute" {
+    const table = try Table.parse(&sparse.fixture);
+    var cache: LogCache = .{};
+    for (0..3) |_| for (0..5) |h| for (0..5) |w| {
+        const want = @log(table.conditional(@intCast(h), @intCast(w)));
+        try std.testing.expectEqual(want, cache.logConditional(table, @intCast(h), @intCast(w)));
+    };
+}
 
 test "ID scoring equals string scoring" {
     inline for (.{ &full.fixture, &sparse.fixture }) |bytes| {

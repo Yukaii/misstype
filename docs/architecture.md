@@ -366,7 +366,15 @@ normalization and special symbols. The scorer and repair search are shared.
 The C ABI (and so the wasm module) exposes `misstype_engine_load_word_model(engine, ptr, len, weight)` for explicit
 experiments only: MSLM, at most 8 MiB, finite weight in [0,1], one successful
 load per initialization. The decoder owns a copy; the upload buffer can be
-freed. A positive weight replaces homophone reranking. The JS URL loader
+freed. A model read from a resource directory (`loadDecoder`, and
+`misstype-dev`'s `MISSTYPE_WORD_LM`) is validated once and the decoder adopts
+the file's buffer instead of copying it (`Lexicon.adoptWordModel`). Loading
+resolves each lexicon entry's model ID (`Entry.lm`, kept across user
+dictionary overlays); a decoded word carries its ID as the next word's
+history, and a 16K-slot memo of ln P(w | h) per decoder
+(`word_model.LogCache`) answers the pairs each key re-scores. The memo is
+exact and, like the rest of the engine, single-threaded (2026-12-08,
+`lab-notebook.md`). A positive weight replaces homophone reranking. The JS URL loader
 falls back to the existing optional homophone table on failure. No model or
 new weight becomes a shipping default. Results and limitations are in
 [lightweight-models.md](lightweight-models.md).

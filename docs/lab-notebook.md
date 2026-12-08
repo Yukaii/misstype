@@ -1920,3 +1920,118 @@ about a point of first choice plus twice the per-key p95 (measured 7.3 ->
 leaves twice as many sentences unreachable. A habit-driven level would
 therefore only need one decision: Strong or not, from the typist's own
 noticed slip rate.
+
+## Decoder and recovery lane speed (2026-12-08)
+
+Question: the recovery lane (#144) added +27 % per-key p95 (dev 8.9 ->
+11.3 ms, clean-toneless 10.6 -> 14.4 ms), and with the shipped word model a
+loaded machine shows far worse: `typing_eval` (8 jobs) zh dev p95 33.9 ms,
+clean-toneless 43.9 ms, keys over 1 s. Where does a key's time go, and how
+much of it can go without changing any candidate?
+
+Profile (macOS `sample`, ReleaseFast, model loaded, 2,904 zh traces of
+`measured`, `clean-toneless` and `toneless`): the word model's `@log`/`@exp`
+were about 1 % of samples. The cost was bookkeeping. About 38 % went to pin
+lookups: settled pins make `locked` non-empty on nearly every key, so every
+(entry, prefix) formatted "N@readings" twice and hashed it with the
+canonical-equivalence hash, and a non-empty `locked` also lifts the per-node
+entry cap, so every further entry of a node paid two linear `hasPin` scans
+to learn it was not pinned. About 20 % went to `unicode.equal` in the beam
+dedupes, which decoded both texts code point by code point up to the
+first difference, and same-beam texts share most of their head. The recovery
+lane was about half of all decode time (lane decode 37 s, join variants 17 s
+of 94 s).
+
+Changed (all in the core, `lexicon.zig`, `unicode.zig`, `word_model.zig`,
+`sparse_lm.zig`; the C ABI and `misstype-dev` loaders):
+
+1. Pins are resolved once per span (`PinLookup`): the exact and input
+   maps, the `hasPin` suffix maps, and the positional "len@span" maps per
+   prefix. Past the cap, a span with nothing pinned stops at the cap. A
+   positional lookup is skipped only when no '@' key can match; that
+   shortcut holds only when every key and the span are canonically stable.
+2. Text equality: `unicode.equal` skips the shared byte prefix and starts at
+   the scalar holding the first differing byte (same first differing pair).
+   The decoder's dedupes (`Beam.add`, `Merger.insert`, `recover`) carry
+   whether each text is canonically stable (`canonicalStable`: CJK, Zhuyin,
+   ASCII), and then compare bytes, last 8 first.
+3. Word model: entries carry their target ID (`Entry.lm`, resolved at load
+   and for user dictionary words, pristine copies included, in either
+   order); a decoded word carries it as the next word's history
+   (`Candidate.lm_history`), replacing a UTF-16 slice, a hash and a
+   141k-record search per prefix per span start. A 16K-slot memo of
+   ln P(w | h) per decoder (`word_model.LogCache`, 256 KB) answers the pairs
+   each key re-scores (every split, the lane, the previous key's text). It
+   returns the computed value, so scores are bit-identical.
+   Settled units by offset are an array instead of a hash map.
+4. Loading: a model is validated once (`setWordModel` moves the parsed table
+   onto its copy; the C ABI resource loader ran four validation passes, now
+   one), and a model read from a file is adopted, not copied
+   (`adoptWordModel`). Validation sums direct masses from a table of the 16K
+   possible `exp(-q * step)` values. Word lookups start at an interpolated
+   guess (hashes are near uniform).
+
+Kept out, with the reason:
+
+- Log-domain tables instead of `@log`/`@exp` on scoring: log(a * b) is not
+  bit-equal to log a + log b and could flip near ties. The memo removes most
+  of their cost and stays exact.
+- Deferring the lane while the list is hidden (`auto_show_candidates` off,
+  the macOS and fcitx5 default): without the lane the workload below takes
+  8.8 s instead of 15.2 s (p95 0.95 vs 1.37 ms). But the hidden list
+  is still in `View.candidates`, which the replay goldens record (the
+  conformance and fuzz scripts run `autoshow=0`), the IBus/fcitx5 view
+  signatures compare, and `typing_eval`'s typist reads before pressing
+  Down. Making it lazy is a contract decision (a view without candidates
+  while hidden), not a speedup.
+- mmap of `word_model.bin`: validation touches every page, so RSS equals an
+  adopted buffer, and a file truncated in place during an update would kill
+  the IME with SIGBUS.
+- Memoizing decodes by split within a key: 0 duplicate splits in 40,000
+  compositions.
+- A larger memo: 64K slots buy about 3 % for 4x the memory.
+
+Same input, same output. `misstype-dev --session-batch` over the 2,904
+traces, every field but timing (every key's view included): 0 differences,
+with and without the model. `typing_eval` vs `tools/baseline/typing_eval.json`:
+FEWER 0 / MORE 0, every quality column equal; with the model vs a same-day
+baseline run of `584367e`, the same. `typo_reach.py`: 0/1/0/58/56/127/77
+unreachable as before (with the model 0/0/0/72/55/118/77; every case
+identical). `first_choice_eval.py` with the model: all 4,924 decodes
+identical. Golden gates: decode.tsv 1,344, parity 43,791 records, all four
+replay transcripts match. Linux (Docker): fcitx5 19 scenarios and IBus
+C1-C15 pass.
+
+Speed, single process, best of two, 2,420 zh sentences (seed 0 of
+`measured`, `clean`, `clean-toneless`, `toneless`, `sloppy`; 42,620 keys),
+back to back on this Mac (load average 17-19), per-key ms:
+
+| config | build | p50 | p95 | p99 | max | total |
+|---|---|---:|---:|---:|---:|---:|
+| model | `584367e` | 0.58 | 8.41 | 16.60 | 128.6 | 80.4 s |
+| model | this | 0.16 | 1.38 | 2.41 | 5.8 | 15.2 s |
+| no model | `584367e` | 0.30 | 5.84 | 11.89 | 79.3 | 53.4 s |
+| no model | this | 0.12 | 1.24 | 2.07 | 5.7 | 12.7 s |
+
+Per persona with the model, p95 before -> after: measured 5.15 -> 0.88,
+clean 3.58 -> 0.41, clean-toneless 12.17 -> 1.59, toneless 9.73 -> 1.64,
+sloppy 10.73 -> 1.89. `typing_eval` (8 jobs on 4 performance cores, so its
+latency columns include contention), zh dev p95: no model 11.26 -> 4.55,
+model 33.86 -> 4.86; clean-toneless 14.90 -> 6.07 / 43.86 -> 7.63; measured
+7.13 -> 3.07 / 19.70 -> 3.43. Its 1-2 s `ms_max` remains a load spike (load
+average 26 during that run); single-process max is under 6 ms. Lane cost is
+now below where it started: dev p95 4.6 ms against 8.9 before the lane.
+
+Load: `misstype-dev` start to exit with the model 73.5 -> 64.0 ms (median of
+25; without 31 ms either way), peak RSS 122.4 -> 103.7 MB. Through the C ABI
+with the shipping bundle (`misstype_engine_new`, median of 15): 156 ->
+119 ms, peak RSS 168.8 -> 150.1 MB. Without a model the entry IDs cost
++2.2 MB RSS (59.7 -> 62.0 MB; `Entry` 24 -> 32 bytes), also in the wasm build;
+the pre-resolved IDs are worth 8-11 % of key time with the model. Offline,
+no LLM.
+
+Limits: one Mac under other load; the deferred lane above is open. The
+replay gate `core-zig/bench/replay.sh` cannot load the dylib on macOS
+(the `script/ci/time.sh` hop runs through SIP-protected bash, which drops
+`DYLD_LIBRARY_PATH`; the same at `584367e`), so the four transcripts were
+compared with the same steps run without that hop.

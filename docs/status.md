@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-02 (latest release v0.6.0, 2026-11-21).
+Last reviewed: 2026-12-08 (latest release v0.6.4, 2026-12-02).
 
 ## Platforms
 
@@ -105,10 +105,15 @@ Last reviewed: 2026-12-02 (latest release v0.6.0, 2026-11-21).
   recent re-types or picks before a pair counts, Return on the decoder's own
   repair is no evidence, evidence halves over 1,500 keys, and no repair of
   a syllable typed right lands on a user dictionary word (要改 had become
-  爆改). **Open, in order:**
+  爆改). Decoder speed (2026-12-08): the same candidates at about a fifth
+  of the time; per-key p95 with the word model 8.4 -> 1.4 ms (single
+  process; `typing_eval` zh dev 33.9 -> 4.9 ms under 8 jobs), below where
+  it stood before the recovery lane; model load 156 -> 119 ms and peak RSS
+  -19 MB through the C ABI (`lab-notebook.md`). Skipping the lane while the
+  list is hidden would save about 40 % more but changes what `View`
+  reports, a contract decision. **Open, in order:**
   settling a mid-typing
-  re-split, casual Taiwanese vocabulary, the recovery lane's cost on long
-  toneless runs.
+  re-split, casual Taiwanese vocabulary.
 - **Touch** (`core-zig/src/touch.zig`, `misstype-dev --touch`): on the real
   lexicon coordinate-aware decoding beats keyboard repair by 20–50 pp at
   jitter 0.10–0.12 without touching exact input (`tools/noise.py`,

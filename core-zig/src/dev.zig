@@ -115,9 +115,13 @@ const Cli = struct {
         if (std.c.getenv("MISSTYPE_CONTEXT_WORDS")) |m| core.user_lexicon.context_words = std.meta.stringToEnum(core.user_lexicon.ContextWords, std.mem.span(m)) orelse return error.BadContextWords;
         if (std.c.getenv("MISSTYPE_LEARNED_SCALE")) |w| lexicon.learned_scale = try std.fmt.parseFloat(f64, std.mem.span(w));
         if (std.c.getenv("MISSTYPE_WORD_LM")) |path| {
+            // Parsed once and adopted (no copy), as the C ABI loads a bundle.
             const bytes = core.storage.readBytes(self.io, self.gpa, std.mem.span(path)) orelse return error.MissingWordModel;
-            defer self.gpa.free(bytes);
-            try lexicon.setWordModel(bytes);
+            const table = core.word_model.Table.parse(bytes) catch |err| {
+                self.gpa.free(bytes);
+                return err;
+            };
+            try lexicon.adoptWordModel(table, bytes);
             const weight = if (std.c.getenv("MISSTYPE_WORD_LM_WEIGHT")) |w| try std.fmt.parseFloat(f64, std.mem.span(w)) else 0;
             if (!std.math.isFinite(weight) or weight < 0 or weight > 1) return error.BadWordModelWeight;
             lexicon.word_model_weight = weight;

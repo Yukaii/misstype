@@ -1676,6 +1676,80 @@ test "sparse word model uses the same optional decoder contract" {
     try expectTop(try d.decodeParsed(try d.comp("su3"), .{}), "妳");
 }
 
+/// Every entry, pristine copy included, carries its word-model ID.
+fn expectModelIds(lex: *const @import("../lexicon.zig").Lexicon) !void {
+    const m = lex.word_model.?;
+    for (lex.nodes.items) |node| {
+        for (node.entries.items) |e| try t.expectEqual(m.target(e.text), e.lm);
+        if (node.toneless_entries) |tl| for (tl.items) |e| try t.expectEqual(m.target(e.text), e.lm);
+    }
+    for (lex.pristine.items) |saved| {
+        for (saved.entries) |e| try t.expectEqual(m.target(e.text), e.lm);
+        if (saved.toneless) |tl| for (tl) |e| try t.expectEqual(m.target(e.text), e.lm);
+    }
+}
+
+test "word model IDs hold whichever of model and user dictionary comes first" {
+    const rows = h.tsv(
+        \\ㄋㄧˇ|你|-5
+        \\ㄋㄧˇ|妳|-6
+    );
+    const toneless = "ㄋㄧ\t妳\t-5.5\n";
+    const user_words = [_]@import("../lexicon.zig").UserWord{.{ .reading = "ㄋㄧˇ", .text = "妳", .weight = 0 }};
+    for ([_]bool{ true, false }) |model_first| {
+        const d = try Dec.initWith(rows, toneless);
+        defer d.deinit();
+        if (model_first) try d.lex.setWordModel(&@import("../sparse_lm.zig").fixture);
+        try d.lex.applyUserDictionary(&user_words, &.{});
+        if (!model_first) try d.lex.setWordModel(&@import("../sparse_lm.zig").fixture);
+        try expectModelIds(d.lex);
+        // Restoring the pristine entries keeps their IDs too.
+        try d.lex.applyUserDictionary(&.{}, &.{});
+        try expectModelIds(d.lex);
+        try d.lex.applyUserDictionary(&user_words, &.{});
+        try expectModelIds(d.lex);
+    }
+}
+
+test "an adopted word model and its log memo decode like a copied model" {
+    const rows = h.tsv(
+        \\ㄋㄧˇ|你|-5
+        \\ㄋㄧˇ|妳|-6
+    );
+    inline for (.{ &@import("../sparse_lm.zig").fixture, &@import("../sparse_lm.zig").fixture_v3, &@import("../word_lm.zig").fixture }) |model| {
+        const copied = try Dec.init(rows);
+        defer copied.deinit();
+        try copied.lex.setWordModel(model);
+        copied.lex.word_model_weight = 0.5;
+        const adopted = try Dec.init(rows);
+        defer adopted.deinit();
+        const bytes = try t.allocator.dupe(u8, model);
+        try adopted.lex.adoptWordModel(try @import("../word_model.zig").Table.parse(bytes), bytes);
+        adopted.lex.word_model_weight = 0.5;
+        // Several words in a row: each scores against the previous one.
+        const input = "su3su3su3";
+        const want = try copied.decodeParsed(try copied.comp(input), .{});
+        const got = try adopted.decodeParsed(try adopted.comp(input), .{});
+        try t.expectEqual(want.len, got.len);
+        for (want, got) |w, g| {
+            try t.expectEqualStrings(w.text, g.text);
+            try t.expectEqual(w.score, g.score);
+        }
+        // Without the memo: the very same scores (it only skips recomputing).
+        for (0..2) |_| {
+            const cache = adopted.lex.word_model_cache;
+            adopted.lex.word_model_cache = null;
+            const plain = try adopted.decodeParsed(try adopted.comp(input), .{});
+            adopted.lex.word_model_cache = cache;
+            const memo = try adopted.decodeParsed(try adopted.comp(input), .{});
+            for (plain, memo) |p, q| {
+                try t.expectEqualStrings(p.text, q.text);
+                try t.expectEqual(p.score, q.score);
+            }
+        }
+    }
+}
+
 test "single-syllable decode, decodeSegments, and segmentOptions keep all homophones past 64" {
     var rows: std.ArrayList(u8) = .empty;
     defer rows.deinit(t.allocator);
