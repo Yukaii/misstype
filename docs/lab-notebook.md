@@ -2426,7 +2426,7 @@ stray-toned 56 -> 57, neighbor-toned 77 -> 76. `y4m06` now gives 字元
 
 Golden gates regenerated on Linux: decode.tsv 32 of 84 cases change list
 order (tone-repaired readings move down), no top-1 changes. Parity: candidate
-order in toned cases. Replay `400_1`: lists one row longer
+order in toned cases. Replay (all four transcripts; PRs replay 100 cases, main 400): lists one row longer
 where a repaired reading left the cut, and scripted Down presses landing on
 the reordered rows; later cases differ only through what those picks taught
 the shared engine (movie toned picked 殿影, so movie toneless then shows 殿).
