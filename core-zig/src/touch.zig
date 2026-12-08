@@ -239,7 +239,7 @@ const Decoder = struct {
                 s.* = slice.syllable;
                 o.* = slice.options;
             }
-            try found.appendSlice(a, try self.dec.decodeOptions(a, syllables, options, self.opts.user_lexicon, null, false));
+            try found.appendSlice(a, try self.dec.decodeOptions(a, syllables, options, self.opts.user_lexicon, null, .start));
         }
         return found.items;
     }

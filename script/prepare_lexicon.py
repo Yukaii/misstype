@@ -48,6 +48,65 @@ def apply_reading_order(entries, path):
             entries[a], entries[b] = entries[b], entries[a]
 
 
+# Everyday Taiwanese readings McBopomofo lacks for words it has
+# (docs/lab-notebook.md, 2026-12-08). Each category adds readings to
+# existing words only, a step below the word's best reading and only on a
+# reading no other word has (toned or toneless), so no homophone loses
+# its reading; the word model indexes text, not readings, and needs no
+# retraining.
+COLLOQUIAL_STEP = math.log(2)
+# `fusion`: 這/那/哪 + a measure word or demonstrative completion read with
+# the 這一/那一/哪一 fusion (這個 ㄓㄟˋ-ㄍㄜ˙, 那些 ㄋㄟˋ-ㄒㄧㄝ, 哪些 ㄋㄟˇ-ㄒㄧㄝ).
+# The single characters already carry these readings; their words did not.
+FUSION = {'這': ('ㄓㄜˋ', 'ㄓㄟˋ'), '那': ('ㄋㄚˋ', 'ㄋㄟˋ'), '哪': ('ㄋㄚˇ', 'ㄋㄟˇ')}
+FUSION_NEXT = set('個些樣邊裡兒種類次位件本篇家隻條部張段場份點天年回下陣句首支間台套片'
+                  '塊筆趟堆群輛顆盒頁層批棵匹架局期集站區堂門封扇粒枝株盞艘頂季股具檔樁')
+COLLOQUIAL_CATEGORIES = ('fusion', 'words', 'bu')
+
+
+def colloquial_readings(entries, path, categories):
+    """(reading, text) -> score rows to add; `entries` is not touched.
+    `words`: the reviewed rows of Resources/colloquial_readings.tsv.
+    `bu`: 不 words McBopomofo lists only with the sandhi ㄅㄨˊ, also with
+    the citation ㄅㄨˋ that many typists key (tone tolerance already
+    reaches them at a cost)."""
+    best, owners = {}, {}
+    for (reading, text), score in entries.items():
+        best[text] = max(score, best.get(text, -math.inf))
+        for key in (reading, toneless_base(reading)):
+            owners.setdefault(key, set()).add(text)
+    added = {}
+
+    def add(reading, text):
+        # Never on a reading another word already has, toned or toneless
+        # (攜帶 read ㄒㄧㄝˊ-ㄉㄞˋ is 鞋帶's reading, 那個 read ㄋㄟㄍㄜ is
+        # 內閣's): with the word model's context such a variant can take a
+        # sentence the typist meant for the owner.
+        if (reading, text) in entries:
+            return
+        if owners.get(reading, set()) - {text} or owners.get(toneless_base(reading), set()) - {text}:
+            return
+        added[(reading, text)] = best[text] - COLLOQUIAL_STEP
+
+    for (reading, text) in list(entries):
+        if len(text) < 2:
+            continue
+        first, *rest = reading.split('-')
+        if 'fusion' in categories and text[0] in FUSION and text[1] in FUSION_NEXT and first == FUSION[text[0]][0]:
+            add('-'.join([FUSION[text[0]][1], *rest]), text)
+        if 'bu' in categories and text[0] == '不' and first == 'ㄅㄨˊ':
+            add('-'.join(['ㄅㄨˋ', *rest]), text)
+    if 'words' in categories and path.exists():
+        for line in path.read_text(encoding='utf-8').splitlines():
+            if not line or line.startswith('#'):
+                continue
+            text, reading = line.split('\t')[:2]
+            if text not in best or len(reading.split('-')) != len(text):
+                raise ValueError(f'colloquial_readings.tsv row not in lexicon: {line!r}')
+            add(reading, text)
+    return added
+
+
 def fetch_pinned(manifest_path, cache):
     """Download (once) and checksum-verify every file of a pinned manifest;
     returns the last file's cached path."""
@@ -137,6 +196,9 @@ def main():
     parser.add_argument('--word-frequency', type=Path,
                         help='word<TAB>per_million table (default: pinned NAER subset)')
     parser.add_argument('--out', type=Path, help='lexicon.tsv path (toneless.tsv beside it)')
+    parser.add_argument('--colloquial', default=','.join(COLLOQUIAL_CATEGORIES),
+                        help='comma list of colloquial reading categories to add '
+                             f'({", ".join(COLLOQUIAL_CATEGORIES)}; "" for none)')
     args = parser.parse_args()
     cache = ROOT / '.cache/mcbopomofo'
     fetch_pinned(ROOT / 'third_party/McBopomofo/sources.json', cache)
@@ -187,6 +249,12 @@ def main():
             if count > 0:
                 attested_readings.update(normalized)
     apply_reading_order(entries, ROOT / 'Resources/reading_order.tsv')
+    categories = {c for c in args.colloquial.split(',') if c}
+    if categories - set(COLLOQUIAL_CATEGORIES):
+        parser.error(f'unknown --colloquial category: {sorted(categories - set(COLLOQUIAL_CATEGORIES))}')
+    colloquial = colloquial_readings(entries, ROOT / 'Resources/colloquial_readings.tsv', categories)
+    entries.update(colloquial)
+    print(f'Added {len(colloquial):,} colloquial readings ({",".join(sorted(categories)) or "none"})')
     general = load_word_frequency(args.word_frequency or fetch_pinned(
         ROOT / 'third_party/NAER/sources.json', ROOT / '.cache/naer'))
     toneless = toneless_order(entries, general, ranked)

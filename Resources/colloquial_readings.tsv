@@ -1,0 +1,15 @@
+# Everyday Taiwanese readings of words McBopomofo already has, which its
+# data lacks (script/prepare_lexicon.py, category `words`). Only readings
+# heard in ordinary Taiwanese Mandarin, never new words: each row adds one
+# reading to an existing word, scored a step below the word's own best
+# reading, on a reading no other word has.
+# A row whose word is missing fails the build (stale data); a reading
+# another word already has, toned or toneless, is skipped (攜帶 ㄒㄧㄝˊ-ㄉㄞˋ
+# is 鞋帶's), so such rows are left out here.
+# text<TAB>reading (syllables joined by -)
+垃圾	ㄌㄚ-ㄐㄧ
+垃圾桶	ㄌㄚ-ㄐㄧ-ㄊㄨㄥˇ
+暫時	ㄗㄢˋ-ㄕˊ
+暫停	ㄗㄢˋ-ㄊㄧㄥˊ
+曝光	ㄅㄠˋ-ㄍㄨㄤ
+說服	ㄕㄨㄛ-ㄈㄨˊ

@@ -108,7 +108,9 @@ shortcut runs.
   Shift-tap state). One `InputSession` per input context/client.
 - Focus in / activate: `resetModifierState()`.
 - Focus out / deactivate / client reset: `commit()`; insert the returned text
-  if non-nil; render.
+  if non-nil; render. Call it even with nothing composed: it also ends the
+  session's left context for the word model (the next composition no
+  longer reads the word committed before it; `architecture.md`).
 - The platform's "original string" query returns `rawPhonetic`.
 
 ### 5. Threading

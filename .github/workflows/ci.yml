@@ -325,7 +325,7 @@ jobs:
             .cache/mcbopomofo
             .cache/naer
             .cache/frequencywords
-          key: zig-lexicon-${{ hashFiles('third_party/*/sources.json', 'script/prepare_lexicon.py', 'Resources/reading_order.tsv') }}
+          key: zig-lexicon-${{ hashFiles('third_party/*/sources.json', 'script/prepare_lexicon.py', 'Resources/reading_order.tsv', 'Resources/colloquial_readings.tsv') }}
       - name: Prepare checksum-verified public lexicons
         if: env.LEG_ON == 'true'
         run: python3 script/prepare_lexicon.py

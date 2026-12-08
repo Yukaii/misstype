@@ -129,6 +129,21 @@ pub const Lexicon = struct {
     /// leave single characters (處|過濾 for 出國旅) that later keys merge
     /// back. 0 = the old rule. docs/development.md, 單字詞延後沉澱.
     settle_single_extra: usize = 1,
+    /// The session settles only words that are a clean reading of their
+    /// syllables (no repair, not raw): a repaired word may sit on a split
+    /// the whole input no longer prefers (2026-12-08, lab notebook).
+    /// false = the old rule (`MISSTYPE_SETTLE_REPAIRED`).
+    settle_requires_clean: bool = true,
+    /// The session scores a composition's first word after the word it
+    /// last committed (`Session.before`); false = after sentence start, as
+    /// before 2026-12-08 (`MISSTYPE_NO_COMMITTED_CONTEXT`). Read only with
+    /// a word model.
+    committed_context: bool = true,
+    /// A committed word may have ended its sentence: the first word after
+    /// it is scored P(w | word) + P(</s> | word) * P(w | <s>), the
+    /// model's own chance of a boundary there handing weight back to
+    /// sentence start (false = P(w | word) alone; `MISSTYPE_COMMITTED_PLAIN`).
+    committed_boundary: bool = true,
     /// The same for words that differ only by tone over syllables typed
     /// without one (toneless input: 喝/何, 杯/被); 0 = such words are not
     /// reranked. 1.0 is the knee of the 2026-10-14 typing_eval sweep
@@ -841,15 +856,25 @@ pub const Lexicon = struct {
         return (try self.alternativesWith(arena, .{ .keys = keys, .tone = syllable.tone }, false, tone_tolerance, false)).len > 0;
     }
 
+    /// Left context of a run for the word model (`DecodeOptions.before`).
+    pub const Before = union(enum) {
+        start,
+        latin,
+        word: []const u8,
+    };
+
     pub const DecodeOptions = struct {
         fuzzy: bool = true,
         tone_tolerance: bool = true,
         user_lexicon: ?*const UserLexicon = null,
         locked: ?*const UserLexicon = null,
-        /// The run follows English or digits in the same clause: a word
-        /// model with a `<latin>` symbol scores its first word after that
+        /// What precedes the first run: the session's last committed word
+        /// (`.word`), English or digits (`.latin`), or nothing (`.start`).
+        /// Later runs of a mixed span get `.latin` after an English word or
+        /// number in the same clause and `.start` after punctuation. Only a
+        /// word model reads it: its first word is scored after this
         /// instead of after sentence start.
-        after_latin: bool = false,
+        before: Before = .start,
         /// Run the recovery lane (`recover`): typo readings one pick away
         /// in the candidate list. Off where scores are compared across
         /// hypotheses (the English pass), since the lane's are placed, not
@@ -1186,7 +1211,7 @@ pub const Lexicon = struct {
         for (runs.items, 0..) |run, index| {
             const trailing = index == runs.items.len - 1;
             var run_opts = opts;
-            run_opts.after_latin = latin_before.items[index];
+            run_opts.before = if (index == 0) opts.before else if (latin_before.items[index]) .latin else .start;
             var pins: ?UserLexicon = null;
             if (opts.locked) |locked| pins = try locked.pinsForRun(index);
             defer if (pins) |*p| p.deinit();
@@ -1275,7 +1300,7 @@ pub const Lexicon = struct {
         if (syllables.len == 0) return &.{};
         const options = try arena.alloc([]Option, syllables.len);
         for (syllables, options) |syllable, *out| out.* = try self.alternatives(arena, syllable, opts.fuzzy, opts.tone_tolerance);
-        return self.decodeOptions(arena, syllables, options, opts.user_lexicon, opts.locked, opts.after_latin);
+        return self.decodeOptions(arena, syllables, options, opts.user_lexicon, opts.locked, opts.before);
     }
 
     /// A latin separator that reads as a word or number (not spaces alone).
@@ -1472,7 +1497,7 @@ pub const Lexicon = struct {
     };
 
     /// Decode with caller-supplied reading options per syllable.
-    pub fn decodeOptions(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, options: []const []Option, user_lexicon_: ?*const UserLexicon, locked: ?*const UserLexicon, after_latin: bool) ![]Candidate {
+    pub fn decodeOptions(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, options: []const []Option, user_lexicon_: ?*const UserLexicon, locked: ?*const UserLexicon, before: Before) ![]Candidate {
         if (syllables.len == 0 or options.len != syllables.len) return &.{};
         const context_rules = if (user_lexicon_) |u| try u.contextRules(arena) else null;
         const settled_units = if (locked) |l| try l.settledUnits(arena) else null;
@@ -1495,8 +1520,21 @@ pub const Lexicon = struct {
         const model: ?word_model.Table = if (self.word_model != null and self.word_model_weight > 0) self.word_model.? else null;
         var model_history: [beam_width]u32 = undefined;
         // Models built with a `<latin>` symbol (tools/word_lm.py) start a run
-        // that follows English or digits there; older models keep sentence start.
-        const latin_history: ?u32 = if (model) |m| (if (after_latin and m.knows("<latin>")) m.history("<latin>") else null) else null;
+        // that follows English or digits there; older models keep sentence
+        // start. A committed word the model has no record of keeps sentence
+        // start too: its UNK history says less than `<s>` does.
+        const first_history: ?u32 = if (model) |m| switch (before) {
+            .start => null,
+            .latin => if (m.knows("<latin>")) m.history("<latin>") else null,
+            .word => |w| if (w.len > 0 and m.knows(w)) m.history(w) else null,
+        } else null;
+        // After a committed word, the chance it ended a sentence
+        // (`committed_boundary`): first words mix in P(w | <s>) by it.
+        const boundary: ?f64 = if (model) |m| (if (self.committed_boundary and before == .word and first_history != null)
+            m.conditional(first_history.?, m.target("</s>"))
+        else
+            null) else null;
+        const start_history: u32 = if (model) |m| m.history("") else 0;
         for (0..syllables.len) |start| {
             if (paths[start].len == 0) continue;
             const prefixes = paths[start].items;
@@ -1526,11 +1564,12 @@ pub const Lexicon = struct {
             }
             // The model's history is the prefix's last word, whose ID the
             // prefix carries (`lm_history`; a word's target ID is also its
-            // history ID); sentence start, or `<latin>`, before the first.
+            // history ID); sentence start, `<latin>` or the committed word
+            // before the first.
             if (model) |m| for (prefixes[0..prefix_count], 0..) |prefix, i| {
                 const first = prefix.alignment.len == 0;
-                model_history[i] = if (first and latin_history != null)
-                    latin_history.?
+                model_history[i] = if (first and first_history != null)
+                    first_history.?
                 else if (first or prefix.alignment[prefix.alignment.len - 1].chars.end > prefix.utf16_len)
                     m.history("")
                 else
@@ -1633,7 +1672,9 @@ pub const Lexicon = struct {
                                     if (!single and !self.homophoneInSearch() and
                                         !paths[end + 1].admits(prefix.score + ceiling - state.penalty - option.cost + boost - self.word_penalty)) continue;
                                     if (target_id == null) target_id = if (entry.lm != Entry.no_lm_id) entry.lm else m.target(entry.text);
-                                    const log_p = if (self.word_model_cache) |cache| cache.logConditional(m, model_history[index], target_id.?) else @log(m.conditional(model_history[index], target_id.?));
+                                    const log_p = if (boundary != null and start == 0)
+                                        @log(m.conditional(model_history[index], target_id.?) + boundary.? * m.conditional(start_history, target_id.?))
+                                    else if (self.word_model_cache) |cache| cache.logConditional(m, model_history[index], target_id.?) else @log(m.conditional(model_history[index], target_id.?));
                                     language_score = entry.score + self.word_model_weight * (log_p - entry.score);
                                 }
                                 if (self.homophoneInSearch() and previous_words[index].len > 0)

@@ -374,6 +374,42 @@ class MoreToolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_lexicon.apply_reading_order(entries, path)
 
+    def test_colloquial_readings_add_variants_below_the_word(self):
+        entries = {("ㄓㄜˋ-ㄍㄜ˙", "這個"): -7.0, ("ㄓㄜˋ-ㄕˋ", "這是"): -8.0,
+                   ("ㄋㄚˋ-ㄍㄜ˙", "那個"): -8.0, ("ㄋㄟˋ-ㄍㄜˊ", "內閣"): -10.0,
+                   ("ㄒㄧㄝˊ-ㄉㄞˋ", "鞋帶"): -14.0, ("ㄒㄧ-ㄉㄞˋ", "攜帶"): -11.5,
+                   ("ㄋㄚˋ-ㄙ-ㄉㄚˊ-ㄎㄜˋ", "那斯達克"): -14.0,
+                   ("ㄅㄨˊ-ㄕˋ", "不是"): -7.5, ("ㄅㄨˊ-ㄏㄨㄟˋ", "不會"): -8.0,
+                   ("ㄅㄨˋ-ㄏㄨㄟˋ", "不會"): -8.0, ("ㄌㄜˋ-ㄙㄜˋ", "垃圾"): -9.0}
+        before = dict(entries)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "colloquial.tsv"
+            path.write_text("# comment\n垃圾\tㄌㄚ-ㄐㄧ\n攜帶\tㄒㄧㄝˊ-ㄉㄞˋ\n", encoding="utf-8")
+            added = prepare_lexicon.colloquial_readings(entries, path, {"fusion", "words", "bu"})
+            self.assertEqual(entries, before)  # nothing existing moves
+            step = prepare_lexicon.COLLOQUIAL_STEP
+            self.assertEqual(added, {("ㄓㄟˋ-ㄍㄜ˙", "這個"): -7.0 - step,
+                                     ("ㄅㄨˋ-ㄕˋ", "不是"): -7.5 - step,
+                                     ("ㄌㄚ-ㄐㄧ", "垃圾"): -9.0 - step})
+            # Not added: 這是 has no measure word, 那斯達克 is a name, 不會 had
+            # both tones, and a reading another word owns is left to it:
+            # 攜帶 as ㄒㄧㄝˊ-ㄉㄞˋ is 鞋帶's, 那個 as ㄋㄟㄍㄜ toneless is 內閣's.
+            self.assertEqual(prepare_lexicon.colloquial_readings(entries, path, set()), {})
+            path.write_text("垃圾桶\tㄌㄚ-ㄐㄧ-ㄊㄨㄥˇ\n", encoding="utf-8")
+            with self.assertRaises(ValueError):  # a word McBopomofo lacks
+                prepare_lexicon.colloquial_readings(entries, path, {"words"})
+
+    def test_shipped_colloquial_rows_are_well_formed(self):
+        path = TOOLS.parent / "Resources" / "colloquial_readings.tsv"
+        rows = [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines()
+                if line and not line.startswith("#")]
+        self.assertTrue(rows)
+        for text, reading in rows:
+            syllables = reading.split("-")
+            self.assertEqual(len(syllables), len(text), text)
+            for syllable in syllables:
+                self.assertTrue(all("ㄅ" <= c <= "ㄩ" or c in "ˊˇˋ˙" for c in syllable), text)
+
     def test_toneless_order_permutes_slots_within_a_base(self):
         entries = {("ㄔ", "吃"): -9.0, ("ㄔˊ", "持"): -7.0, ("ㄔˊ", "池"): -8.0,
                    ("ㄔˊ", "匙"): -12.0, ("ㄓ-ㄔˊ", "支持"): -8.5,

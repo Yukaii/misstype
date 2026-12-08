@@ -1328,7 +1328,7 @@ test "settled pins freeze accepted text but not the tail" {
     }
     const top = (try d.decodeSegs(input, .{}))[0];
     try t.expectEqualStrings("大對，代錢包", top.text);
-    var settled = try UserLexicon.settled(t.allocator, top, 3, 3);
+    var settled = try UserLexicon.settled(t.allocator, top, 3, 3, null);
     defer settled.deinit();
     // The closed run settles whole; the run being typed is too short.
     var texts: std.StringArrayHashMapUnmanaged(void) = .empty;
@@ -1346,7 +1346,7 @@ test "settled pins freeze accepted text but not the tail" {
     try t.expectEqualStrings("打對，代錢包", (try d.decodeSegs(input, .{ .locked = &explicit }))[0].text);
     // One-character words wait longer: a transient split (處|過濾 for
     // 出國旅) must stay open until later keys can merge it back.
-    var single = try UserLexicon.settled(t.allocator, top, 0, 3);
+    var single = try UserLexicon.settled(t.allocator, top, 0, 3, null);
     defer single.deinit();
     texts.clearRetainingCapacity();
     for (single.entries.values()) |entry| for (entry.keys()) |text| try texts.put(t.allocator, text, {});
