@@ -2438,5 +2438,5 @@ User request: 「」 should come before 『』. `[` `]` typed 『 』 and the
 symbol menu puts the typed mark first, so 『 headed the list. They now type
 「 」, as in the macOS Zhuyin IME, and the menu after `[` starts with 「;
 『 』 stay on Shift+`'` (paired like `'`) and second in the menu. Session
-replay `400_1` regenerated on Linux: only the transcripts of seeded fuzz
+replay transcripts regenerated on Linux: only the transcripts of seeded fuzz
 cases that press `[` or `]` change. Linux C1-C15 pass.
