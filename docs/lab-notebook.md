@@ -2035,3 +2035,356 @@ replay gate `core-zig/bench/replay.sh` cannot load the dylib on macOS
 (the `script/ci/time.sh` hop runs through SIP-protected bash, which drops
 `DYLD_LIBRARY_PATH`; the same at `584367e`), so the four transcripts were
 compared with the same steps run without that hop.
+
+## Settling a mid-typing re-split (2026-12-08)
+
+Question: the last open external_v1 case, 天氣即時預報粉絲團 (sloppy, seed 0,
+keys `wu-furugm1lzpnwj0`, toneless, ㄦ for ㄢ in the first syllable), stays
+unreachable with the model: at the 9th key the top is 土耳其技術, and the
+final text 土耳其及時雨包粉絲團 although a fresh decode of all 17 keys puts
+天氣即使預報粉絲團 first. Why does settling hold it?
+
+Two splits read the garbled ㄊㄧㄦ: 天氣 as one mistyped ㄊㄧㄢ, 土耳其 as
+ㄊㄧ (for ㄊㄨ) + ㄦ, three characters. Hypothesis 1, "a repaired word
+should not settle": settling only words that are a clean reading of their
+own syllables (the test chunked auto-commit already uses) left 土耳其
+unsettled and the case still trapped. Falsified as stated; printing the
+settled pins per key showed why: 及 (a clean ㄐㄧ) settled as `0#@3`, and
+settled characters are pinned by UTF-16 offset in the run. Offset 3 is 及
+only behind the three-character 土耳其; behind 天氣 it is 使. One pin worth
+`pin_bonus` (1000), and the session's floor (top − 500) dropped every
+candidate of the other split. Hypothesis 2: settle only the clean head of
+each run (every word up to the first repaired or raw word), so a settled
+character always has settled characters before it and its offset cannot
+drift under a re-split. That frees the case: 天氣即使預報粉絲團 shown, one
+pick (即時) reaches the target; seed 1 as before.
+`Lexicon.settle_requires_clean` (default on; `MISSTYPE_SETTLE_REPAIRED`
+restores the old rule).
+
+typing_eval against the Point 1 baseline (same day, ReleaseFast, all sets,
+2 seeds), with the model: 19 cases need fewer picks, 0 more; unreachable
+dev 8.1 -> 8.0 %, holdout 7.3 -> 7.1 %, sloppy 37.5 -> 36.6 %; exact equal or
+up everywhere; churn (shown-text rewrites) +3 of 3,819 on dev. Without
+the model: 14 fewer, 2 more. One of the two became unreachable
+(請把簡報寄給我, toneless): the shown sentence rows no longer listed the
+target, so the typist walked the word cursor and picked 簡報 with a
+selection key, and the text before it turned raw (ㄑㄨㄥㄅㄚㄐㄧㄢ包機過).
+The same keys and gesture fail at `584367e` too: a pick in the cursor walk
+re-decoded with the caret the walk parks on the cursor, and a
+mid-composition caret ends a syllable, so ㄑㄨㄥㄅㄚㄐㄧㄢ became one raw
+syllable (Return's confirm path already cleared the caret first). Fix:
+`pinAdvance` clears the caret before its refresh; the refresh parks it
+again. Unit tests: `only the clean head of a run settles`, `a selection key
+in the word cursor decodes without the walk's caret` (fails without the
+fix).
+
+With both, against Point 1: model 20 fewer / 0 more picks (cat:long exact
+71.3 -> 71.9 %, unreachable 15.9 -> 15.1 %, which includes the committed
+context below); no model 15 fewer / 1 more (你要不要先休息一下再繼續,
+sloppy: a repaired 休息 is no longer held and re-reads as 熟悉 at the last
+key, one pick). Session replay goldens: conformance and probe scripts
+unchanged; every diff is inside seeded fuzz cases (random keys), from the
+settling rule alone (with the old rule all four transcripts match, the
+pick fix and committed context change none): 41 of about 1,780 changed
+lines are commits, the rest candidate lists and preedits where a repaired
+head is no longer held. Regenerated. Linux: see the verification below.
+
+## Committed context for the word model (2026-12-08)
+
+Question: every composition was scored from sentence start (`<s>`), unless
+a Latin word preceded it inside the same composition. A clause typed after
+Return, or the rest of a long sentence after chunked auto-commit, lost the
+word before it (再/在, 的/得, 以/已). Does the last committed word as the
+first word's history help, and does it hurt a new sentence?
+
+Change: `Session.before` (in memory only): the last word of what the
+session committed in place (`<latin>` after English or digits), handed to
+the decoder as `DecodeOptions.before` for the first run of the next
+composition (later runs keep `<latin>`/sentence start by what precedes
+them). It returns to sentence start on any key the app receives (a caret
+move, Backspace into the document, English typing, shortcuts), Escape on a
+composition, a commit ending in punctuation, raw Zhuyin or a symbol, Space
+after Chinese, and `commit()`, which every adapter calls on focus out,
+deactivation and client reset (macOS `commitComposition`, IBus
+`drop_composition`, fcitx5 `flush`, wasm `reset` recreates the session).
+The browser layer (`misstype-wasm/enable.js`) called `commit()` only with a
+preedit; it now always does when leaving a field or on a pointer down.
+No C ABI change. Word unknown to the model: sentence start.
+
+Measure (`tools/context_eval.py`, new): every corpus and cv-legacy
+sentence typed cleanly through the Session, toned and toneless, with the
+model, context on vs `MISSTYPE_NO_COMMITTED_CONTEXT`. `split`: the sentence
+as two commits split at the dictionary word boundary nearest its middle,
+scored on the second part. `follow`: the previous (unrelated) row, Return,
+then this sentence: the leak the context risks.
+
+| kind | set | mode | off % | P(w|prev) % | boundary mix % |
+|---|---|---|---:|---:|---:|
+| split | corpus | toned | 96.6 | 96.8 (+1/-0) | 96.8 (+1/-0) |
+| split | corpus | toneless | 85.2 | 88.6 (+15/-0) | 88.6 (+15/-0) |
+| split | cv-legacy | toned | 89.0 | 90.3 (+34/-8) | 90.3 (+32/-6) |
+| split | cv-legacy | toneless | 75.6 | 77.7 (+61/-20) | 77.7 (+56/-15) |
+| follow | corpus | toned | 94.2 | 94.8 (+3/-0) | 94.6 (+2/-0) |
+| follow | corpus | toneless | 83.3 | 83.8 (+4/-2) | 84.0 (+3/-0) |
+| follow | cv-legacy | toned | 81.2 | 80.9 (+11/-18) | 81.3 (+9/-7) |
+| follow | cv-legacy | toneless | 63.1 | 62.3 (+15/-31) | 63.0 (+10/-11) |
+
+Plain P(w | committed word) helps clauses (請調整以下 -> 請調整一下, 明天在寫 ->
+明天再寫, 我住在騎樓 -> 我住在七樓) but leaks into unrelated sentences
+(店員 -> 電源 after 當了父母): hypothesis falsified as stated. The model
+knows how likely a sentence ended after the word, so the first word is
+scored P(w | word) + P(</s> | word) P(w | <s>) (normalized: the non-end
+mass of P(· | word) plus the end mass spread over sentence starts). That
+keeps the split gain (net +26 / +41 on cv-legacy either way) and removes
+the follow loss (cv-legacy +2 / -1 net instead of -7 / -16). Adopted
+(`Lexicon.committed_boundary`; `MISSTYPE_COMMITTED_PLAIN` for the plain
+form). typing_eval types each sentence as one composition, so it sees the
+context only through chunked auto-commit (sentences over 24 syllables):
+cat:long with the model above. Without a model: byte-identical (golden
+decode and parity match; replay transcripts unchanged by it). Unit tests:
+`the word committed before a composition is its context`, `committed
+context ends with focus loss, Escape, a passed key or punctuation`, `a
+chunked auto-commit leaves its last word as the rest's context` (a 452-byte
+MWLM fixture built by `word_lm.export`). Limits: a click inside the same
+field with nothing composed reaches the core only if the client reports it
+(GTK clients send an IM reset; IMK has no marked text to commit and may
+send nothing), so on macOS the context can outlive such a click and score
+the next word after the text before the old caret. A time limit was not
+added: replay and evaluation run on synthetic clocks. Not measured on real
+typing.
+
+## Everyday Taiwanese readings on existing words (2026-12-08)
+
+Question: which everyday Taiwanese readings does the McBopomofo data lack
+for words it already has, and do they pay without costing anyone? Only
+readings of existing words (no new surface text), so the word model, which
+indexes text, needs no retraining: `Entry.lm` is resolved from the text.
+
+Audit of `.cache/mcbopomofo/lexicon.tsv`: tone sandhi of 一 is already
+there both ways for most words (一起 ㄧ/ㄧˋ, 一下 ㄧ/ㄧˊ; 28 idioms lack the
+base ㄧ: not built), and neutral-tone words already carry their Taiwanese
+full tones (朋友 ㄧㄡˇ, 東西 ㄒㄧ, 知道 ㄉㄠˋ). Tone-only differences are
+reached by tone tolerance at a cost (不是 typed ㄅㄨˋ-ㄕˋ stays first at
+-2.2). Real gaps are segmental: the single characters 這/那/哪 carry
+ㄓㄟˋ/ㄋㄟˋ/ㄋㄟˇ but none of their words do (ㄋㄟˋ-ㄍㄜ˙ read 內個), 垃圾 has
+only ㄌㄜˋ-ㄙㄜˋ, and 曝光 ㄅㄠˋ, 說服 ㄕㄨㄛ, 暫時/暫停 ㄗㄢˋ are missing; 不
+words often have only the sandhi ㄅㄨˊ, not the citation ㄅㄨˋ many keys.
+
+`script/prepare_lexicon.py --colloquial` (default all three; `""` gives
+the old lexicon byte for byte): `fusion` (這/那/哪 + a measure word or
+些/樣/邊/裡/兒/種…; a blanket rule would also hit 那斯達克, 那霸, 那我說),
+`words` (reviewed rows, `Resources/colloquial_readings.tsv`), `bu`. A row
+is scored ln 2 below the word's best reading. Measured with
+`tools/colloquial_sentences.py` (new): the corpus and cv-legacy sentences
+holding such a word, the word typed the colloquial way, through
+`first_choice_eval.py --sentences` with the model (fusion 138, bu 57,
+words 3 sentences; every other evaluation types dictionary readings and
+can only show costs).
+
+First try, rows capped below the reading's owner (攜帶 ㄒㄧㄝˊ-ㄉㄞˋ under
+鞋帶): fusion toned 72.5 -> 92.0 % (+29 / -2), toneless 58.7 -> 81.9 %
+(+33 / -1); bu toned 71.9 -> 82.5 % (+6 / 0); words toneless 1 -> 3 of 3.
+On dictionary readings (cv-legacy + corpus, 4,924 decodes) two homophones
+lost a sentence by context: 這次的內閣 -> 這次的那個 (toneless ㄋㄟㄍㄜ is
+內閣's) and 桃源谷步道 -> 桃源谷不到. Capping below toneless owners too, or a
+step of ln 4 or ln 10, changed neither (the word model decides them), so
+rows were kept off any reading another word has, toned or toneless. That
+drops 那個/那裡/哪裡 ㄋㄟ (內閣, 內裡), 不是/不要/不到 ㄅㄨˋ among 178 kept bu
+rows, and 攜帶 (鞋帶), 尋找 (新招, 心照), 熟悉 (梳洗, 熟習): 342 rows
+(fusion 158, words 6, bu 178).
+
+| set (with the model) | before | after |
+|---|---:|---:|
+| colloquial fusion, toned / toneless | 72.5 / 58.7 % | 87.0 / 79.0 % (+22/-2, +28/-0) |
+| colloquial bu, toned | 71.9 % | 75.4 % (+2/-0) |
+| colloquial words, toneless (3) | 1 | 1 |
+| cv-legacy + corpus, toned / toneless | 83.6 / 67.9 % | 83.6 / 67.9 %, 0 cases changed |
+| typing_eval (12,600 cases), model / none | | 0 fewer, 0 more picks |
+
+The two fusion losses are not homophones: in 試問這些成員 and 這個功用 the
+fused word is now right and a neighbour (試問 -> 是問, 功用 -> 公用) moves
+in context. Probes for the kept words, toned and toneless with the model:
+把垃圾丟掉, 曝光, 說服 typed colloquially now come out right (before 拉基,
+暴光, 說福). The capped variant buys 12 more fusion and 4 more bu sentences
+for those two homophone losses; it stays a measured option, not shipped.
+CI and release key their lexicon cache on the new data file too. Limits:
+gains are measured on readings rewritten by rule from dictionary readings,
+not on human typing; which typists say ㄓㄟˋ, and where, is not measured.
+
+Verification for the three entries above (same day, this Mac, load
+average about 5): latency on Point 1's workload (single process, seed 0 of
+measured/clean/clean-toneless/toneless/sloppy over zh dev+holdout, 2,420
+sentences, 42,620 keys), Point 1 build on the old lexicon against this one
+on the new, four alternating runs, per-key p95 median (best): with the
+model 1.37 (1.35) -> 1.41 (1.38) ms, total 14.6-15.6 -> 15.1-16.8 s;
+without 1.23 (1.21) -> 1.23 (1.21) ms. The new lexicon alone moves
+nothing measurable; the settle check reads only words that can settle
+(same output, every view, on 3,768 traces). typo_reach: every class
+unchanged with and without the model. first_choice_eval (dictionary
+readings): all 4,924 decodes identical. Golden gates: decode.tsv
+unchanged; parity regenerated (16 records, one jittered touch phrase,
+ranks 8-15, where 暫停 ㄗㄢˋ-ㄊㄧㄥˊ now enters); replay regenerated (the
+settling diffs above, plus from the lexicon 2 probe cases with a list or
+mid-word preedit change and fuzz cases), Debug and ReleaseFast both match.
+`tools/baseline/typing_eval.json` updated (15 fewer / 1 more picks, above).
+Linux (Docker, `script/linux/test_all.sh`): fcitx5 23 and IBus 20 scenario
+passes including C1-C15, no failure. `script/check.sh --deep` passes but
+for the replay step's dylib hop on macOS (noted above). Offline, no LLM.
+
+## Everyday vocabulary and Kneser-Ney backoff for the word model (2026-12-08)
+
+Question: two open items share one rebuild. The supplement had 15 words,
+and casual Taiwanese vocabulary was the first open item in `status.md`.
+The word model backs off to add-one unigram frequency, so a pruned pair
+falls back to how often a word occurs, not how freely it combines. Can
+new words plus a better lower order (no format, no runtime change) lift
+unseen first choice and typing effort at the same per-key cost?
+
+Vocabulary. 539 everyday words across domains (drinks and shops, transit,
+work and leave, health, school, online shopping, social media, games,
+gadgets, home) were checked against `.cache/mcbopomofo/lexicon.tsv`, the
+supplement and the place names: 168 missing. Counted in the shards (native
+and converted documents apart), then dropped: compositional phrases (辛苦了,
+真的假的, 很扯, 熱拿鐵), most brand and agency names (蝦皮, 健保署), and words
+counted mostly in converted text (小七, 卡頓). Recent Taiwan words with
+few or no counts (網紅, 已讀不回, 魯蛇) were kept, at the floor below. 109
+words (110 rows) remain, with readings from the dictionary's own words, hand-reviewed for
+polyphones (載具 ㄗㄞˋ, 連假 ㄐㄧㄚˋ, 重訓 ㄓㄨㄥˋ, 調班 ㄉㄧㄠˋ, 噓文 ㄒㄩ),
+and each was checked for a toned or toneless reading another word owns.
+Scores are a frequency fit, score = 0.605 ln(freq) - 5.731 (88,991 dictionary
+words of 2-4 characters against their counts in the shards, residual sd
+0.98), floored at -14.5. The floor against the plain fit (down to -17.8):
+same cv-legacy and typing, everyday probe 77.9 / 47.4 -> 81.1 / 51.6 %. One
+toned collision was kept: 多益 / 多億 (ㄉㄨㄛ-ㄧˋ); in native text 多益
+occurs 3,447 times against 533 and follows 2.9x as many words, so the
+control sentence 這次多億的投資 now reads 多益 first, 多億 one pick away.
+
+Corpus. `tools/word_lm.py --split-converted` counts documents with a
+conversion marker into a second full model in the same pass (native 267.4M
+tokens, converted 172.9M from 83,498 documents; 11 min, 5.3 GB peak), and
+`tools/prune_word_lm.py --source A --source B --weights` sums them weighted.
+Segmentation now includes `place_names.tsv` and the new supplement, so every
+new word has counts (none is UNK). The exclusion list adds every 4+
+character Han run inside an evaluation sentence (2,788 lines, 22,573 runs
+dropped).
+
+Probes (`first_choice_eval.py --sentences`, written for this, not in the
+repository): 95 everyday sentences that use the new words, and 18 controls
+that use the existing words they could hijack (廉價, 後衛, 化為, 季節, 多億 ...).
+
+Sweep, one variable at a time, 5M gain-ranked pairs, weight 0.5, against the
+Point 2 model. cv-legacy is exact sentences toned / toneless; typing is
+`typing_eval` all sets, 2 seeds, case-level vs Point 2 (cases with fewer -
+more picks: exact sentences, summed picks, newly unreachable / newly
+reachable):
+
+| variant | cv-legacy | probe new | typing exact, picks | unreach. lost/won |
+|---|---:|---:|---:|---:|
+| Point 2 model | 81.1 / 64.2 | 53.7 / 27.4 | | |
+| E1 vocabulary only (abs 0.75 + add-one) | 81.2 / 64.7 | 67.4 / 45.3 | +15, -15 | 0 / 1 |
+| E2 + KN continuation lower order | 81.9 / 65.2 | 77.9 / 50.5 | +49, -57 | 4 / 6 |
+| E3 modified KN D1/D2/D3 (0.63/1.15/1.51) + KN | 81.8 / 65.4 | 78.9 / 50.5 | +5, -13 | 3 / 5 |
+| E4 modified KN + add-one | 81.3 / 64.6 | 68.4 / 46.3 | +4, -7 | 0 / 1 |
+| E5 modified KN + 50/50 KN/add-one | 81.7 / 65.1 | 77.9 / 50.5 | +22, -30 | 2 / 4 |
+| E6 abs + 50/50 mix | 81.5 / 65.0 | 76.8 / 50.5 | +35, -44 | 2 / 5 |
+| E7 abs + KN, converted x 0.3 | 82.2 / 65.7 | 81.1 / 52.6 | +38, -51 | 4 / 6 |
+| E8 abs + mix, converted x 0.3 | 82.3 / 65.8 | 80.0 / 51.6 | -2, -4 | 4 / 4 |
+| E9 abs + KN, converted x 0.6 | 82.2 / 65.5 | 80.0 / 51.6 | +53, -65 | 5 / 7 |
+| E9 at 6M pairs (26.8 MB) vs E9 | 82.2 / 65.5 | 81.1 / 51.6 | -25, +22 | 1 / 1 |
+| E9, no (h, `<unk>`) pair | 82.5 / 65.6 | 81.1 / 51.6 | +41, -49 | 3 / 9 |
+| **shipped**: that + `</s>`/`<unk>`/`<latin>` keep their add-one share | **82.3 / 65.4** | **80.0 / 51.6** | **+55, -63** | **3 / 9** |
+
+Findings:
+
+- The lower order is the lever, the discounts are not. Kneser-Ney
+  continuation (a word's share of distinct histories, not of tokens) gains
+  about a point on cv-legacy in either mode. Modified-KN discounts add
+  nothing over one 0.75: gain pruning to 5M pairs already drops most count-1
+  and count-2 pairs, where D1/D2 differ. Falsified for this budget.
+- Converted documents: dropping them (2026-11-21) helped unseen text and hurt
+  casual typing. Weight 0.6 keeps most of both; 0.3 buys cv-legacy and costs
+  typing. More pairs no longer pay (6M lost on typing), so a trigram side
+  table has no clear case at this budget: not built.
+- The KN variants made 4-5 sloppy cases unreachable. Traced: 這個很重要
+  (sloppy, keys `5kekcp5j/8l`) ends 這個很重㛺㕭, two Extension-A
+  characters outside the segmentation vocabulary that score as `<unk>`.
+  KN lowers bound single characters (熬 lives in 熬夜) as designed, and the
+  retained (h, `<unk>`) pairs, the mass of every unknown word at once, then
+  win garbled spans. Hypothesis 1, the pseudo-count δ = 1 gives unseen words
+  too much: δ = 0.1 and 0.01 change no typing case. Falsified. Hypothesis 2,
+  keep no pair to `<unk>`: lost 5 -> 3, won 7 -> 9. Adopted (the exporter-side
+  stand-in for P(`<unk>`) / |OOV types|, which would be a core change).
+- Committed context (2026-12-08 entry above), `follow` on cv-legacy toned:
+  the feature's own net went from +2 to -6 cases. Hypothesis: KN starves
+  `</s>`, whose lower-order share fell to 2 % of add-one, and the boundary
+  mix reads P(`</s>` | word). Giving `</s>`, `<unk>` and `<latin>` back
+  their add-one share left the leak as it was (-6). Falsified. In absolute
+  terms nothing regressed: the context-on rates are all above Point 2's
+  (table below); the model without context improved more than with it. The
+  symbol share was kept because it improved typing (+41 -> +55 exact, -49
+  -> -63 picks) at -0.2 points of cv-legacy.
+
+Shipped model: MSLM v3, 5,000,000 pairs, 22.8 MB as before, sha256
+`a138df4b…`. Build in `third_party/HPLT/sources.json`. Before (Point 2:
+the committed context and colloquial readings) -> after, all on the same
+lexicon, ReleaseFast, this Mac:
+
+| measure (with the model) | Point 2 | Point 3 |
+|---|---:|---:|
+| cv-legacy exact, toned / toneless | 81.1 / 64.2 % | 82.3 / 65.4 % |
+| corpus dev + holdout, toned / toneless | 94.4 / 84.0 % | 94.4 / 84.4 % |
+| everyday probe (95), toned / toneless | 53.7 / 27.4 % | 80.0 / 51.6 % |
+| probe controls (18), toned / toneless | 88.9 / 66.7 % | 88.9 / 61.1 % (多億) |
+| colloquial fusion (138), toned / toneless | 87.0 / 79.0 % | 87.7 / 80.4 % |
+| colloquial bu (57), toned / toneless | 75.4 / 66.7 % | 75.4 / 75.4 % |
+| context `split` cv-legacy on, toned / toneless | 90.3 / 77.7 % | 90.8 / 78.4 % |
+| context `follow` cv-legacy on, toned / toneless | 81.3 / 63.0 % | 82.2 / 64.2 % |
+| typo_reach unreachable, stray / stray-toned / neighbor / neighbor-toned | 72 / 55 / 118 / 77 | 70 / 55 / 118 / 78 |
+
+`typing_eval` with the model (exact % / picks per 100 characters /
+unreachable %); every quality column is from one run, latency is separate:
+
+| group | Point 2 | Point 3 |
+|---|---:|---:|
+| measured | 89.7 / 1.37 / 1.2 | 89.7 / 1.35 / 1.2 |
+| clean | 94.4 / 0.83 / 0.0 | 94.6 / 0.80 / 0.0 |
+| clean-toneless | 83.7 / 2.49 / 0.2 | 84.5 / 2.32 / 0.2 |
+| average | 83.0 / 1.82 / 6.5 | 83.2 / 1.80 / 6.4 |
+| toneless | 72.6 / 2.94 / 10.2 | 73.1 / 2.86 / 10.0 |
+| sloppy | 47.0 / 4.20 / 36.5 | 47.1 / 4.17 / 36.3 |
+| zh dev | 82.1 / 1.68 / 7.9 | 81.9 / 1.70 / 7.8 |
+| zh holdout | 79.8 / 2.15 / 7.1 | 80.7 / 2.01 / 7.1 |
+| mixed-dev | 61.1 / 0.88 / 33.3 | 60.4 / 0.98 / 33.3 |
+| mixed-holdout | 54.8 / 1.62 / 35.5 | 56.9 / 1.27 / 35.5 |
+
+Case level: 55 more exact, 63 fewer picks, 3 newly unreachable (sloppy:
+你的座位在哪裡 and 我們一起努力 seed 0, 我今天早上忘記帶錢包所以沒吃早餐 seed 1;
+a garbled syllable whose typo alternative the lane no longer lists) and 9
+newly reachable (使用者回報閃退 toneless now reachable through 閃退). Not
+zero, so the item stays open. Without the model (the supplement loads
+everywhere, the web demo too): 25 cases need fewer picks, 0 more, 0 newly
+unreachable, exact +11 (不要爆雷 first, no longer 暴雷); cv-legacy 73.4 /
+52.4 -> 73.5 / 52.5 %; typo_reach unchanged. `tools/baseline/typing_eval.json`
+updated.
+
+Speed, single process, Point 1's workload (seed 0 of measured, clean,
+clean-toneless, toneless, sloppy over zh dev + holdout; 2,420 sentences,
+42,620 keys), alternating runs, load average 10-35: per-key p95 1.38 / 1.40
+ms (Point 2) and 1.40 / 1.37 ms (Point 3), p99 2.5 ms, max 5.8 ms (one 12 ms
+spike under load); without the model 1.22 ms either way. Same format, same
+size, same lookups: none expected, none seen.
+
+Golden gates: decode.tsv unchanged. Parity regenerated: 4 of 43,791
+records' cases, all inserted-key touch phrases (今天/今年 garbled), where 集運
+enters at ranks 2-5; no top-1 moves. Replay regenerated (Debug, ReleaseFast
+matches): conformance C1-C15 unchanged; the `english words` probe lists
+太指考 at ranks 18-19, and in seeded random-key fuzz cases a fixed selection
+index lands on the neighbour, changing 2 committed strings of garbage.
+With the Point 2 supplement, 400/487 matches the old transcript exactly, so
+the rows alone cause the diff. Linux (Docker): fcitx5 19 scenarios, IBus 20
+including C1-C15, all pass. Offline, no LLM.
+
+Limits: the probes are written by the maintainer's assistant, not typed by
+people. The vocabulary is one pass of judgment, not a frequency list of
+Taiwanese chat (HPLT has little; 網紅 occurs 13 times in 440M tokens, 已讀不回
+never). The unigram floor rests on that. The three sloppy cases stay open.

@@ -21,19 +21,37 @@
   },
   "notes": "--ambiguity toneless counts pairs whose second word shares its reading with tones dropped (a superset of the 2026-10-12 build). Exporting the same pairs.tsv with --ambiguity reading --top-pairs 200000 reproduces the previous homophone.bin bit for bit (sha256 fda8d3167e5ca7c4e4c18a5f9a30ee1d7f7aa7144a16126d4ecaf8b11c840207); the 300,000-pair table contains all of its pairs plus 100,000 cross-tone ones.",
   "word_model": {
-    "description": "Resources/word_model.bin: MSLM v3 word-pair model (5,000,000 gain-ranked pairs) counted over all documents of the four pinned shards",
-    "segmentation": "the pinned segmentation lexicon plus .cache/gov/places.tsv (third_party/TaiwanOpenData/sources.json, sha256 5e1d87cc...)",
-    "excluded": "Han runs equal to an evaluation sentence (tools/first_choice_eval.py cv-legacy, tools/eval/typing_corpus.tsv, .cache/eval-reserve/external-v1.tsv; 2,662 sentences, 19,764 runs) are not counted",
+    "description": "Resources/word_model.bin: MSLM v3 word-pair model (5,000,000 gain-ranked pairs) counted over all documents of the four pinned shards; documents with a Simplified->Traditional conversion marker (tools/word_lm.py CONVERTED) count 0.6, native documents 1; pairs back off to the Kneser-Ney continuation distribution (2026-12-08, Point 3)",
+    "segmentation": "the pinned segmentation lexicon plus Resources/place_names.tsv (Open Government Data License v1, third_party/TaiwanOpenData) and Resources/local_phrases.tsv (the 2026-12-08 everyday vocabulary), so every supplement word has corpus counts",
+    "excluded": "Han runs equal to an evaluation sentence, or to a 4+ character Han run inside one (tools/first_choice_eval.py cv-legacy, tools/eval/typing_corpus.tsv, .cache/eval-reserve/external-v1.tsv; 2,788 lines, sha256 f854ccd30c4eb5de132c164d8cc1294ea5d9950c956cc0c3f76d417abc3171e0; 22,573 runs) are not counted",
     "build": [
-      "python tools/word_lm.py --documents 0 --extra-lexicon .cache/gov/places.tsv --exclude <evaluation sentences, one per line> --out all-clean.bin",
-      "python tools/prune_word_lm.py --source all-clean.bin --rank gain --budgets 5000000 --format v2  (writes v3 packing for vocabularies over 2**17)"
+      "python tools/word_lm.py --documents 0 --extra-lexicon Resources/place_names.tsv --extra-lexicon Resources/local_phrases.tsv --exclude <evaluation sentences, one per line> --split-converted --out p3.bin",
+      "python tools/prune_word_lm.py --source p3-native.bin --source p3-converted.bin --weights 1,0.6 --discounts abs --lower kn --symbols-ml --drop-unk-pairs --rank gain --budgets 5000000 --format v2 --tag p3  (needs numpy; writes v3 packing for vocabularies over 2**17)"
     ],
-    "full_model_sha256": "b53a2b16214186580225f41db443f977a397357f836c350906184bc151f9894b",
-    "output": {
-      "Resources/word_model.bin": "0b0c45645f0287e95ed79c4c683294422be3f15f837cdbe9d891a330ef7d166d"
+    "extra_lexicon_sha256": {
+      "Resources/place_names.tsv": "f760a4defd0c0bb7e5a940f17b6d0ef6de278309c90041f24cbe37abde581a3a",
+      "Resources/local_phrases.tsv": "d473274c56dd235124c379c70fe04efdbfb994cc97dce1e5cbee15dfc174af5d"
     },
-    "vocabulary": 141157,
-    "target_tokens": 440397139,
-    "weight": 0.5
+    "full_model_sha256": {
+      "native": "04998cb5dc27a02c87c7994a5381cfcac0d6d6f5ed693edec49394676e80bda2",
+      "converted": "5f89dc24984bd0956526a648490cd9843278dcdcb07cff08f7eebe6029f05fc4"
+    },
+    "target_tokens": {
+      "native": 267445460,
+      "converted": 172876089,
+      "weighted": 371171113.4
+    },
+    "converted_documents": 83498,
+    "smoothing": "absolute discount 0.75 per pair; words back off to the continuation probability N1+(., w) / N1+(., .) with one pseudo-count each, while </s>, <unk> and <latin> keep their add-one frequency share (the word record's unigram field); no (history, <unk>) pair is retained, so an unknown word gets only the lower order",
+    "output": {
+      "Resources/word_model.bin": "a138df4b11209ee8d49ab948690f32eacaeb28b289878f53972740e3b5e02c3d"
+    },
+    "previous_output": {
+      "Resources/word_model.bin": "0b0c45645f0287e95ed79c4c683294422be3f15f837cdbe9d891a330ef7d166d",
+      "full_model_sha256": "b53a2b16214186580225f41db443f977a397357f836c350906184bc151f9894b"
+    },
+    "vocabulary": 141265,
+    "weight": 0.5,
+    "extra_lexicon_note": "the model was counted with Resources/local_phrases.tsv sha256 59d1e2232547861603c744647f54b23ced9360c14c8eca31dcf1764f488f823b; the hash above differs only in comment lines, which the segmentation lexicon skips"
   }
 }
