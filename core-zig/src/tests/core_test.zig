@@ -1705,16 +1705,20 @@ test "sparse word model uses the same optional decoder contract" {
     try expectTop(try d.decodeParsed(try d.comp("su3"), .{}), "妳");
 }
 
-/// Every entry, pristine copy included, carries its word-model ID.
+/// Every entry, base and user overlay included, carries its word-model ID.
 fn expectModelIds(lex: *const @import("../lexicon.zig").Lexicon) !void {
     const m = lex.word_model.?;
-    for (lex.nodes.items) |node| {
-        for (node.entries.items) |e| try t.expectEqual(m.target(e.text), e.lm);
-        if (node.toneless_entries) |tl| for (tl.items) |e| try t.expectEqual(m.target(e.text), e.lm);
+    if (lex.entry_count > 0) {
+        const lms = lex.entry_lm.?;
+        try t.expectEqual(lex.entry_count, lms.len);
+        for (0..lex.entry_count) |i| {
+            try t.expectEqual(m.target(lex.baseEntryText(@intCast(i))), lms[i]);
+        }
     }
-    for (lex.pristine.items) |saved| {
-        for (saved.entries) |e| try t.expectEqual(m.target(e.text), e.lm);
-        if (saved.toneless) |tl| for (tl) |e| try t.expectEqual(m.target(e.text), e.lm);
+    var it = lex.user_nodes.valueIterator();
+    while (it.next()) |unode| {
+        for (unode.entries.items) |e| try t.expectEqual(m.target(e.text), e.lm);
+        if (unode.toneless_entries) |tl| for (tl.items) |e| try t.expectEqual(m.target(e.text), e.lm);
     }
 }
 

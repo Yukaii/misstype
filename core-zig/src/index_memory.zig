@@ -10,12 +10,15 @@ pub fn main(init: std.process.Init) !void {
     defer dir.close(init.io);
     const mode = args[2];
     const english = std.mem.eql(u8, mode, "english");
-    if (!english and !std.mem.eql(u8, mode, "Chinese") and !std.mem.eql(u8, mode, "Chinese-toneless")) return error.BadMode;
+    const full = std.mem.eql(u8, mode, "Chinese-full");
+    if (!english and !full and !std.mem.eql(u8, mode, "Chinese") and !std.mem.eql(u8, mode, "Chinese-toneless")) return error.BadMode;
     const text = try dir.readFileAlloc(init.io, if (english) "english.tsv" else "lexicon.tsv", init.gpa, .unlimited);
     defer init.gpa.free(text);
-    const supplement = if (english) try init.gpa.dupe(u8, "") else try dir.readFileAlloc(init.io, "local_phrases.tsv", init.gpa, .unlimited);
+    const supplement = if (english) try init.gpa.dupe(u8, "") else dir.readFileAlloc(init.io, "local_phrases.tsv", init.gpa, .unlimited) catch try init.gpa.dupe(u8, "");
     defer init.gpa.free(supplement);
-    const tones = if (std.mem.eql(u8, mode, "Chinese-toneless")) try dir.readFileAlloc(init.io, "toneless.tsv", init.gpa, .unlimited) else try init.gpa.dupe(u8, "");
+    const places = if (full) dir.readFileAlloc(init.io, "place_names.tsv", init.gpa, .unlimited) catch try init.gpa.dupe(u8, "") else try init.gpa.dupe(u8, "");
+    defer init.gpa.free(places);
+    const tones = if (std.mem.eql(u8, mode, "Chinese-toneless") or full) dir.readFileAlloc(init.io, "toneless.tsv", init.gpa, .unlimited) catch try init.gpa.dupe(u8, "") else try init.gpa.dupe(u8, "");
     defer init.gpa.free(tones);
     var buf: [4096]u8 = undefined;
     var file: Io.File.Writer = .init(.stdout(), init.io, &buf);
@@ -34,19 +37,13 @@ pub fn main(init: std.process.Init) !void {
             lex.arena.queryCapacity(), @as(f64, @floatFromInt(elapsed)) / 1e6, lex.scores.count(), lex.delete_index.count(), postings, posting_capacity, key_bytes,
         });
     } else {
-        const lex = try core.Lexicon.create(init.gpa, &.{ text, supplement }, tones);
+        const lex = try core.Lexicon.create(init.gpa, &.{ text, supplement, places }, tones);
         defer lex.destroy();
         const elapsed = start.durationTo(Io.Timestamp.now(init.io, .awake)).nanoseconds;
-        var entries: usize = 0;
-        var entry_capacity: usize = 0;
-        var rescored: usize = 0;
-        for (lex.nodes.items) |node| {
-            entries += node.entries.items.len;
-            entry_capacity += node.entries.capacity;
-            if (node.toneless_entries) |list| rescored += list.items.len;
-        }
-        try out.print("{{\"mode\":\"{s}\",\"arena_bytes\":{d},\"build_ms\":{d:.4},\"nodes\":{d},\"readings\":{d},\"entries\":{d},\"entry_capacity\":{d},\"rescored_entries\":{d}}}\n", .{
-            mode, lex.arena.queryCapacity(), @as(f64, @floatFromInt(elapsed)) / 1e6, lex.nodes.items.len, lex.reading_names.items.len, entries, entry_capacity, rescored,
+        const compact = lex.compactBytes();
+        const arena = lex.arena.queryCapacity();
+        try out.print("{{\"mode\":\"{s}\",\"arena_bytes\":{d},\"compact_bytes\":{d},\"total_bytes\":{d},\"build_ms\":{d:.4},\"nodes\":{d},\"readings\":{d},\"entries\":{d},\"text_bytes\":{d},\"rescored_entries\":{d}}}\n", .{
+            mode, arena, compact, arena + compact, @as(f64, @floatFromInt(elapsed)) / 1e6, lex.base_node_count, lex.reading_names.items.len, lex.entry_count, lex.text_buf.len, lex.toneless_entry.len,
         });
     }
     try out.flush();
