@@ -2212,10 +2212,17 @@ test "1000 sessions with cursor edits and commits release all memory" {
     const engine = try Engine.create(a, threaded.io(), dec);
     defer engine.release();
     engine.settings.auto_commit_syllables = 6;
-    for (0..1000) |iteration| {
+    // SafeAllocator captures stack traces per alloc/free in Debug, so 1000
+    // sessions takes ~25-35s (~80% of the entire suite) without catching leaks
+    // that 20 sessions (including two 64-repeat auto-commit runs) miss. Keep
+    // all 1000 iterations in optimized test runs (CI zig-core ReleaseFast).
+    const is_debug = @import("builtin").mode == .debug;
+    const iterations: usize = if (is_debug) 20 else 1000;
+    const long_every: usize = if (is_debug) 10 else 100;
+    for (0..iterations) |iteration| {
         const session = try Session.create(engine);
         defer session.destroy();
-        const repeats: usize = if (iteration % 100 == 0) 64 else 2;
+        const repeats: usize = if (iteration % long_every == 0) 64 else 2;
         for (0..repeats) |_| for ("su3cl3") |key| {
             const label = [_]u8{key};
             _ = try session.handle(.{ .kind = .character, .label = &label, .text = &label, .timestamp = @floatFromInt(iteration + 1000) });

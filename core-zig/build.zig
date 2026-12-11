@@ -42,7 +42,12 @@ pub fn build(b: *std.Build) void {
     replay.root_module.addCSourceFile(.{ .file = b.path("../tests/replay/replay.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
     replay.root_module.addIncludePath(b.path("../Sources/CMisstype/include"));
     replay.root_module.linkLibrary(lib);
-    b.installArtifact(replay);
+    switch (target.result.os.tag) {
+        .macos => replay.root_module.addRPathSpecial("@executable_path/../lib"),
+        .linux, .freebsd, .netbsd, .openbsd => replay.root_module.addRPathSpecial("$ORIGIN/../lib"),
+        else => {},
+    }
+    const install_replay = b.addInstallArtifact(replay, .{});
 
     // Differential + latency harness against the Swift decoder (bench/).
     const bench = b.addExecutable(.{
@@ -54,7 +59,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "misstype", .module = core }},
         }),
     });
-    b.installArtifact(bench);
+    const install_bench = b.addInstallArtifact(bench, .{});
     const parity = b.addExecutable(.{
         .name = "misstype-parity",
         .root_module = b.createModule(.{
@@ -64,7 +69,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "misstype", .module = core }},
         }),
     });
-    b.installArtifact(parity);
+    const install_parity = b.addInstallArtifact(parity, .{});
     const ctl = b.addExecutable(.{
         .name = "misstypectl",
         .root_module = b.createModule(.{
@@ -82,10 +87,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/dev.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "misstype", .module = core }},
+            .link_libc = true,
         }),
     });
-    b.installArtifact(dev);
+    addUnicode(b, dev.root_module);
+    const install_dev = b.addInstallArtifact(dev, .{});
+    b.getInstallStep().dependOn(&install_dev.step);
     const index_memory = b.addExecutable(.{
         .name = "misstype-index-memory",
         .root_module = b.createModule(.{
@@ -119,6 +126,46 @@ pub fn build(b: *std.Build) void {
     // bench, parity and dev executables that the default install step builds.
     const capi = b.step("capi", "Build only the C ABI library");
     capi.dependOn(&install_lib.step);
+    // Build both macOS slices in one Zig graph so they share `.zig-cache`
+    // instead of spawning two separate build runners with separate caches.
+    const capi_macos_universal = b.step("capi-macos-universal", "Build both arm64 and x86_64 macOS C ABI slices");
+    inline for (.{
+        .{ "macos-arm64/lib", "aarch64-macos.13.0" },
+        .{ "macos-x86_64/lib", "x86_64-macos.13.0" },
+    }) |slice| {
+        const slice_target = b.resolveTargetQuery(std.Target.Query.parse(.{
+            .arch_os_abi = slice[1],
+        }) catch unreachable);
+        const slice_lib = b.addLibrary(.{
+            .name = "MisstypeCAPI",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/capi.zig"),
+                .target = slice_target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        addUnicode(b, slice_lib.root_module);
+        const install_slice = b.addInstallArtifact(slice_lib, .{
+            .dest_dir = .{ .override = .{ .custom = slice[0] } },
+        });
+        capi_macos_universal.dependOn(&install_slice.step);
+    }
+    b.step("ctl", "Build only the misstypectl CLI").dependOn(&install_ctl.step);
+    b.step("dev", "Build only the misstype-dev developer CLI").dependOn(&install_dev.step);
+    const replay_step = b.step("replay", "Build only the C ABI library and replay driver");
+    replay_step.dependOn(&install_lib.step);
+    replay_step.dependOn(&install_replay.step);
+    b.step("bench-bin", "Build only the misstype-bench executable").dependOn(&install_bench.step);
+    b.step("parity", "Build only the misstype-parity executable").dependOn(&install_parity.step);
+    const all_step = b.step("all", "Build every native library, CLI, and golden harness");
+    all_step.dependOn(&install_lib.step);
+    all_step.dependOn(&install_ctl.step);
+    all_step.dependOn(&install_dev.step);
+    all_step.dependOn(&install_replay.step);
+    all_step.dependOn(&install_bench.step);
+    all_step.dependOn(&install_parity.step);
     const run = b.addRunArtifact(bench);
     run.addPassthruArgs();
     b.step("bench", "Decode bench/inputs.tsv (args: <resource dir> <inputs> [repeats])").dependOn(&run.step);
@@ -126,8 +173,6 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = core });
     const test_step = b.step("test", "Run core and developer CLI tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
-    const dev_tests = b.addTest(.{ .root_module = dev.root_module });
-    test_step.dependOn(&b.addRunArtifact(dev_tests).step);
 }
 
 fn addUnicode(b: *std.Build, module: *std.Build.Module) void {

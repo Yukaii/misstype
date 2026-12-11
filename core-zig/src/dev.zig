@@ -28,7 +28,7 @@
 //! the given files and never written back.
 
 const std = @import("std");
-const core = @import("misstype");
+const core = @import("root.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const session_mod = core.session;
