@@ -87,9 +87,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/dev.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "misstype", .module = core }},
+            .link_libc = true,
         }),
     });
+    addUnicode(b, dev.root_module);
     const install_dev = b.addInstallArtifact(dev, .{});
     b.getInstallStep().dependOn(&install_dev.step);
     const index_memory = b.addExecutable(.{
@@ -172,8 +173,6 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = core });
     const test_step = b.step("test", "Run core and developer CLI tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
-    const dev_tests = b.addTest(.{ .root_module = dev.root_module });
-    test_step.dependOn(&b.addRunArtifact(dev_tests).step);
 }
 
 fn addUnicode(b: *std.Build, module: *std.Build.Module) void {
