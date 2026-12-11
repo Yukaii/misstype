@@ -11,7 +11,14 @@ zig=$(script/zig/bootstrap.sh)
 mkdir -p build/parity/resources
 python3 tools/zig_cases.py build/parity/cases.jsonl
 cp .cache/mcbopomofo/{lexicon,toneless}.tsv Resources/local_phrases.tsv build/parity/resources/
-(cd core-zig && "$zig" build -Doptimize="${MISSTYPE_ZIG_OPTIMIZE:-Debug}")
+if [ "${MISSTYPE_PARITY_SKIP_BUILD:-0}" = 1 ]; then
+    test -x core-zig/zig-out/bin/misstype-parity || {
+        echo "parity: cannot reuse missing core-zig/zig-out/bin/misstype-parity" >&2
+        exit 2
+    }
+else
+    (cd core-zig && "$zig" build parity -Doptimize="${MISSTYPE_ZIG_OPTIMIZE:-Debug}")
+fi
 core-zig/zig-out/bin/misstype-parity build/parity/resources build/parity/cases.jsonl > build/parity/zig.tsv 2> build/parity/zig.log
 if [ "$update" = 1 ]; then
     gzip -9n -c build/parity/zig.tsv > tests/golden/parity.tsv.gz

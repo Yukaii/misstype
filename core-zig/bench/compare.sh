@@ -20,7 +20,14 @@ trap 'rm -rf "$out"' EXIT
 resources="$out/resources"
 mkdir -p "$resources"
 cp .cache/mcbopomofo/lexicon.tsv .cache/mcbopomofo/toneless.tsv Resources/local_phrases.tsv "$resources/"
-(cd core-zig && "$zig" build -Doptimize=ReleaseFast)
+if [ "${MISSTYPE_BENCH_SKIP_BUILD:-0}" = 1 ]; then
+    test -x core-zig/zig-out/bin/misstype-bench || {
+        echo "compare: cannot reuse missing core-zig/zig-out/bin/misstype-bench" >&2
+        exit 2
+    }
+else
+    (cd core-zig && "$zig" build bench-bin -Doptimize=ReleaseFast)
+fi
 core-zig/zig-out/bin/misstype-bench "$resources" core-zig/bench/inputs.tsv "$repeats" >"$out/zig.tsv" 2>"$out/zig.log"
 cat "$out/zig.log"
 if [ "$update" = 1 ]; then

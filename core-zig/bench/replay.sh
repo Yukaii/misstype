@@ -32,10 +32,10 @@ if [ "${MISSTYPE_REPLAY_SKIP_BUILD:-0}" = 1 ]; then
     }
     echo "replay: reusing existing zig replay build" >&2
 elif [ "${MISSTYPE_REPLAY_SKIP_TESTS:-0}" = 1 ]; then
-    (cd core-zig && ../script/ci/time.sh zig-replay-build "$zig" build -Doptimize="${MISSTYPE_ZIG_OPTIMIZE:-Debug}")
+    (cd core-zig && ../script/ci/time.sh zig-replay-build "$zig" build replay -Doptimize="${MISSTYPE_ZIG_OPTIMIZE:-Debug}")
 else
     (cd core-zig && ../script/ci/time.sh zig-tests "$zig" build test && \
-        ../script/ci/time.sh zig-replay-build "$zig" build -Doptimize="${MISSTYPE_ZIG_OPTIMIZE:-Debug}")
+        ../script/ci/time.sh zig-replay-build "$zig" build replay -Doptimize="${MISSTYPE_ZIG_OPTIMIZE:-Debug}")
 fi
 LD_LIBRARY_PATH="$PWD/core-zig/zig-out/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 DYLD_LIBRARY_PATH="$PWD/core-zig/zig-out/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
