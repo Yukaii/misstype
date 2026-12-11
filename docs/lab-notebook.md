@@ -2489,3 +2489,117 @@ the app bundle is replaced by rename, which keeps the old inode.
 
 Not done here: the lexicon itself (59 MB from a 5.2 MB TSV) and the
 place-name rows the model brings in are the larger share now.
+
+## Compact Chinese lexicon storage (2026-12-11)
+
+Question: `lexicon.tsv` is 5.2 MB on disk (131,061 entries), yet ReleaseFast
+`misstype-dev --session-batch` peaks at 59.9 MiB (62.8 MB) on `lexicon.tsv`
+alone, 97.5 MiB with the rest of the shipping resources minus `word_model.bin`,
+and 140.9 MiB with `word_model.bin` at weight 0.5. Where does the ~60 MB go,
+and how much can be cut without changing any decode output?
+
+Measured baseline breakdown at `7b00a8e` (`misstype-index-memory`, inspecting
+live container capacities and `ArenaAllocator` slab usage):
+
+| component | `lexicon.tsv` only (131,061 entries, 123,181 nodes) | `+ local_phrases + place_names + toneless` (173,802 entries, 175,561 nodes) |
+|---|---:|---:|
+| Abandoned realloc/rehash buffers & padding in `self.arena` | 30.45 MB (50.6 %) | 40.15 MB (49.1 %) |
+| Live `node.entries` (`ArrayList(Entry)`, 32 B/slot) | 16.48 MB (4.19 used + 12.29 slack) | 22.68 MB (5.56 used + 17.12 slack) |
+| Live `nodes` array (`Node` = 56 B) | 8.96 MB (`cap=160,058`) | 13.45 MB (`cap=240,090`) |
+| Live `children` hash map (`u64 -> u32`, 13 B/slot) | 3.41 MB (`cap=262,144`) | 3.41 MB (`cap=262,144`) |
+| Entry UTF-8 text bytes | 0.90 MB | 1.31 MB |
+| Live `toneless_entries` (24,850 entries) | 0.00 MB | 0.80 MB |
+| **Total written in `self.arena` (`queryCapacity` 90.31 MB)** | **60.21 MB** | **81.79 MB** |
+
+Over 90 % was structural overhead and arena waste: growing `nodes`, `children`
+and per-node `ArrayList`s inside an `ArenaAllocator` abandoned every prior
+buffer; 88,713 of 97,267 non-empty nodes hold a single entry yet each allocated
+a minimum-capacity `ArrayList(Entry)`; `Node` carried an optional
+`toneless_entries` list on every node though only depth-1 nodes use it; and
+`applyToneless` leaked its temporary `overrides` hash maps into `self.arena`.
+
+Changed (`core-zig/src/lexicon.zig`; C ABI, `english.zig`, `word_model.zig` and
+loader paths untouched):
+
+1. Sort-built BFS CSR trie: `Lexicon.create` parses TSV rows into one transient
+   `RawRow` array (32 B/row, pre-sized by newline count, freed before
+   returning), sorts in place by packed `u128` reading path (shorter prefixes
+   first) and `Entry.better` within each node, and builds exact-sized arrays
+   directly from `gpa` in two linear scans: `child_start` (`[]u32`),
+   `node_reading` (`[]u16`, sorted per parent; linear scan up to 16 children,
+   binary search above), `root_child` (`[]u32`, O(1) depth-1 lookup),
+   `entry_start` (`[]u32`), `entry_score` (`[]f64`, bit-exact),
+   `entry_text_off` (`[]u32`), and contiguous `text_buf` (`[]u8`).
+2. `entry_lm` (`?[]u32`) is allocated lazily inside `resolveModelIds` only when
+   a word model is installed (0 bytes without one; +0.70 MB with place names).
+3. `applyToneless` parses its `overrides` map in a freed scratch arena and
+   packs rescored single-syllable entries into `toneless_start`/`toneless_score`/
+   `toneless_entry` referencing base entry indices (sharing `text_buf` and
+   `entry_lm`).
+4. `applyUserDictionary` stores touched/new nodes and edges in `user_arena`
+   (`user_nodes`, `user_children`) without mutating the compact base arrays;
+   clearing restores the built-in lexicon in O(1).
+5. Pre-size the ~1,400-entry reading tables in `self.arena` for large lexicons
+   (`arena_bytes` 60.21 -> 0.42 MB).
+
+Evaluated and kept out:
+
+- `f32` entry scores: breaks bit-identical `f64` scores (`tests/golden/decode.tsv`);
+  keeping `f64` costs only 1.05 MB (1.39 MB with place names).
+- Precompiled mmapped binary lexicon: once resident data is 4.13 MB
+  (`lexicon.tsv`) / 5.88 MB (full Chinese) and TSV build drops to 26–36 ms,
+  a binary format would add build/packaging complexity across macOS/Linux/WASM,
+  SIGBUS update hazards, and separate handling for optional `place_names.tsv`
+  and `entry_lm` for at most ~3.7 MB of resident RAM.
+- Bit-packing `RawRow` from 32 B to 24 B: saves only ~1 MB of transient load
+  memory at the cost of a fallback path for synthetic inputs.
+
+Measurements (ReleaseFast, macOS arm64, alternating `7b00a8e` vs this build):
+
+| measure | before (`7b00a8e`) | after | delta |
+|---|---:|---:|---:|
+| Resident Lexicon (`index-memory`, `lexicon.tsv` only) | 60.21 MB | 4.13 MB | -93.1 % |
+| Resident Lexicon (`index-memory`, `+ local + places + toneless`) | 81.79 MB | 5.88 MB | -92.8 % |
+| Peak footprint, `lexicon.tsv` only (3-line `--session-batch`) | 59.9 MiB (62.8 MB) | 18.2 MiB (19.1 MB) | -69.6 % |
+| Peak footprint, `lexicon.tsv` only (load-only, 0 lines) | 55.0 MiB (57.7 MB) | 14.1 MiB (14.8 MB) | -74.3 % |
+| Peak footprint, full resources minus `word_model.bin` | 97.5 MiB (102.3 MB) | 55.5 MiB (58.2 MB) | -43.1 % |
+| Peak footprint, full resources + `word_model.bin` (0.5) | 140.9 MiB (147.8 MB) | 82.6 MiB (86.7 MB) | -41.4 % |
+| Load time (`--decode su3cl3`, median of 9), `lexicon.tsv` only | 59.8 ms | 54.8 ms | -8.4 % |
+| Load time (`--decode su3cl3`, median of 9), full + `word_model` | 118.1 ms | 115.7 ms | -2.0 % |
+| Lexicon build time (`index-memory`), `lexicon.tsv` / full Chinese | 41.3 / 66.4 ms | 25.8 / 36.4 ms | -38 / -45 % |
+
+Per-key decode latency (`misstype-dev --session-batch`, 2,636 sentences /
+46,847 keys from `typing_corpus.tsv` seed 0 across `measured`, `clean`,
+`clean-toneless`, `toneless`, `sloppy` + mixed `measured`, `word_model.bin` at
+0.5, two alternating runs): before p50 0.221 / 0.235 ms, p95 2.184 / 2.415 ms,
+total 25.90 / 29.52 s; after p50 0.181 / 0.226 ms, p95 1.847 / 2.346 ms,
+total 21.38 / 27.83 s (faster from L1/L2 locality of the flat CSR trie).
+
+Verification: `zig build test` passes (with added edge-case tests for empty
+lexicons, unattested-only readings and toneless user overlays); golden gates
+pass with zero golden regeneration (`compare.sh` 1,344 candidates, `parity.sh`
+43,863 records, all four replay transcripts `400/1`, `400/487`, `100/1`,
+`100/487` verified directly past the macOS SIP `DYLD_LIBRARY_PATH` strip in
+`script/ci/time.sh`); `typing_eval.py --baseline` reports 0 fewer / 0 more
+picks across 12,600 cases; full 2,636-sentence `--session-batch --show` JSON
+diff with `word_model.bin` (0.5) has 0 differences across all 46,847 keys;
+`tests/wasm_test.mjs` passes (10/10, 55 exports match ABI 3). Offline, no LLM.
+
+## Both memory changes together (2026-12-11)
+
+The English list on first use with the mapped word model, plus the compact
+lexicon, measured against `7b00a8e` on the same machine, shipped resources
+with the word model at 0.5, peak footprint:
+
+| Path | Before | After |
+|---|---|---|
+| misstype-dev, load, mixed English off | 139.7 MB | 26.2 MB |
+| misstype-dev, 1,341 sentences, mixed English off | 168.8 MB | 41.1 MB |
+| misstype-dev, 1,341 sentences, mixed English on | 169.3 MB | 88.4 MB |
+| C ABI (`replay`, conformance script; mixed English on) | 139.0 MB | 58.7 MB |
+
+Session output with per-key views (`--show`) is identical over the 1,341
+lines in both modes; time over them 10.1-10.3 s before, 9.7-10.0 s after.
+Goldens: decode.tsv, parity and all four replay transcripts match;
+`typing_eval` 0 fewer / 0 more picks. The English deletion index (~34 MB)
+is now the largest piece when mixed English is on.

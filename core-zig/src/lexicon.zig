@@ -29,6 +29,7 @@ pub const Entry = struct {
     /// Word-model target ID of `text`, resolved when a model is loaded
     /// (`no_lm_id` = not resolved: looked up on use).
     lm: u32 = no_lm_id,
+    is_user: bool = false,
 
     pub const no_lm_id = std.math.maxInt(u32);
 
@@ -38,16 +39,53 @@ pub const Entry = struct {
     }
 };
 
-const Node = struct {
+const UserNode = struct {
     entries: std.ArrayList(Entry) = .empty,
     /// Single-syllable nodes only: entries rescored for toneless input
     /// (null = same as `entries`).
     toneless_entries: ?std.ArrayList(Entry) = null,
+};
 
-    fn tonelessOrEntries(self: *const Node) []const Entry {
-        return if (self.toneless_entries) |t| t.items else self.entries.items;
+const EntrySlice = union(enum) {
+    base: struct { start: u32, end: u32 },
+    toneless: struct { start: u32, end: u32 },
+    user: []const Entry,
+
+    inline fn len(self: EntrySlice) usize {
+        return switch (self) {
+            .base => |r| r.end - r.start,
+            .toneless => |r| r.end - r.start,
+            .user => |u| u.len,
+        };
+    }
+
+    inline fn get(self: EntrySlice, lex: *const Lexicon, i: usize) Entry {
+        return switch (self) {
+            .base => |r| blk: {
+                const idx = r.start + @as(u32, @intCast(i));
+                break :blk .{
+                    .text = lex.baseEntryText(idx),
+                    .score = lex.entry_score[idx],
+                    .lm = if (lex.entry_lm) |lms| lms[idx] else Entry.no_lm_id,
+                    .is_user = false,
+                };
+            },
+            .toneless => |r| blk: {
+                const j = r.start + @as(u32, @intCast(i));
+                const idx = lex.toneless_entry[j];
+                break :blk .{
+                    .text = lex.baseEntryText(idx),
+                    .score = lex.toneless_score[j],
+                    .lm = if (lex.entry_lm) |lms| lms[idx] else Entry.no_lm_id,
+                    .is_user = false,
+                };
+            },
+            .user => |u| u[i],
+        };
     }
 };
+
+const no_node = std.math.maxInt(u32);
 
 pub const ReadingId = u32;
 
@@ -79,12 +117,36 @@ pub const UserWord = struct { reading: []const u8, text: []const u8, weight: f64
 
 pub const Lexicon = struct {
     arena: std.heap.ArenaAllocator,
-    /// User dictionary texts and the pristine copies of touched nodes;
-    /// reset by every `applyUserDictionary`.
+    /// User dictionary texts and overlay nodes; reset by every
+    /// `applyUserDictionary`.
     user_arena: std.heap.ArenaAllocator,
-    nodes: std.ArrayList(Node) = .empty,
-    /// (parent node << 32 | reading) -> child node. Node 0 is the root.
-    children: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// Built-in trie in BFS node order (node 0 is the root; depth-1 nodes
+    /// are 1..root_degree). Every node `u` owns consecutive children
+    /// `child_start[u]..child_start[u + 1]` whose incoming reading IDs
+    /// (`node_reading`) are sorted ascending, and consecutive entries
+    /// `entry_start[u]..entry_start[u + 1]`.
+    base_node_count: u32 = 0,
+    root_degree: u32 = 0,
+    child_start: []u32 = &.{},
+    node_reading: []u16 = &.{},
+    /// O(1) depth-1 child lookup for base readings (`no_node` if absent).
+    root_child: []u32 = &.{},
+    entry_start: []u32 = &.{},
+    entry_score: []f64 = &.{},
+    /// Byte offsets into `text_buf`; entry `i`'s text is
+    /// `text_buf[entry_text_off[i]..entry_text_off[i + 1]]`.
+    entry_text_off: []u32 = &.{},
+    text_buf: []u8 = &.{},
+    /// Word-model target IDs for base entries, lazily allocated when a
+    /// word model is installed (`resolveModelIds`).
+    entry_lm: ?[]u32 = null,
+    /// Toneless single-syllable overrides for depth-1 nodes `1..root_degree`:
+    /// node `u` owns `toneless_start[u - 1]..toneless_start[u]` (empty = use
+    /// base entries). Each override references its base entry index for text
+    /// and `entry_lm`.
+    toneless_start: []u32 = &.{},
+    toneless_score: []f64 = &.{},
+    toneless_entry: []u32 = &.{},
     reading_ids: std.StringHashMapUnmanaged(ReadingId) = .empty,
     reading_names: std.ArrayList([]const u8) = .empty,
     /// Toneless form -> every toned reading with that base.
@@ -171,24 +233,69 @@ pub const Lexicon = struct {
     /// Experimental search gate: any complete clean candidate suppresses
     /// extra repair segmentations, regardless of which candidate scores best.
     repair_requires_no_clean: bool = false,
-    /// Touched nodes and what they held before the user overlay.
-    pristine: std.ArrayList(Pristine) = .empty,
+    /// User dictionary overlay (allocated in `user_arena`, reset cleanly
+    /// without mutating the compact built-in arrays).
+    has_user_overlay: bool = false,
+    user_next_node: u32 = 0,
+    user_children: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    user_nodes: std.AutoHashMapUnmanaged(u32, UserNode) = .empty,
     user_word_count: usize = 0,
-    /// Text addresses of user dictionary entries (each text is its own
-    /// copy). Their weight ranks them on their own reading; a repair of a
-    /// valid reading must not land on them, or weight 0 alone outweighs
-    /// the exact input (不識之無 for ㄅㄨ ㄕ ㄓㄜ, docs/development.md).
-    user_texts: std.AutoHashMapUnmanaged(usize, void) = .empty,
-
-    const Pristine = struct { node: u32, entries: []Entry, toneless: ?[]Entry };
 
     fn homophoneInSearch(self: *const Lexicon) bool {
         return self.homophone != null and self.homophone_in_search > 0;
     }
 
-    fn isUserWord(self: *const Lexicon, entry: Entry) bool {
-        return self.user_texts.count() != 0 and self.user_texts.contains(@intFromPtr(entry.text.ptr));
+    pub fn baseEntryText(self: *const Lexicon, index: u32) []const u8 {
+        return self.text_buf[self.entry_text_off[index]..self.entry_text_off[index + 1]];
     }
+
+    /// Total bytes owned directly by the compact trie/entry buffers (excludes
+    /// `arena`, `user_arena`, `homophone` and `word_model`).
+    pub fn compactBytes(self: *const Lexicon) usize {
+        var total: usize = 0;
+        total += self.child_start.len * @sizeOf(u32);
+        total += self.node_reading.len * @sizeOf(u16);
+        total += self.root_child.len * @sizeOf(u32);
+        total += self.entry_start.len * @sizeOf(u32);
+        total += self.entry_score.len * @sizeOf(f64);
+        total += self.entry_text_off.len * @sizeOf(u32);
+        total += self.text_buf.len;
+        if (self.entry_lm) |lms| total += lms.len * @sizeOf(u32);
+        total += self.toneless_start.len * @sizeOf(u32);
+        total += self.toneless_score.len * @sizeOf(f64);
+        total += self.toneless_entry.len * @sizeOf(u32);
+        return total;
+    }
+
+    const RawRow = struct {
+        /// Up to 8 reading IDs packed as `(id + 1)` from MSB to LSB (unused
+        /// trailing slots are 0), so integer order equals lexicographic trie
+        /// path order with shorter prefixes first.
+        path_key: u128,
+        score: f64,
+        text_off: u32,
+        text_len: u16,
+        part_idx: u16,
+
+        inline fn depth(self: RawRow) usize {
+            return 8 - @as(usize, @ctz(self.path_key)) / 16;
+        }
+
+        inline fn readingAt(self: RawRow, d: usize) u16 {
+            const shift: u7 = @intCast((7 - d) * 16);
+            return @intCast(((self.path_key >> shift) & 0xFFFF) - 1);
+        }
+
+        inline fn text(self: RawRow, tsv: []const []const u8) []const u8 {
+            return tsv[self.part_idx][self.text_off..][0..self.text_len];
+        }
+
+        fn lessThan(tsv: []const []const u8, a: RawRow, b: RawRow) bool {
+            if (a.path_key != b.path_key) return a.path_key < b.path_key;
+            if (a.score != b.score) return a.score > b.score;
+            return unicode.lessThan(a.text(tsv), b.text(tsv));
+        }
+    };
 
     /// `tsv` parts are concatenated (lexicon.tsv, local_phrases.tsv); rows
     /// are `reading-reading<TAB>text<TAB>score`. `toneless` rows override a
@@ -197,11 +304,8 @@ pub const Lexicon = struct {
         const self = try gpa.create(Lexicon);
         self.* = .{ .arena = .init(gpa), .user_arena = .init(gpa) };
         errdefer self.destroy();
-        const a = self.arena.allocator();
-        try self.nodes.append(a, .{});
-        for (tsv) |part| try self.addRows(part);
-        for (self.nodes.items) |*node| std.mem.sort(Entry, node.entries.items, {}, Entry.better);
-        try self.applyToneless(toneless);
+        try self.buildCompact(gpa, tsv);
+        try self.applyToneless(gpa, toneless);
         return self;
     }
 
@@ -261,22 +365,28 @@ pub const Lexicon = struct {
         self.resolveModelIds();
     }
 
-    /// Every entry's word-model ID (`Entry.lm`), including the saved
-    /// pristine copies a user dictionary overlay restores, so the IDs hold
-    /// whichever of model and user dictionary comes first.
+    /// Every entry's word-model ID (`entry_lm` for base entries and `Entry.lm`
+    /// for any user overlay entries), so the IDs hold whichever of model and
+    /// user dictionary comes first.
     fn resolveModelIds(self: *Lexicon) void {
         const m = self.word_model orelse return;
-        for (self.nodes.items) |*node| {
-            for (node.entries.items) |*e| e.lm = m.target(e.text);
-            if (node.toneless_entries) |t| for (t.items) |*e| {
-                e.lm = m.target(e.text);
-            };
+        const gpa = self.arena.child_allocator;
+        if (self.entry_lm == null and self.entry_count > 0) {
+            self.entry_lm = gpa.alloc(u32, self.entry_count) catch null;
         }
-        for (self.pristine.items) |saved| {
-            for (saved.entries) |*e| e.lm = m.target(e.text);
-            if (saved.toneless) |t| for (t) |*e| {
-                e.lm = m.target(e.text);
-            };
+        if (self.entry_lm) |lms| {
+            for (0..self.entry_count) |i| {
+                lms[i] = m.target(self.baseEntryText(@intCast(i)));
+            }
+        }
+        if (self.has_user_overlay) {
+            var it = self.user_nodes.valueIterator();
+            while (it.next()) |unode| {
+                for (unode.entries.items) |*e| e.lm = m.target(e.text);
+                if (unode.toneless_entries) |t| for (t.items) |*e| {
+                    e.lm = m.target(e.text);
+                };
+            }
         }
     }
 
@@ -288,6 +398,17 @@ pub const Lexicon = struct {
         const gpa = self.arena.child_allocator;
         if (self.word_model_owned) |bytes| gpa.free(bytes);
         if (self.word_model_mapped) |bytes| storage.unmap(bytes);
+        if (self.entry_lm) |lms| gpa.free(lms);
+        gpa.free(self.child_start);
+        gpa.free(self.node_reading);
+        gpa.free(self.root_child);
+        gpa.free(self.entry_start);
+        gpa.free(self.entry_score);
+        gpa.free(self.entry_text_off);
+        gpa.free(self.text_buf);
+        gpa.free(self.toneless_start);
+        gpa.free(self.toneless_score);
+        gpa.free(self.toneless_entry);
         self.user_arena.deinit();
         self.arena.deinit();
         gpa.destroy(self);
@@ -304,51 +425,166 @@ pub const Lexicon = struct {
         return count == 3;
     }
 
-    fn addRows(self: *Lexicon, tsv: []const u8) !void {
+    fn buildCompact(self: *Lexicon, gpa: Allocator, tsv: []const []const u8) !void {
+        if (tsv.len > std.math.maxInt(u16)) return error.TooManyParts;
         const a = self.arena.allocator();
-        var lines = std.mem.tokenizeScalar(u8, tsv, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "# unattested\t")) {
-                var it = std.mem.tokenizeScalar(u8, line["# unattested\t".len..], '\t');
-                while (it.next()) |reading| {
-                    const id = try self.intern(reading);
-                    try self.unattested.put(a, id, {});
-                }
-                continue;
-            }
-            var fields: [3][]const u8 = undefined;
-            if (!splitFields(line, &fields)) continue;
-            const score = std.fmt.parseFloat(f64, fields[2]) catch continue;
-            if (!std.math.isFinite(score)) continue;
-            var parts: [max_word_syllables][]const u8 = undefined;
-            var n: usize = 0;
-            var syllables = std.mem.tokenizeScalar(u8, fields[0], '-');
-            const fits = while (syllables.next()) |part| : (n += 1) {
-                if (n == max_word_syllables) break false;
-                parts[n] = part;
-            } else true;
-            if (!fits or n == 0) continue;
-            const node = try self.walkCreate(parts[0..n]);
-            try self.nodes.items[node].entries.append(a, .{ .text = try a.dupe(u8, fields[1]), .score = score });
-            self.entry_count += 1;
+        var est_rows: usize = 0;
+        for (tsv) |part| {
+            if (part.len > 0) est_rows += std.mem.count(u8, part, "\n") + 1;
         }
-    }
+        if (est_rows >= 1024) {
+            try self.reading_names.ensureTotalCapacity(a, 1500);
+            try self.reading_ids.ensureTotalCapacity(a, 1500);
+            try self.toneless.ensureTotalCapacity(a, 450);
+            try self.reading_prefixes.ensureTotalCapacity(a, 450);
+        }
+        var rows: std.ArrayList(RawRow) = try .initCapacity(gpa, est_rows);
+        defer rows.deinit(gpa);
 
-    /// Trie node for a reading path, created (with its readings) on demand.
-    fn walkCreate(self: *Lexicon, parts: []const []const u8) !u32 {
-        const a = self.arena.allocator();
-        var node: u32 = 0;
-        for (parts) |reading| {
-            const id = try self.intern(reading);
-            const key = (@as(u64, node) << 32) | id;
-            const slot = try self.children.getOrPut(a, key);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = @intCast(self.nodes.items.len);
-                try self.nodes.append(a, .{});
+        for (tsv, 0..) |part, part_idx| {
+            const base_addr = @intFromPtr(part.ptr);
+            var lines = std.mem.tokenizeScalar(u8, part, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.startsWith(u8, line, "# unattested\t")) {
+                    var it = std.mem.tokenizeScalar(u8, line["# unattested\t".len..], '\t');
+                    while (it.next()) |reading| {
+                        const id = try self.intern(reading);
+                        try self.unattested.put(a, id, {});
+                    }
+                    continue;
+                }
+                var fields: [3][]const u8 = undefined;
+                if (!splitFields(line, &fields)) continue;
+                const score = std.fmt.parseFloat(f64, fields[2]) catch continue;
+                if (!std.math.isFinite(score)) continue;
+                var parts: [max_word_syllables][]const u8 = undefined;
+                var n: usize = 0;
+                var syllables = std.mem.tokenizeScalar(u8, fields[0], '-');
+                const fits = while (syllables.next()) |p| : (n += 1) {
+                    if (n == max_word_syllables) break false;
+                    parts[n] = p;
+                } else true;
+                if (!fits or n == 0) continue;
+                var path_key: u128 = 0;
+                for (parts[0..n], 0..) |reading, i| {
+                    const id = try self.intern(reading);
+                    if (id >= std.math.maxInt(u16)) return error.TooManyReadings;
+                    const shift: u7 = @intCast((7 - i) * 16);
+                    path_key |= @as(u128, id + 1) << shift;
+                }
+                const text_off = @intFromPtr(fields[1].ptr) - base_addr;
+                if (text_off > std.math.maxInt(u32) or fields[1].len > std.math.maxInt(u16)) return error.RowTooLarge;
+                try rows.append(gpa, .{
+                    .path_key = path_key,
+                    .score = score,
+                    .text_off = @intCast(text_off),
+                    .text_len = @intCast(fields[1].len),
+                    .part_idx = @intCast(part_idx),
+                });
             }
-            node = slot.value_ptr.*;
         }
-        return node;
+
+        // Sort lexicographically by trie path (shorter prefixes first), then
+        // by Entry.better within each node. Scanning the sorted rows produces
+        // every depth-d trie node in strict BFS order (parent ascending,
+        // reading ascending) with zero hash map allocations.
+        std.mem.sortUnstable(RawRow, rows.items, tsv, RawRow.lessThan);
+
+        // Pass 1: count nodes, entries and text bytes per depth.
+        var depth_count: [max_word_syllables + 1]u32 = @splat(0);
+        depth_count[0] = 1; // root
+        var depth_entries: [max_word_syllables + 1]u32 = @splat(0);
+        var depth_text_bytes: [max_word_syllables + 1]u64 = @splat(0);
+        var prev_key: u128 = 0;
+        for (rows.items) |row| {
+            const d_len = row.depth();
+            const diff = prev_key ^ row.path_key;
+            const lcp: usize = if (diff == 0) d_len else @as(usize, @clz(diff)) / 16;
+            for (lcp..d_len) |d| depth_count[d + 1] += 1;
+            depth_entries[d_len] += 1;
+            depth_text_bytes[d_len] += row.text_len;
+            prev_key = row.path_key;
+        }
+
+        var depth_node_off: [max_word_syllables + 2]u32 = undefined;
+        var depth_entry_off: [max_word_syllables + 2]u32 = undefined;
+        var depth_text_off_u64: [max_word_syllables + 2]u64 = undefined;
+        depth_node_off[0] = 0;
+        depth_entry_off[0] = 0;
+        depth_text_off_u64[0] = 0;
+        for (0..max_word_syllables + 1) |d| {
+            depth_node_off[d + 1] = depth_node_off[d] + depth_count[d];
+            depth_entry_off[d + 1] = depth_entry_off[d] + depth_entries[d];
+            depth_text_off_u64[d + 1] = depth_text_off_u64[d] + depth_text_bytes[d];
+        }
+        if (depth_text_off_u64[max_word_syllables + 1] > std.math.maxInt(u32)) return error.LexiconTooLarge;
+        var depth_text_off: [max_word_syllables + 2]u32 = undefined;
+        for (0..max_word_syllables + 2) |d| depth_text_off[d] = @intCast(depth_text_off_u64[d]);
+
+        const node_count = depth_node_off[max_word_syllables + 1];
+        const entry_count = depth_entry_off[max_word_syllables + 1];
+        const total_text_bytes = depth_text_off[max_word_syllables + 1];
+
+        self.base_node_count = node_count;
+        self.root_degree = depth_count[1];
+        self.entry_count = entry_count;
+        self.user_next_node = node_count;
+
+        self.child_start = try gpa.alloc(u32, node_count + 1);
+        @memset(self.child_start, 0);
+        self.node_reading = try gpa.alloc(u16, node_count);
+        self.node_reading[0] = 0;
+        self.root_child = try gpa.alloc(u32, self.reading_names.items.len);
+        @memset(self.root_child, no_node);
+        self.entry_start = try gpa.alloc(u32, node_count + 1);
+        @memset(self.entry_start, 0);
+        self.entry_score = try gpa.alloc(f64, entry_count);
+        self.entry_text_off = try gpa.alloc(u32, entry_count + 1);
+        self.text_buf = try gpa.alloc(u8, total_text_bytes);
+
+        // Pass 2: assign BFS node IDs, fill topology and pack entries/texts.
+        var next_node = depth_node_off[0 .. max_word_syllables + 1].*;
+        next_node[0] = 1;
+        var next_entry = depth_entry_off[0 .. max_word_syllables + 1].*;
+        var next_text = depth_text_off[0 .. max_word_syllables + 1].*;
+        var cur_node: [max_word_syllables + 1]u32 = @splat(0);
+        prev_key = 0;
+
+        for (rows.items) |row| {
+            const d_len = row.depth();
+            const diff = prev_key ^ row.path_key;
+            const lcp: usize = if (diff == 0) d_len else @as(usize, @clz(diff)) / 16;
+            for (lcp..d_len) |d| {
+                const parent = cur_node[d];
+                const nid = next_node[d + 1];
+                next_node[d + 1] += 1;
+                const r = row.readingAt(d);
+                self.node_reading[nid] = r;
+                self.child_start[parent + 1] += 1;
+                if (d == 0) self.root_child[r] = nid;
+                cur_node[d + 1] = nid;
+            }
+            const target_node = cur_node[d_len];
+            self.entry_start[target_node + 1] += 1;
+
+            const eidx = next_entry[d_len];
+            next_entry[d_len] += 1;
+            const toff = next_text[d_len];
+            const text = row.text(tsv);
+            next_text[d_len] += @intCast(text.len);
+
+            self.entry_score[eidx] = row.score;
+            self.entry_text_off[eidx] = toff;
+            @memcpy(self.text_buf[toff..][0..text.len], text);
+
+            prev_key = row.path_key;
+        }
+
+        self.child_start[0] = 1;
+        for (1..node_count + 1) |i| self.child_start[i] += self.child_start[i - 1];
+        self.entry_start[0] = 0;
+        for (1..node_count + 1) |i| self.entry_start[i] += self.entry_start[i - 1];
+        self.entry_text_off[entry_count] = total_text_bytes;
     }
 
     fn intern(self: *Lexicon, reading: []const u8) !ReadingId {
@@ -358,22 +594,31 @@ pub const Lexicon = struct {
         const id: ReadingId = @intCast(self.reading_names.items.len);
         try self.reading_names.append(a, name);
         try self.reading_ids.put(a, name, id);
-        const base = keyboard.withoutTone(name, try a.alloc(u8, name.len));
-        const slot = try self.toneless.getOrPut(a, base);
+        var stack_buf: [64]u8 = undefined;
+        const base_slice = if (name.len <= stack_buf.len)
+            keyboard.withoutTone(name, stack_buf[0..name.len])
+        else
+            keyboard.withoutTone(name, try a.alloc(u8, name.len));
+        const slot = try self.toneless.getOrPut(a, base_slice);
         if (!slot.found_existing) {
+            const owned_base = if (name.len <= stack_buf.len) try a.dupe(u8, base_slice) else base_slice;
+            slot.key_ptr.* = owned_base;
             slot.value_ptr.* = .empty;
             var end: usize = 0;
-            while (end < base.len) {
-                end += std.unicode.utf8ByteSequenceLength(base[end]) catch 1;
-                try self.reading_prefixes.put(a, base[0..@min(end, base.len)], {});
+            while (end < owned_base.len) {
+                end += std.unicode.utf8ByteSequenceLength(owned_base[end]) catch 1;
+                try self.reading_prefixes.put(a, owned_base[0..@min(end, owned_base.len)], {});
             }
         }
         try slot.value_ptr.append(a, id);
         return id;
     }
 
-    fn applyToneless(self: *Lexicon, tsv: []const u8) !void {
-        const a = self.arena.allocator();
+    fn applyToneless(self: *Lexicon, gpa: Allocator, tsv: []const u8) !void {
+        if (tsv.len == 0 or self.root_degree == 0) return;
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const s = scratch.allocator();
         // reading -> text -> score, last row wins (Swift dictionary assignment).
         var overrides: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(f64)) = .empty;
         var lines = std.mem.tokenizeScalar(u8, tsv, '\n');
@@ -383,22 +628,64 @@ pub const Lexicon = struct {
             if (!splitFields(line, &fields)) continue;
             const score = std.fmt.parseFloat(f64, fields[2]) catch continue;
             if (!std.math.isFinite(score)) continue;
-            const slot = try overrides.getOrPut(a, fields[0]);
+            const slot = try overrides.getOrPut(s, fields[0]);
             if (!slot.found_existing) slot.value_ptr.* = .empty;
-            try slot.value_ptr.put(a, fields[1], score);
+            try slot.value_ptr.put(s, fields[1], score);
         }
+        if (overrides.count() == 0) return;
+
+        const group_for_node = try s.alloc(?*std.StringHashMapUnmanaged(f64), self.root_degree);
+        @memset(group_for_node, null);
+        var total_rescored: u32 = 0;
         var groups = overrides.iterator();
         while (groups.next()) |group| {
             const id = self.reading_ids.get(group.key_ptr.*) orelse continue;
-            const child_id = self.children.get(id) orelse continue; // root << 32 == 0
-            const node = &self.nodes.items[child_id];
-            var rescored: std.ArrayList(Entry) = try .initCapacity(a, node.entries.items.len);
-            for (node.entries.items) |entry| {
-                rescored.appendAssumeCapacity(.{ .text = entry.text, .score = group.value_ptr.get(entry.text) orelse entry.score });
+            if (id >= self.root_child.len) continue;
+            const child_id = self.root_child[id];
+            if (child_id == no_node) continue;
+            const slot_idx = child_id - 1;
+            if (group_for_node[slot_idx] == null) {
+                total_rescored += self.entry_start[child_id + 1] - self.entry_start[child_id];
             }
-            std.mem.sort(Entry, rescored.items, {}, Entry.better);
-            node.toneless_entries = rescored;
+            group_for_node[slot_idx] = group.value_ptr;
         }
+        if (total_rescored == 0) return;
+
+        self.toneless_start = try gpa.alloc(u32, self.root_degree + 1);
+        self.toneless_score = try gpa.alloc(f64, total_rescored);
+        self.toneless_entry = try gpa.alloc(u32, total_rescored);
+
+        const Pair = struct { idx: u32, score: f64 };
+        var pos: u32 = 0;
+        for (0..self.root_degree) |slot_idx| {
+            self.toneless_start[slot_idx] = pos;
+            const group = group_for_node[slot_idx] orelse continue;
+            const node_id: u32 = @intCast(slot_idx + 1);
+            const e_start = self.entry_start[node_id];
+            const e_end = self.entry_start[node_id + 1];
+            const count = e_end - e_start;
+            if (count == 0) continue;
+            const pairs = try s.alloc(Pair, count);
+            for (0..count) |k| {
+                const idx = e_start + @as(u32, @intCast(k));
+                const text = self.baseEntryText(idx);
+                pairs[k] = .{ .idx = idx, .score = group.get(text) orelse self.entry_score[idx] };
+            }
+            std.mem.sort(Pair, pairs, self, struct {
+                fn better(lex: *const Lexicon, a: Pair, b: Pair) bool {
+                    return if (a.score == b.score)
+                        unicode.lessThan(lex.baseEntryText(a.idx), lex.baseEntryText(b.idx))
+                    else
+                        a.score > b.score;
+                }
+            }.better);
+            for (pairs) |p| {
+                self.toneless_score[pos] = p.score;
+                self.toneless_entry[pos] = p.idx;
+                pos += 1;
+            }
+        }
+        self.toneless_start[self.root_degree] = pos;
     }
 
     pub fn readingName(self: *const Lexicon, id: ReadingId) []const u8 {
@@ -406,7 +693,58 @@ pub const Lexicon = struct {
     }
 
     fn child(self: *const Lexicon, node: u32, reading: ReadingId) ?u32 {
-        return self.children.get((@as(u64, node) << 32) | reading);
+        if (node < self.base_node_count) {
+            if (node == 0) {
+                if (reading < self.root_child.len) {
+                    const c = self.root_child[reading];
+                    if (c != no_node) return c;
+                }
+            } else if (reading <= std.math.maxInt(u16)) {
+                const start = self.child_start[node];
+                const end = self.child_start[node + 1];
+                if (start < end) {
+                    const target: u16 = @intCast(reading);
+                    const slice = self.node_reading[start..end];
+                    if (slice.len <= 16) {
+                        for (slice, 0..) |r, i| {
+                            if (r == target) return start + @as(u32, @intCast(i));
+                            if (r > target) break;
+                        }
+                    } else {
+                        var lo: usize = 0;
+                        var hi: usize = slice.len;
+                        while (lo < hi) {
+                            const mid = lo + (hi - lo) / 2;
+                            const r = slice[mid];
+                            if (r == target) return start + @as(u32, @intCast(mid));
+                            if (r < target) lo = mid + 1 else hi = mid;
+                        }
+                    }
+                }
+            }
+        }
+        if (self.has_user_overlay) {
+            return self.user_children.get((@as(u64, node) << 32) | reading);
+        }
+        return null;
+    }
+
+    fn nodeEntries(self: *const Lexicon, node: u32, use_toneless: bool) EntrySlice {
+        if (self.has_user_overlay) {
+            if (self.user_nodes.getPtr(node)) |unode| {
+                if (use_toneless) {
+                    if (unode.toneless_entries) |t| return .{ .user = t.items };
+                }
+                return .{ .user = unode.entries.items };
+            }
+        }
+        if (node >= self.base_node_count) return .{ .base = .{ .start = 0, .end = 0 } };
+        if (use_toneless and node >= 1 and node <= self.root_degree and self.toneless_start.len > 0) {
+            const ts = self.toneless_start[node - 1];
+            const te = self.toneless_start[node];
+            if (ts < te) return .{ .toneless = .{ .start = ts, .end = te } };
+        }
+        return .{ .base = .{ .start = self.entry_start[node], .end = self.entry_start[node + 1] } };
     }
 
     fn childNamed(self: *const Lexicon, node: u32, reading: []const u8) ?u32 {
@@ -719,8 +1057,10 @@ pub const Lexicon = struct {
 
             fn walk(w: @This(), node: u32, index: usize, penalty: f64, valid_repair: bool) !void {
                 if (index == w.span.end) {
-                    for (w.lexicon.nodes.items[node].entries.items) |entry| {
-                        if (valid_repair and w.lexicon.isUserWord(entry)) continue;
+                    const entries = w.lexicon.nodeEntries(node, false);
+                    for (0..entries.len()) |i| {
+                        const entry = entries.get(w.lexicon, i);
+                        if (valid_repair and entry.is_user) continue;
                         const score = entry.score - penalty;
                         const slot = try w.found.getOrPut(w.arena, entry.text);
                         if (slot.found_existing and slot.value_ptr.* >= score) continue;
@@ -766,8 +1106,9 @@ pub const Lexicon = struct {
 
             fn walk(w: @This(), node: u32, index: usize, penalty: f64) void {
                 if (index == w.span.end) {
-                    const has = for (w.lexicon.nodes.items[node].entries.items) |e| {
-                        if (unicode.equal(e.text, w.text)) break true;
+                    const entries = w.lexicon.nodeEntries(node, false);
+                    const has = for (0..entries.len()) |i| {
+                        if (unicode.equal(entries.get(w.lexicon, i).text, w.text)) break true;
                     } else false;
                     if (has and (w.best.* == null or penalty < w.best.*.?)) {
                         w.best.* = penalty;
@@ -818,7 +1159,7 @@ pub const Lexicon = struct {
                 for (tails) |t| {
                     if (t.correction != 0) continue;
                     const word = self.child(first, t.reading) orelse continue;
-                    if (self.nodes.items[word].entries.items.len == 0) continue;
+                    if (self.nodeEntries(word, false).len() == 0) continue;
                     try out.append(arena, try concat(arena, &.{head}, &.{tail}));
                     break :supported;
                 }
@@ -1622,14 +1963,11 @@ pub const Lexicon = struct {
                         if (option.word_only and end == start) continue;
                         // Single-syllable inputs ARE homophone browsing: walk
                         // the full node. Longer spans pay per extra entry.
-                        const node = &self.nodes.items[child_node];
-                        const entries = if (end == start and syllables[start].tone == null)
-                            node.tonelessOrEntries()
-                        else
-                            node.entries.items;
+                        const entries = self.nodeEntries(child_node, end == start and syllables[start].tone == null);
+                        const entry_len = entries.len();
                         // An inner trie node (a word's leading syllables) holds no words.
-                        if (entries.len == 0) continue;
-                        const cap: usize = if (syllables.len == 1) entries.len else decode_entries_per_node;
+                        if (entry_len == 0) continue;
+                        const cap: usize = if (syllables.len == 1) entry_len else decode_entries_per_node;
                         span_key.clearRetainingCapacity();
                         for (grown.readings[0..grown.depth]) |id| {
                             const s = span_key.items.len;
@@ -1638,15 +1976,16 @@ pub const Lexicon = struct {
                         }
                         const rules: ?[]const user_lexicon.ContextRule = if (grown.learning_tones_match) (if (context_rules) |cr| (if (cr.get(span_key.items)) |list| list.items else null) else null) else null;
                         if (pins) |*p| try p.forSpan(arena, &pin_key, span_key.items, input_key.items, locked_nonempty, prefixes[0..prefix_count]);
-                        for (entries, 0..) |entry, rank| {
-                            if (grown.valid_repair and self.isUserWord(entry)) continue;
+                        for (0..entry_len) |rank| {
                             // The cap trims the beam, never a user's pick.
                             if (rank >= cap) {
                                 if (!locked_nonempty) break;
                                 // Nothing past the cap is pinned: the rest would all be skipped.
                                 if (pins.?.beyond.items.len == 0) break;
-                                if (!pins.?.anyBeyond(entry.text)) continue;
                             }
+                            const entry = entries.get(self, rank);
+                            if (grown.valid_repair and entry.is_user) continue;
+                            if (rank >= cap and !pins.?.anyBeyond(entry.text)) continue;
                             const legacy_pinned = if (pins) |*p| (if (p.exact) |t| t.contains(entry.text) else false) else false;
                             const learned: f64 = if (grown.learning_tones_match and (end > start or syllables.len == 1))
                                 (if (user_lexicon_) |u| u.bonus(span_key.items, entry.text) else 0)
@@ -1870,42 +2209,41 @@ pub const Lexicon = struct {
 
     /// Replaces the user overlay: added words become trie entries (new
     /// paths and readings included), excluded words disappear from their
-    /// node. Empty restores the built-in lexicon exactly. Readings and nodes
-    /// a word introduced stay (empty), as in Swift.
+    /// node. Empty restores the built-in lexicon exactly. Readings a word
+    /// introduced stay in `reading_ids`, as in Swift.
     pub fn applyUserDictionary(self: *Lexicon, added: []const UserWord, excluded: []const UserWord) !void {
-        const a = self.arena.allocator();
-        for (self.pristine.items) |saved| {
-            const node = &self.nodes.items[saved.node];
-            node.entries.clearRetainingCapacity();
-            try node.entries.appendSlice(a, saved.entries);
-            if (saved.toneless) |t| {
-                node.toneless_entries.?.clearRetainingCapacity();
-                try node.toneless_entries.?.appendSlice(a, t);
-            } else node.toneless_entries = null;
-        }
-        self.pristine = .empty;
         _ = self.user_arena.reset(.retain_capacity);
+        self.has_user_overlay = false;
+        self.user_next_node = self.base_node_count;
+        self.user_children = .empty;
+        self.user_nodes = .empty;
         self.user_word_count = 0;
-        self.user_texts = .empty;
         if (added.len == 0 and excluded.len == 0) return;
+        self.has_user_overlay = true;
         const u = self.user_arena.allocator();
-        var touched: std.AutoHashMapUnmanaged(u32, void) = .empty;
         for (added) |word| {
-            var parts: std.ArrayList([]const u8) = .empty;
+            var node_id: u32 = 0;
             var it = std.mem.tokenizeScalar(u8, word.reading, '-');
-            while (it.next()) |p| try parts.append(u, p);
-            const node_id = try self.walkCreate(parts.items);
-            try self.touch(&touched, node_id);
-            const node = &self.nodes.items[node_id];
+            while (it.next()) |p| {
+                const id = try self.intern(p);
+                if (self.child(node_id, id)) |next_id| {
+                    node_id = next_id;
+                } else {
+                    const created = self.user_next_node;
+                    self.user_next_node += 1;
+                    try self.user_children.put(u, (@as(u64, node_id) << 32) | id, created);
+                    node_id = created;
+                }
+            }
+            const node = try self.touchUserNode(node_id);
             const text = try u.dupe(u8, word.text);
-            try self.user_texts.put(u, @intFromPtr(text.ptr), {});
             removeText(&node.entries, text);
             const lm = self.modelId(text);
-            try node.entries.append(a, .{ .text = text, .score = word.weight, .lm = lm });
+            try node.entries.append(u, .{ .text = text, .score = word.weight, .lm = lm, .is_user = true });
             std.mem.sort(Entry, node.entries.items, {}, Entry.better);
             if (node.toneless_entries) |*t| {
                 removeText(t, text);
-                try t.append(a, .{ .text = text, .score = word.weight, .lm = lm });
+                try t.append(u, .{ .text = text, .score = word.weight, .lm = lm, .is_user = true });
                 std.mem.sort(Entry, t.items, {}, Entry.better);
             }
             self.user_word_count += 1;
@@ -1917,26 +2255,57 @@ pub const Lexicon = struct {
                 node_id = if (node_id) |n| self.childNamed(n, p) else null;
             }
             const n = node_id orelse continue;
-            const node = &self.nodes.items[n];
-            const has = for (node.entries.items) |e| {
-                if (unicode.equal(e.text, word.text)) break true;
+            const current = self.nodeEntries(n, false);
+            const has = for (0..current.len()) |i| {
+                if (unicode.equal(current.get(self, i).text, word.text)) break true;
             } else false;
             if (!has) continue;
-            try self.touch(&touched, n);
+            const node = try self.touchUserNode(n);
             removeText(&node.entries, word.text);
             if (node.toneless_entries) |*t| removeText(t, word.text);
         }
     }
 
-    fn touch(self: *Lexicon, touched: *std.AutoHashMapUnmanaged(u32, void), node_id: u32) !void {
+    fn touchUserNode(self: *Lexicon, node_id: u32) !*UserNode {
         const u = self.user_arena.allocator();
-        if ((try touched.getOrPut(u, node_id)).found_existing) return;
-        const node = &self.nodes.items[node_id];
-        try self.pristine.append(u, .{
-            .node = node_id,
-            .entries = try u.dupe(Entry, node.entries.items),
-            .toneless = if (node.toneless_entries) |t| try u.dupe(Entry, t.items) else null,
-        });
+        const slot = try self.user_nodes.getOrPut(u, node_id);
+        if (slot.found_existing) return slot.value_ptr;
+        var unode: UserNode = .{};
+        if (node_id < self.base_node_count) {
+            const e_start = self.entry_start[node_id];
+            const e_end = self.entry_start[node_id + 1];
+            if (e_start < e_end) {
+                try unode.entries.ensureTotalCapacity(u, e_end - e_start);
+                for (e_start..e_end) |idx_usize| {
+                    const idx: u32 = @intCast(idx_usize);
+                    unode.entries.appendAssumeCapacity(.{
+                        .text = self.baseEntryText(idx),
+                        .score = self.entry_score[idx],
+                        .lm = if (self.entry_lm) |lms| lms[idx] else Entry.no_lm_id,
+                        .is_user = false,
+                    });
+                }
+            }
+            if (node_id >= 1 and node_id <= self.root_degree and self.toneless_start.len > 0) {
+                const ts = self.toneless_start[node_id - 1];
+                const te = self.toneless_start[node_id];
+                if (ts < te) {
+                    var tl: std.ArrayList(Entry) = try .initCapacity(u, te - ts);
+                    for (ts..te) |j| {
+                        const idx = self.toneless_entry[j];
+                        tl.appendAssumeCapacity(.{
+                            .text = self.baseEntryText(idx),
+                            .score = self.toneless_score[j],
+                            .lm = if (self.entry_lm) |lms| lms[idx] else Entry.no_lm_id,
+                            .is_user = false,
+                        });
+                    }
+                    unode.toneless_entries = tl;
+                }
+            }
+        }
+        slot.value_ptr.* = unode;
+        return slot.value_ptr;
     }
 
     fn removeText(list: *std.ArrayList(Entry), text: []const u8) void {
@@ -2039,4 +2408,37 @@ test "user dictionary overlay restores" {
     try lexicon.applyUserDictionary(&.{}, &.{});
     const back = try lexicon.decode(arena.allocator(), &.{ .{ .keys = "su", .tone = '3' }, .{ .keys = "cl", .tone = '3' } }, .{});
     try testing.expectEqualStrings("你好", back[0].text);
+}
+
+test "empty lexicon and unattested-only readings stay valid" {
+    const empty = try Lexicon.create(testing.allocator, &.{}, "");
+    defer empty.destroy();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const raw = try empty.decode(arena.allocator(), &.{.{ .keys = "su", .tone = '3' }}, .{ .fuzzy = false });
+    try testing.expectEqual(@as(usize, 1), raw.len);
+    try testing.expectEqual(@as(i32, 1), raw[0].unresolved);
+
+    const only_unattested = try Lexicon.create(testing.allocator, &.{"# unattested\tㄋㄧˇ\n"}, "ㄋㄧˇ\t你\t-1.0\n");
+    defer only_unattested.destroy();
+    try testing.expectEqual(@as(usize, 0), only_unattested.entry_count);
+    try only_unattested.applyUserDictionary(&.{.{ .reading = "ㄋㄧˇ-ㄏㄠˇ", .text = "你好", .weight = 0 }}, &.{});
+    const added = try only_unattested.decode(arena.allocator(), &.{ .{ .keys = "su", .tone = '3' }, .{ .keys = "cl", .tone = '3' } }, .{ .fuzzy = false });
+    try testing.expectEqualStrings("你好", added[0].text);
+    try only_unattested.applyUserDictionary(&.{}, &.{});
+    const cleared = try only_unattested.decode(arena.allocator(), &.{ .{ .keys = "su", .tone = '3' }, .{ .keys = "cl", .tone = '3' } }, .{ .fuzzy = false });
+    try testing.expectEqual(@as(i32, 2), cleared[0].unresolved);
+}
+
+test "user overlay on toneless-overridden node restores cleanly" {
+    const lexicon = try Lexicon.create(testing.allocator, &.{fixture}, "ㄏㄠˋ\t號\t-1.0\n");
+    defer lexicon.destroy();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try lexicon.applyUserDictionary(&.{.{ .reading = "ㄏㄠˋ", .text = "耗", .weight = 0 }}, &.{});
+    const with_user = try lexicon.decode(arena.allocator(), &.{.{ .keys = "cl", .tone = null }}, .{ .fuzzy = false });
+    try testing.expectEqualStrings("耗", with_user[0].text);
+    try lexicon.applyUserDictionary(&.{}, &.{});
+    const restored = try lexicon.decode(arena.allocator(), &.{.{ .keys = "cl", .tone = null }}, .{ .fuzzy = false });
+    try testing.expectEqualStrings("號", restored[0].text);
 }

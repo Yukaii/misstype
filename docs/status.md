@@ -115,7 +115,7 @@ Last reviewed: 2026-12-08 (latest release v0.6.4, 2026-12-02).
   of the time; per-key p95 with the word model 8.4 -> 1.4 ms (single
   process; `typing_eval` zh dev 33.9 -> 4.9 ms under 8 jobs), below where
   it stood before the recovery lane; model load 156 -> 119 ms and peak RSS
-  -19 MB through the C ABI (`lab-notebook.md`). Memory (2026-12-11): the English list is built only when mixed English is first needed (off by default on macOS) and the word model is mapped from its file, peak footprint at load 140 -> 85 MB with mixed English off, outputs identical (`lab-notebook.md`). Skipping the lane while the
+  -19 MB through the C ABI (`lab-notebook.md`). Memory (2026-12-11): the English list is built only when mixed English is first needed (off by default on macOS) and the word model is mapped from its file, and the lexicon is stored as a compact trie with flat entry arrays: peak footprint at load 140 -> 26 MB with mixed English off (C ABI with it on 139 -> 59 MB), outputs identical (`lab-notebook.md`). Skipping the lane while the
   list is hidden would save about 40 % more but changes what `View`
   reports, a contract decision. Correctness on top of it (2026-12-08,
   `lab-notebook.md`; with the model per-key p95 +0.04 ms, none without):
