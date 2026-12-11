@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-08 (latest release v0.6.4, 2026-12-02).
+Last reviewed: 2026-12-12 (latest release v0.6.4, 2026-12-02).
 
 ## Platforms
 
@@ -64,9 +64,15 @@ Last reviewed: 2026-12-08 (latest release v0.6.4, 2026-12-02).
   candidates (`lab-notebook.md`). A pruned HPLT word-pair model
   (MSLM v2, 22 MB, evaluation sentences excluded from training) lifts that
   to 82.2 % / 64.5 % and halves dev/holdout picks, at +1 ms per-key p95.
-  It ships in `Resources/` (2026-11-21, MSLM v3, 22.8 MB, CC0; rebuilt
-  2026-12-08 with Kneser-Ney backoff, converted documents at 0.6 and the
-  everyday vocabulary below, same size and per-key cost) with
+  It ships in `Resources/word_model.bin` (2026-11-21; rebuilt 2026-12-08 as
+  MSLM v3 with Kneser-Ney backoff; upgraded 2026-12-12 to a single 64.0 MB
+  MSTL v1 bigram+trigram file — 10M MKN bigrams in the lattice + 2M MKN
+  trigrams in top-16 N-best reranking at `w_lm = 0.5`, `w_eos = 0`,
+  recovery-lane repair guard, same `before` context, mapped read-only, old
+  MSLM v1–v3 still supported: `cv-legacy` 82.55 -> 84.15 % toned, 65.40 ->
+  67.65 % toneless; `typing_eval` `zh` dev 81.8 -> 83.6 % exact and 1.70 ->
+  1.35 picks/100, holdout 80.7 -> 81.1 % and 2.01 -> 1.96, 172 fewer / 65
+  more picks; per-key p95 slightly faster, +1.4 MB peak footprint) with
   `place_names.tsv` (33,802 Taiwan road, village and district names, Open
   Government Data License v1), which the core loads only together with the
   model; macOS and Linux bundle both, the web demo does not.

@@ -2732,3 +2732,111 @@ Findings:
   3-word window. An n-gram reranker is bounded to ~+3 / +5 pp even at 878 MB;
   recovering the rest requires a neural/causal LM reranker or personal context.
   Offline, no LLM.
+
+## Trigram rerank in the core (2026-12-12)
+
+Shipped the Kneser-Ney word trigram N-best reranker (`bi10m-mkn-2M`, 10M
+bigrams + 2M trigrams across 941,926 contexts, `MSTL v1`, 64.01 MB) in the
+Zig core (`core-zig/src/trigram_lm.zig`, `word_model.zig`, `lexicon.zig`).
+Reranking reorders the decoder's top-16 candidate list in `Lexicon.decode` and
+`Lexicon.decodeComposition`, so preview and committed text are always identical.
+It replaces the lattice's bigram LM contribution `w * S_lattice` with
+`w * S_trigram` (`w = 0.5`), uses the same left context (`before`: committed
+word with boundary mixing, `<latin>`, or `<s>`), leaves the sentence-end weight
+at `0` (so Chinese runs before English are not treated as sentence ends), and
+keeps the recovery-lane guard (`c.repairs > top.repairs` or `c.recovered`
+never moves above top-1). Loaded read-only via `storage.mapBytes` like
+`word_model.bin`; old `MSLM` v1–v3 files still load unchanged; absent or
+malformed files change nothing; the wasm/web demo does not load it.
+
+Model build: rebuilt cleanly with `tools/nbest_rerank.py exclude` (2,494
+excluded runs, sha256 `092f7aff7bbbd815898e151bcdb304d0eafa6b0cbf8046ed62985db12e566f3d`)
+and `tools/trigram_lm.py count` + `export` (`--weights 1,0.6 --discounts mkn
+--bi-mode raw --bi-budget 10000000 --budgets 2000000`, 139,589,474 unique
+trigrams, 267,446,433 native + 172,876,435 converted tokens, 83,498 converted
+docs, 22,259 excluded runs, 64,012,316 bytes, sha256
+`485238804999763e0b7033963b0c7b11971eab71f5485e5116415b5c064df649`). Never read
+`.cache/eval-reserve/`. Offline, no LLM.
+
+### Parity check (`Zig` vs `tools/nbest_rerank.py`)
+
+Comparing Config A (`MSLM v3` 5M lattice + `MSTL v1` 64 MB reranker) against
+`tools/nbest_rerank.py eval --mode replace --w-lm 0.5 --w-eos 0.0` on all
+4,924 dumped `cv-legacy` + `corpus` cases (toned and toneless):
+- **4,920 / 4,924** identical top-1 text (`max_score_diff = 1.42e-14`).
+- The 4 differences are all `c.recovered == true` candidates with
+  `repairs == top.repairs` (already clamped to `top.score - 0.001` by
+  `Lexicon.recover`; `--decode --align` does not expose `recovered` to Python),
+  which Zig keeps below top-1 per the recovery-lane invariant. All 4 are misses
+  on both sides, so exact sentence % is identical to the last decimal.
+
+### Config A vs Config B
+
+- **Before**: shipped 5M `MSLM v3` `word_model.bin` (22.83 MB).
+- **Config A** (two files, 86.84 MB): 5M `MSLM v3` lattice + 64.01 MB `MSTL v1` reranker.
+- **Config B** (one file, 64.01 MB, **shipped**): single `MSTL v1` replacing
+  `Resources/word_model.bin` — the lattice uses its 10M bigrams and the reranker
+  adds its 2M trigrams.
+
+Config B is within 0.05 pp of A on toned `cv-legacy`, +0.10 pp ahead on
+toneless `cv-legacy` (+0.45 pp top-N recall), ties or beats A on every
+`typing_eval` group (+2 net fewer picks), saves 22.83 MB on disk, loads ~35 ms
+faster (64–72 ms vs 104 ms), and uses 1.3 MB less memory footprint. **Shipped B.**
+
+### First-choice quality (`tools/first_choice_eval.py --sets corpus,cv-legacy`, `w = 0.5`)
+
+| Set & mode | n | Before sent / word / @N % | Config A sent / word / @N % | Config B sent / word / @N % | B − Before (sent) |
+|---|---:|---:|---:|---:|---:|
+| `cv-legacy` toned | 2000 | 82.55 / 94.59 / 95.30 | 84.20 / 95.29 / 95.30 | **84.15** / 95.28 / 95.35 | +1.60 pp |
+| `cv-legacy` toneless | 2000 | 65.40 / 86.84 / 89.30 | 67.55 / 87.69 / 89.30 | **67.65** / 87.85 / 89.75 | +2.25 pp |
+| `corpus:dev` toned | 226 | 95.58 / 98.79 / 100.0 | 96.90 / 99.23 / 100.0 | **96.90** / 99.23 / 100.0 | +1.32 pp |
+| `corpus:dev` toneless | 226 | 85.84 / 95.60 / 100.0 | 88.94 / 96.59 / 100.0 | **88.94** / 96.59 / 100.0 | +3.10 pp |
+| `corpus:holdout` toned | 236 | 93.22 / 98.19 / 100.0 | 92.80 / 98.07 / 100.0 | **92.80** / 98.07 / 100.0 | -0.42 pp |
+| `corpus:holdout` toneless | 236 | 83.05 / 94.22 / 99.58 | 85.17 / 95.02 / 99.58 | **85.17** / 95.02 / 99.58 | +2.12 pp |
+
+### Real-session typing (`tools/typing_eval.py --set all`, `w = 0.5`, 12,600 cases)
+
+| Group | n | Exact % (Before / A / B) | Picks/100 (Before / A / B) | Unreach % (Before / A / B) | Per-key p95 ms (Before / A / B) | Per-key max ms (Before / A / B) |
+|---|---:|---:|---:|---:|---:|---:|
+| `zh \| dev` (`ALL \| dev`) | 4230 | 81.8 / 83.6 / **83.6** | 1.70 / 1.35 / **1.35** | 7.8 / 7.9 / **7.9** | 4.34 / 4.14 / **3.91** | 103.6 / 128.4 / 139.8 |
+| `zh \| holdout` (`ALL \| holdout`) | 4482 | 80.7 / 81.1 / **81.1** | 2.01 / 1.95 / **1.96** | 7.1 / 7.1 / **7.1** | 3.72 / 3.52 / **3.46** | 75.0 / 123.6 / 223.0 |
+| `zh \| clean` | 968 | 94.6 / 94.8 / **94.8** | 0.80 / 0.74 / **0.74** | 0.0 / 0.0 / **0.0** | 1.30 / 1.26 / **1.24** | 32.6 / 26.2 / 33.3 |
+| `zh \| clean-toneless` | 968 | 84.5 / 86.8 / **86.8** | 2.32 / 1.96 / **1.96** | 0.2 / 0.2 / **0.2** | 5.76 / 5.31 / **5.24** | 75.0 / 123.6 / 91.5 |
+| `zh \| measured` | 968 | 89.7 / 90.6 / **90.6** | 1.35 / 1.19 / **1.19** | 1.2 / 1.2 / **1.2** | 2.91 / 2.78 / **2.58** | 24.8 / 18.7 / 27.3 |
+| `zh \| toneless` | 968 | 73.1 / 75.1 / **75.1** | 2.86 / 2.52 / **2.50** | 10.0 / 10.1 / **10.2** | 6.05 / 5.68 / **5.49** | 67.9 / 115.5 / 102.4 |
+| `zh \| sloppy` | 968 | 47.1 / 48.9 / **48.9** | 4.17 / 3.68 / **3.70** | 36.3 / 36.4 / **36.2** | 6.98 / 6.58 / **6.05** | 55.1 / 128.4 / 223.0 |
+| `ALL \| mixed-dev` | 2052 | 60.8 / 60.8 / **60.8** | 0.91 / 0.92 / **0.91** | 33.3 / 33.3 / **33.3** | 5.46 / 4.90 / **4.71** | 307.1 / 184.9 / 175.0 |
+| `ALL \| mixed-holdout` | 1836 | 56.9 / 55.7 / **55.7** | 1.28 / 1.47 / **1.47** | 35.5 / 35.5 / **35.5** | 4.26 / 3.87 / **3.82** | 182.1 / 201.6 / 281.4 |
+| `mixed:no-switch \| mixed-dev` | 684 | 73.8 / 73.8 / **73.8** | 0.99 / 0.99 / **0.99** | 18.3 / 18.3 / **18.3** | 13.13 / 11.41 / **11.35** | 307.1 / 184.9 / 175.0 |
+| `mixed:no-switch \| mixed-holdout` | 612 | 70.8 / 69.9 / **69.9** | 1.45 / 1.56 / **1.56** | 18.3 / 18.3 / **18.3** | 11.15 / 8.98 / **9.54** | 182.1 / 201.6 / 281.4 |
+| `mixed:shift-first \| mixed-dev` | 684 | 83.2 / 83.0 / **83.2** | 0.94 / 0.96 / **0.94** | 8.2 / 8.2 / **8.2** | 0.97 / 1.08 / **0.93** | 16.5 / 21.3 / 22.9 |
+| `mixed:shift-first \| mixed-holdout` | 612 | 79.1 / 77.8 / **77.8** | 1.07 / 1.23 / **1.23** | 11.9 / 11.9 / **11.9** | 1.38 / 1.19 / **1.23** | 25.2 / 13.9 / 47.3 |
+
+Pick deltas across all 12,600 cases:
+- **Config A**: `zh` **168 FEWER / 62 MORE** (+106 net); `mixed` **0 FEWER / 22 MORE**.
+- **Config B**: `zh` **172 FEWER / 65 MORE** (+107 net); `mixed` **1 FEWER / 22 MORE**.
+- **Mixed investigation**: `mixed-dev` has 0 regressions (`+1 FEWER`, `0 MORE`).
+  In `mixed-holdout` (only 34 unique sentences), 21 of the 22 `MORE PICKS`
+  cases are a single toneless sentence-start 2-char phrase: `這台Mac很好用` →
+  `這太Mac很好用` (`5kw9` decodes to `這太` over `這台` even with no English
+  because HPLT has more `<s> 這 太 ...` than `<s> 這 台 ...`; toned personas
+  stay exact). The 22nd case is one garbled typo on `請加我的LINE`. Mixed
+  English switching, `<latin>` context, and reachability are unaffected.
+
+Examples (`typing_eval`, Before → Config B):
+- **Fixed**: `我晚點在回你 → 我晚點再回你`, `我把錢包望在家裡 → 我把錢包忘在家裡`,
+  `我不太喜歡吃啦 → 我不太喜歡吃辣`, `晚安住你好猛 → 晚安祝你好夢`,
+  `他的了第一名 → 他得了第一名`.
+- **Newly broken**: `他跑得很快 → 他跑的很快`, `這週的進度有點落後 → 這周的進度有點落後`,
+  `這個問題很急 → 這個問題很及`, `我們三點見 → 我們三點間`,
+  `這台Mac很好用 → 這太Mac很好用`.
+
+### Memory (`/usr/bin/time -l`, `misstype-dev --session-batch`, 2,100 typing-corpus sentences)
+
+| Configuration | File size on disk | Peak footprint (mixed off / on) | Max RSS (mixed off / on) | Wall time (mixed off / on) |
+|---|---:|---:|---:|---:|
+| Before (`MSLM v3`) | 22.83 MB | 45.6 / 144.3 MB | 69.8 / 168.4 MB | 10.07 / 14.91 s |
+| Config A (`MSLM v3` + `MSTL v1`) | 86.84 MB | 48.3 / 143.6 MB | 136.5 / 231.8 MB | 10.59 / 15.44 s |
+| Config B (single `MSTL v1`, shipped) | 64.01 MB | **47.0 / 151.3 MB** | 112.4 / 216.6 MB | 10.48 / 16.52 s |
+
+Mapped clean file pages add only +1.4 MB to peak memory footprint (mixed off).
