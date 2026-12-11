@@ -12,6 +12,7 @@ pub const user_lexicon = @import("user_lexicon.zig");
 pub const user_dictionary = @import("user_dictionary.zig");
 pub const channel = @import("channel.zig");
 pub const sparse_lm = @import("sparse_lm.zig");
+pub const trigram_lm = @import("trigram_lm.zig");
 pub const word_model = @import("word_model.zig");
 pub const word_lm = @import("word_lm.zig");
 pub const homophone = @import("homophone.zig");

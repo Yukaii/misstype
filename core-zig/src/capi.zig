@@ -853,7 +853,7 @@ export fn misstype_engine_load_homophone(engine_: ?*Engine, data: ?[*]const u8, 
     return 1;
 }
 
-/// Experimental sparse word model (`MSLM` v1 or v2, at most
+/// Experimental word model (`MSLM` v1/v2/v3 or `MSTL` v1, at most
 /// `max_word_model_bytes`, one per engine), mixed in at `weight` (0...1).
 /// 0 when refused; decoding is then unchanged.
 export fn misstype_engine_load_word_model(engine_: ?*Engine, data: ?[*]const u8, len: usize, weight: f64) callconv(.c) i32 {
@@ -861,20 +861,21 @@ export fn misstype_engine_load_word_model(engine_: ?*Engine, data: ?[*]const u8,
     return @intFromBool(loadWordModel(engine.decoder, bytesOf(data, len), weight));
 }
 
-/// 5M pairs in MSLM v2 are 22 MB (docs/lab-notebook.md, 2026-11-21).
-const max_word_model_bytes = 48 * 1024 * 1024;
+/// 5M pairs in MSLM v3 are 23 MB; 10M bigrams + 2M trigrams in MSTL v1 are 64 MB.
+const max_word_model_bytes = 96 * 1024 * 1024;
 /// The weight `word_model.bin` in a resource directory is loaded at
 /// (best on cv-legacy and typing_eval, 2026-11-21).
 const default_word_model_weight = 0.5;
 
-/// An `MSLM` model within the size limit, parsed (one validation pass).
+/// An `MSLM` or `MSTL` model within the size limit, parsed (one validation pass).
 fn acceptableWordModel(model: []const u8) ?core.word_model.Table {
     if (!wordModelShape(model)) return null;
     return core.word_model.Table.parse(model) catch null;
 }
 
 fn wordModelShape(model: []const u8) bool {
-    return model.len <= max_word_model_bytes and model.len >= 4 and std.mem.eql(u8, model[0..4], "MSLM");
+    return model.len <= max_word_model_bytes and model.len >= 4 and
+        (std.mem.eql(u8, model[0..4], "MSLM") or std.mem.eql(u8, model[0..4], "MSTL"));
 }
 
 fn loadWordModel(decoder: *core.Lexicon, model: []const u8, weight: f64) bool {

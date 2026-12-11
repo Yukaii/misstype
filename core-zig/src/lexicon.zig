@@ -13,6 +13,7 @@ const composition_mod = @import("composition.zig");
 const user_lexicon = @import("user_lexicon.zig");
 const channel_mod = @import("channel.zig");
 const homophone = @import("homophone.zig");
+const trigram_lm = @import("trigram_lm.zig");
 const word_model = @import("word_model.zig");
 const storage = @import("storage.zig");
 const Syllable = keyboard.Syllable;
@@ -181,6 +182,15 @@ pub const Lexicon = struct {
     /// The file mapping behind an adopted `word_model`
     /// (`adoptMappedWordModel`), unmapped with the lexicon.
     word_model_mapped: ?storage.Mapped = null,
+    /// Optional separate MSTL trigram reranker (null = use `word_model`'s
+    /// embedded trigrams when `word_model` is `.trigram`, else no trigram rerank).
+    rerank_model: ?trigram_lm.Table = null,
+    rerank_model_owned: ?[]u8 = null,
+    rerank_model_mapped: ?storage.Mapped = null,
+    /// Weight of the optional `ln P(</s> | w_{k-1}, w_k)` term in trigram
+    /// reranking. Defaults to 0: a Chinese run before English is not a
+    /// sentence end, and enabling EOS breaks mixed Chinese/English sessions.
+    rerank_eos_weight: f64 = 0,
     /// Multiplies learned-word and learned-context bonuses (not pins).
     /// 1 = as tuned without a word model.
     learned_scale: f64 = 1,
@@ -365,6 +375,33 @@ pub const Lexicon = struct {
         self.resolveModelIds();
     }
 
+    /// Copies `bytes` (an `MSTL` v1 file) into the lexicon as a separate
+    /// N-best trigram reranker. Rejects malformed data and leaves the decoder
+    /// unchanged.
+    pub fn setRerankModel(self: *Lexicon, bytes: []const u8) !void {
+        const table = try trigram_lm.Table.parse(bytes);
+        const owned = try self.arena.allocator().dupe(u8, bytes);
+        self.installRerankModel(table.rebase(bytes, owned), null, null);
+    }
+
+    pub fn adoptRerankModel(self: *Lexicon, table: trigram_lm.Table, bytes: []u8) void {
+        self.installRerankModel(table, bytes, null);
+    }
+
+    pub fn adoptMappedRerankModel(self: *Lexicon, table: trigram_lm.Table, mapped: storage.Mapped) void {
+        self.installRerankModel(table, null, mapped);
+    }
+
+    fn installRerankModel(self: *Lexicon, table: trigram_lm.Table, owned: ?[]u8, mapped: ?storage.Mapped) void {
+        const previous = self.rerank_model_owned;
+        const previous_mapped = self.rerank_model_mapped;
+        self.rerank_model = table;
+        self.rerank_model_owned = owned;
+        self.rerank_model_mapped = mapped;
+        if (previous) |old| self.arena.child_allocator.free(old);
+        if (previous_mapped) |old| storage.unmap(old);
+    }
+
     /// Every entry's word-model ID (`entry_lm` for base entries and `Entry.lm`
     /// for any user overlay entries), so the IDs hold whichever of model and
     /// user dictionary comes first.
@@ -398,6 +435,8 @@ pub const Lexicon = struct {
         const gpa = self.arena.child_allocator;
         if (self.word_model_owned) |bytes| gpa.free(bytes);
         if (self.word_model_mapped) |bytes| storage.unmap(bytes);
+        if (self.rerank_model_owned) |bytes| gpa.free(bytes);
+        if (self.rerank_model_mapped) |bytes| storage.unmap(bytes);
         if (self.entry_lm) |lms| gpa.free(lms);
         gpa.free(self.child_start);
         gpa.free(self.node_reading);
@@ -1326,7 +1365,9 @@ pub const Lexicon = struct {
         // candidate exists; the recovery lane is repair search too.
         if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
             try self.recover(arena, &merger, tone_tolerance);
-        return merger.finish();
+        const out = merger.finish();
+        self.rerankTrigrams(out, opts.before);
+        return out;
     }
 
     /// Readings joined by " " (Swift's segmentation identity).
@@ -1403,7 +1444,7 @@ pub const Lexicon = struct {
         }
 
         fn merge(m: *Merger, syllables: []const Syllable) !void {
-            const decoded = try m.lexicon.decode(m.arena, syllables, m.opts);
+            const decoded = try m.lexicon.decodeRaw(m.arena, syllables, m.opts);
             for (decoded) |c| {
                 const plain = c.score - c.learned;
                 if (m.plain_best == null or plain > m.plain_best.?) {
@@ -1664,12 +1705,18 @@ pub const Lexicon = struct {
         };
     }
 
-    /// Top candidates for syllables, best first.
-    pub fn decode(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, opts: DecodeOptions) ![]Candidate {
+    fn decodeRaw(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, opts: DecodeOptions) ![]Candidate {
         if (syllables.len == 0) return &.{};
         const options = try arena.alloc([]Option, syllables.len);
         for (syllables, options) |syllable, *out| out.* = try self.alternatives(arena, syllable, opts.fuzzy, opts.tone_tolerance);
         return self.decodeOptions(arena, syllables, options, opts.user_lexicon, opts.locked, opts.before);
+    }
+
+    /// Top candidates for syllables, best first.
+    pub fn decode(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, opts: DecodeOptions) ![]Candidate {
+        const out = try self.decodeRaw(arena, syllables, opts);
+        self.rerankTrigrams(out, opts.before);
+        return out;
     }
 
     /// A latin separator that reads as a word or number (not spaces alone).
@@ -2090,6 +2137,195 @@ pub const Lexicon = struct {
         }
         if (self.homophone != null and !(self.word_model != null and self.word_model_weight > 0) and !self.homophoneInSearch()) self.rerankHomophones(arena, out);
         return out;
+    }
+
+    /// Re-scores the top-`beam_width` candidates with a Kneser-Ney word
+    /// trigram model (either a separate `rerank_model` or the trigrams inside
+    /// an MSTL `word_model`), replacing the lattice's bigram LM contribution
+    /// `w * S_lattice` with `w * S_trigram` (plus optional `rerank_eos_weight`
+    /// term, default 0). Keeps the recovery-lane invariant: a candidate with
+    /// more repairs than the current top-1 (or flagged `recovered`) never
+    /// moves above top-1.
+    fn rerankTrigrams(self: *const Lexicon, out: []Candidate, before: Before) void {
+        if (out.len < 2 or self.word_model == null or self.word_model_weight <= 0) return;
+        const lat = self.word_model.?;
+        const same_bigram = self.rerank_model == null;
+        const tri = self.rerank_model orelse (lat.trigramTable() orelse return);
+        const w = self.word_model_weight;
+        const w_eos = self.rerank_eos_weight;
+        if (same_bigram and w_eos == 0 and out[0].syllables.len <= 1) return;
+
+        const lat_first_h: ?u32 = switch (before) {
+            .start => null,
+            .latin => if (lat.knows("<latin>")) lat.history("<latin>") else null,
+            .word => |bw| if (bw.len > 0 and lat.knows(bw)) lat.history(bw) else null,
+        };
+        const lat_boundary: ?f64 = if (self.committed_boundary and before == .word and lat_first_h != null)
+            lat.conditional(lat_first_h.?, lat.target("</s>"))
+        else
+            null;
+        const lat_start_h: u32 = lat.history("");
+
+        const tri_first_h: ?u32 = switch (before) {
+            .start => null,
+            .latin => if (tri.knows("<latin>")) tri.historyId("<latin>") else null,
+            .word => |bw| if (bw.len > 0 and tri.knows(bw)) tri.historyId(bw) else null,
+        };
+        const tri_bos: u32 = @intCast(tri.bos);
+        const tri_eos: u32 = @intCast(tri.eos);
+        const triBi = struct {
+            fn f(t: trigram_lm.Table, l: word_model.Table, h: u32, target: u32) f64 {
+                return if (t.m_bi > 0) t.biConditional(h, target) else l.conditional(h, target);
+            }
+        }.f;
+        const triProb = struct {
+            fn f(t: trigram_lm.Table, l: word_model.Table, w1: u32, w2: u32, w3: u32) f64 {
+                return t.triConditionalWithBi(w1, w2, w3, triBi(t, l, w2, w3));
+            }
+        }.f;
+        const tri_boundary: ?f64 = if (self.committed_boundary and before == .word and tri_first_h != null)
+            triBi(tri, lat, tri_first_h.?, tri_eos)
+        else
+            null;
+
+        const top_rep = out[0].repairs;
+        var best_eligible: f64 = -std.math.inf(f64);
+        var min_eligible: f64 = std.math.inf(f64);
+        var any_eligible = false;
+        var max_guarded: f64 = -std.math.inf(f64);
+        var any_guarded = false;
+        var max_tail: f64 = -std.math.inf(f64);
+        var any_tail = false;
+
+        for (out, 0..) |*c, idx| {
+            const guarded = c.repairs > top_rep or c.recovered;
+            if (guarded) {
+                any_guarded = true;
+                if (c.score > max_guarded) max_guarded = c.score;
+                continue;
+            }
+            if (idx >= beam_width) {
+                any_tail = true;
+                if (c.score > max_tail) max_tail = c.score;
+                continue;
+            }
+            any_eligible = true;
+            const spans = c.alignment;
+            if (spans.len > 0 and !(same_bigram and w_eos == 0 and spans.len == 1)) {
+                var lat_h: u32 = lat_first_h orelse lat_start_h;
+                var tri_prev2: u32 = tri_first_h orelse tri_bos;
+                var tri_prev1: u32 = tri_bos;
+                var s_lat: f64 = 0;
+                var s_tri: f64 = 0;
+                var p0_same: f64 = 0;
+                var p0_new: f64 = 0;
+                var use_mix_second = false;
+                var cur_u16: u32 = 0;
+                var cur_byte: usize = 0;
+                for (spans, 0..) |span, wi| {
+                    const word_text = utf16SpanSlice(c.text, span.chars.start, span.chars.end, &cur_u16, &cur_byte);
+                    if (span.node == Span.no_node) {
+                        // Raw unresolved syllable: lattice added -100 (no word-LM term)
+                        // and advanced history to the raw text.
+                        lat_h = lat.history(word_text);
+                        const rh = tri.historyId(word_text);
+                        if (wi == 0) {
+                            tri_prev1 = rh;
+                            use_mix_second = false;
+                        } else {
+                            tri_prev2 = tri_prev1;
+                            tri_prev1 = rh;
+                        }
+                        continue;
+                    }
+                    const lat_wid = lat.target(word_text);
+                    const lat_lp = if (wi == 0 and lat_boundary != null)
+                        @log(lat.conditional(lat_first_h.?, lat_wid) + lat_boundary.? * lat.conditional(lat_start_h, lat_wid))
+                    else if (self.word_model_cache) |cache|
+                        cache.logConditional(lat, lat_h, lat_wid)
+                    else
+                        @log(lat.conditional(lat_h, lat_wid));
+                    s_lat += lat_lp;
+                    lat_h = if (word_text.len == 0) lat_start_h else lat_wid;
+
+                    const tri_wid = if (same_bigram) lat_wid else tri.targetId(word_text);
+                    const tri_lp = if (wi == 0) blk: {
+                        if (tri_boundary) |b_tri| {
+                            p0_same = triBi(tri, lat, tri_first_h.?, tri_wid);
+                            p0_new = b_tri * triBi(tri, lat, tri_bos, tri_wid);
+                            use_mix_second = (p0_same + p0_new) > 0;
+                            tri_prev1 = tri_wid;
+                            break :blk @log(p0_same + p0_new);
+                        } else {
+                            tri_prev1 = tri_wid;
+                            break :blk @log(triBi(tri, lat, tri_prev2, tri_wid));
+                        }
+                    } else if (wi == 1 and use_mix_second) blk: {
+                        const p1_same = triProb(tri, lat, tri_first_h.?, tri_prev1, tri_wid);
+                        const p1_new = triProb(tri, lat, tri_bos, tri_prev1, tri_wid);
+                        tri_prev2 = tri_prev1;
+                        tri_prev1 = tri_wid;
+                        break :blk @log((p0_same * p1_same + p0_new * p1_new) / (p0_same + p0_new));
+                    } else blk: {
+                        const lp = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_wid));
+                        tri_prev2 = tri_prev1;
+                        tri_prev1 = tri_wid;
+                        break :blk lp;
+                    };
+                    s_tri += tri_lp;
+                }
+                var extra_eos: f64 = 0;
+                if (w_eos != 0) {
+                    extra_eos = w_eos * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
+                }
+                c.score += w * (s_tri - s_lat) + extra_eos;
+            }
+            if (c.score > best_eligible) best_eligible = c.score;
+            if (c.score < min_eligible) min_eligible = c.score;
+        }
+        if (!any_eligible) return;
+
+        // Preserve recovery-lane / repair-guard invariant: guarded candidates
+        // stay below the winning eligible candidate in their original order.
+        if (any_guarded and max_guarded > best_eligible - 1e-3) {
+            const shift = max_guarded - (best_eligible - 1e-3);
+            for (out) |*c| {
+                if (c.repairs > top_rep or c.recovered) c.score -= shift;
+            }
+        }
+        // Keep unrescored tail candidates (index >= beam_width) below rescored ones.
+        if (any_tail and max_tail >= min_eligible) {
+            const shift = max_tail - min_eligible + 1e-6;
+            for (out[beam_width..]) |*c| {
+                if (!(c.repairs > top_rep or c.recovered)) c.score -= shift;
+            }
+        }
+        std.mem.sort(Candidate, out, {}, struct {
+            fn lt(_: void, a: Candidate, b: Candidate) bool {
+                return candidate_mod.better(a, b);
+            }
+        }.lt);
+    }
+
+    fn utf16SpanSlice(text: []const u8, start: u32, end: u32, cur_u16: *u32, cur_byte: *usize) []const u8 {
+        if (start < cur_u16.*) {
+            cur_u16.* = 0;
+            cur_byte.* = 0;
+        }
+        while (cur_byte.* < text.len and cur_u16.* < start) {
+            const seq = std.unicode.utf8ByteSequenceLength(text[cur_byte.*]) catch 1;
+            const step = @min(seq, text.len - cur_byte.*);
+            cur_byte.* += step;
+            cur_u16.* += if (step == 4) 2 else 1;
+        }
+        const b_start = cur_byte.*;
+        while (cur_byte.* < text.len and cur_u16.* < end) {
+            const seq = std.unicode.utf8ByteSequenceLength(text[cur_byte.*]) catch 1;
+            const step = @min(seq, text.len - cur_byte.*);
+            cur_byte.* += step;
+            cur_u16.* += if (step == 4) 2 else 1;
+        }
+        return text[b_start..cur_byte.*];
     }
 
     /// Reorders the top candidate's homophone class by the table: candidates

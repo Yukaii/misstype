@@ -2005,3 +2005,105 @@ test "a mapped word model decodes like a copied one" {
     try t.expectEqualStrings(want[0].text, got[0].text);
     try t.expectEqual(want[0].score, got[0].score);
 }
+
+test "trigram rerank flips candidate order, respects before context, and ignores absent/malformed files" {
+    const trigram = @import("../trigram_lm.zig");
+    const storage = @import("../storage.zig");
+    const rows = h.tsv(
+        \\ㄨㄛˇ|我|-3
+        \\ㄑㄩˋ|去|-3
+        \\ㄉㄚˇ|答|-3
+        \\ㄉㄚˇ|打|-3.2
+    );
+    const vocab = &[_][]const u8{ "<s>", "</s>", "<unk>", "我", "去", "答", "打" };
+    // Bigram prefers 答 after 去 (0.6 vs 0.1), matching lexicon order (我去答 > 我去打).
+    const bigrams = &[_]trigram.TestBigram{
+        .{ .h = "去", .w = "答", .direct = 0.6 },
+        .{ .h = "去", .w = "打", .direct = 0.1 },
+    };
+    // Trigram (我, 去) -> 打 overrides bigram and flips 我去答 -> 我去打.
+    const trigrams = &[_]trigram.TestTrigram{
+        .{ .w1 = "我", .w2 = "去", .w3 = "打", .direct = 0.85 },
+    };
+    const bi_only = try trigram.buildTestFixture(t.allocator, vocab, bigrams, &.{}, false);
+    defer t.allocator.free(bi_only);
+    const with_tri = try trigram.buildTestFixture(t.allocator, vocab, bigrams, trigrams, false);
+    defer t.allocator.free(with_tri);
+
+    const base = try Dec.init(rows);
+    defer base.deinit();
+    try base.lex.setWordModel(bi_only);
+    base.lex.word_model_weight = 0.5;
+    const base_cands = try base.decodeSegs(try base.comp("ji3fm4283"), .{});
+    try t.expectEqualStrings("我去答", base_cands[0].text);
+
+    // Unified MSTL word_model flips to 我去打.
+    const unified = try Dec.init(rows);
+    defer unified.deinit();
+    try unified.lex.setWordModel(with_tri);
+    unified.lex.word_model_weight = 0.5;
+    const uni_cands = try unified.decodeSegs(try unified.comp("ji3fm4283"), .{});
+    try t.expectEqualStrings("我去打", uni_cands[0].text);
+
+    // Separate rerank_model over a bigram word_model produces the same flip.
+    const split = try Dec.init(rows);
+    defer split.deinit();
+    try split.lex.setWordModel(bi_only);
+    try split.lex.setRerankModel(with_tri);
+    split.lex.word_model_weight = 0.5;
+    const split_cands = try split.decodeSegs(try split.comp("ji3fm4283"), .{});
+    try t.expectEqualStrings("我去打", split_cands[0].text);
+    try t.expectApproxEqAbs(uni_cands[0].score, split_cands[0].score, 1e-12);
+
+    // Committed left context (`before = .word`) feeds the trigram history:
+    // typing 去打 after committed 我 triggers (我, 去) -> 打.
+    const after_commit = try unified.decodeSegs(try unified.comp("fm4283"), .{ .before = .{ .word = "我" } });
+    try t.expectEqualStrings("去打", after_commit[0].text);
+    const no_commit = try unified.decodeSegs(try unified.comp("fm4283"), .{});
+    try t.expectEqualStrings("去答", no_commit[0].text);
+
+    // Absent or malformed MSTL leaves decoding untouched.
+    const untouched = try Dec.init(rows);
+    defer untouched.deinit();
+    const before_bad = try untouched.decodeSegs(try untouched.comp("ji3fm4283"), .{});
+    try t.expectError(error.BadTrigramModel, untouched.lex.setWordModel("MSTL\x01garbage"));
+    try t.expectError(error.BadTrigramModel, untouched.lex.setRerankModel("MSTL\x01garbage"));
+    var tmp = try h.TmpPath.init(t.allocator, "missing_trigram.bin");
+    defer tmp.deinit();
+    defer t.allocator.free(tmp.path);
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    try t.expect(storage.mapBytes(threaded.io(), tmp.path) == null);
+    const after_bad = try untouched.decodeSegs(try untouched.comp("ji3fm4283"), .{});
+    try t.expectEqualStrings(before_bad[0].text, after_bad[0].text);
+    try t.expectEqual(before_bad[0].score, after_bad[0].score);
+}
+
+test "trigram rerank never promotes a repaired candidate above a cleaner top-1" {
+    const trigram = @import("../trigram_lm.zig");
+    // Typing 我去答 with exact 4th tone on ㄉㄚˋ: 答 (ㄉㄚˋ) is clean, 打 (ㄉㄚˇ) requires a tone repair.
+    const rows = h.tsv(
+        \\ㄨㄛˇ|我|-3
+        \\ㄑㄩˋ|去|-3
+        \\ㄉㄚˋ|大|-4
+        \\ㄉㄚˇ|打|-3
+    );
+    const vocab = &[_][]const u8{ "<s>", "</s>", "<unk>", "我", "去", "大", "打" };
+    const bigrams = &[_]trigram.TestBigram{
+        .{ .h = "去", .w = "大", .direct = 0.2 },
+        .{ .h = "去", .w = "打", .direct = 0.2 },
+    };
+    // Huge trigram bonus for (我, 去) -> 打, while 大 gets almost nothing.
+    const trigrams = &[_]trigram.TestTrigram{
+        .{ .w1 = "我", .w2 = "去", .w3 = "打", .direct = 0.99 },
+    };
+    const model = try trigram.buildTestFixture(t.allocator, vocab, bigrams, trigrams, false);
+    defer t.allocator.free(model);
+
+    const d = try Dec.init(rows);
+    defer d.deinit();
+    try d.lex.setWordModel(model);
+    d.lex.word_model_weight = 0.5;
+    const cands = try d.decodeSegs(try d.comp("ji3fm4284"), .{});
+    try t.expectEqualStrings("我去大", cands[0].text);
+    try t.expectEqual(@as(i32, 0), cands[0].repairs);
+}

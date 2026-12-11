@@ -138,6 +138,27 @@ const Cli = struct {
             if (!std.math.isFinite(weight) or weight < 0 or weight > 1) return error.BadWordModelWeight;
             lexicon.word_model_weight = weight;
         }
+        if (std.c.getenv("MISSTYPE_RERANK_LM")) |path| {
+            if (core.storage.mapBytes(self.io, std.mem.span(path))) |mapped| {
+                const table = core.trigram_lm.Table.parse(mapped) catch |err| {
+                    core.storage.unmap(mapped);
+                    return err;
+                };
+                lexicon.adoptMappedRerankModel(table, mapped);
+            } else {
+                const bytes = core.storage.readBytes(self.io, self.gpa, std.mem.span(path)) orelse return error.MissingRerankModel;
+                const table = core.trigram_lm.Table.parse(bytes) catch |err| {
+                    self.gpa.free(bytes);
+                    return err;
+                };
+                lexicon.adoptRerankModel(table, bytes);
+            }
+        }
+        if (std.c.getenv("MISSTYPE_RERANK_EOS_WEIGHT")) |w| {
+            const weight = try std.fmt.parseFloat(f64, std.mem.span(w));
+            if (!std.math.isFinite(weight)) return error.BadRerankEosWeight;
+            lexicon.rerank_eos_weight = weight;
+        }
         return lexicon;
     }
 
