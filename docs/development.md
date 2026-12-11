@@ -7,28 +7,38 @@
 macOS 輸入法以 SwiftPM InputMethodKit bundle 形式提供，建置階段引入經雜湊驗證的小麥注音詞庫資料。
 
 ```sh
-# 先建置通用的 Zig 核心動態庫（輸入法連結它）
-./script/zig/build_macos.sh
+# 建置本機架構的 Zig 核心動態庫（本機 Swift/UI 測試可加 MISSTYPE_ZIG_OPTIMIZE=Debug 加速；
+# 不帶 MISSTYPE_MACOS_ARCH 時會建置發布用的通用雙架構版本）
+MISSTYPE_MACOS_ARCH=native MISSTYPE_ZIG_OPTIMIZE=Debug ./script/zig/build_macos.sh
 
 # 執行 Swift 單元測試（UI 端的 MisstypeMacKit；核心測試在 core-zig：cd core-zig && zig build test）
 swift test
 
-# 建置發布版本並打包 App Bundle
+# 建置發布版本並打包 App Bundle（本機預設只編譯主機架構的 Zig 動態庫）
 ./script/build_and_run.sh --build-only
 
 # 安裝至 ~/Library/Input Methods 並自動載入
 ./script/install_ime.sh
 ```
 
-`install_ime.sh` detects the host architecture and builds only that Zig slice,
-so local installs on Apple Silicon do not spend time compiling the Intel
-target. `script/zig/build_macos.sh` without `MISSTYPE_MACOS_ARCH=native` still
-builds the universal library used by release packaging.
+`install_ime.sh` and local `./script/build_and_run.sh` runs (without explicit
+`--arch` in `SWIFT_BUILD_FLAGS`) default to `MISSTYPE_MACOS_ARCH=native`, so
+local builds on Apple Silicon do not spend time compiling the Intel slice.
+`script/zig/build_macos.sh` without `MISSTYPE_MACOS_ARCH=native` still builds
+the universal library used by release packaging (both slices in one Zig graph
+sharing `core-zig/.zig-cache`), and honors `MISSTYPE_ZIG_OPTIMIZE` (default
+`ReleaseFast`).
+
+本機開發只需單一 Zig 產物時，可以直接指定子步驟（預設 `zig build` 只建置
+`MisstypeCAPI`、`misstypectl`、`misstype-dev`；`zig build all` 建置全部六個原生產物）：
+`dev`、`ctl`、`capi`、`replay`、`bench-bin`、`parity`、`wasm`。`script/check.sh`
+會自動合併同模式的 Zig 編譯並平行執行獨立檢查（除錯輸出可用 `--serial`），`--deep`
+在未建置 macOS App Bundle 時也會自動從 `.cache/` 與 `Resources/` 準備 `MISSTYPE_RESOURCES`。
 
 不經 IME 客戶端、直接用打包後的詞庫做解碼診斷（Zig 開發用 CLI）：
 
 ```sh
-(cd core-zig && "$(../script/zig/bootstrap.sh)" build)
+(cd core-zig && "$(../script/zig/bootstrap.sh)" build dev)
 MISSTYPE_RESOURCES=dist/MisstypeIME.app/Contents/Resources \
     core-zig/zig-out/bin/misstype-dev --decode su3cl3
 ```
@@ -78,7 +88,7 @@ script/linux/dev.sh 'bash script/linux/test_all.sh'
 `tools/typing_eval.py` 用 seed 固定的「打字者」把整句合成句子打進真正的 Zig `Session`（`misstype-dev --session-batch`），再像人一樣看畫面用選字補救，按 Return 後比對送出的文字。它量的是使用者實際付出的成本，而不是單一層（解碼 top-1 見 `cursor_replay.py`、預覽穩定度見 `live_trace.py`、單鍵成本見 `mixed_latency.py`）。
 
 ```sh
-(cd core-zig && zig build -Doptimize=ReleaseFast)   # Debug 的延遲不可比
+(cd core-zig && zig build dev -Doptimize=ReleaseFast)   # Debug 的延遲不可比
 python3 tools/typing_eval.py --baseline tools/baseline/typing_eval.json   # 與 baseline 比較（約 20 秒）
 python3 tools/typing_eval.py --set dev --failures 10                      # 看需要補救的案例
 python3 tools/typing_eval.py --bin <另一個 worktree>/core-zig/zig-out/bin/misstype-dev \
@@ -174,7 +184,7 @@ unigram 回退的條件機率，在 Zig 的詞路徑搜尋內插分數，可減�
 最初的 Python 原型已於 2026-11-11 退役；觸控解碼與軌跡重放都走 Zig 核心（`misstype-dev`），工具共用 `tools/misstype_dev.py`。
 
 ```sh
-(cd core-zig && "$(../script/zig/bootstrap.sh)" build)
+(cd core-zig && "$(../script/zig/bootstrap.sh)" build dev)
 python3 tools/bench.py                                   # tests/fixtures/*.jsonl 全部重放並比對
 python3 tools/replay.py tests/fixtures/touch-ni-hao.jsonl
 python3 tools/noise.py --seeds 20                        # 觸控抖動掃描：touch / keyboard / exact
