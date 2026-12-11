@@ -154,10 +154,11 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     // (docs/lab-notebook.md, 2026-11-21). MISSTYPE_NO_WORD_MODEL skips both.
     const model_path = try joinPath(dir, "word_model.bin");
     defer gpa.free(model_path);
-    // Validated once here; the decoder then adopts the bytes (no copy).
-    var model: ?[]u8 = if (std.c.getenv("MISSTYPE_NO_WORD_MODEL") == null) storage.readBytes(io(), gpa, model_path) else null;
-    defer if (model) |m| gpa.free(m);
-    const model_table: ?core.word_model.Table = if (model) |m| acceptableWordModel(m) else null;
+    // Validated once here; the decoder then adopts the bytes (no copy),
+    // mapped from the file where the host allows it.
+    var model: ?ModelBytes = if (std.c.getenv("MISSTYPE_NO_WORD_MODEL") == null) ModelBytes.load(model_path) else null;
+    defer if (model) |m| m.release();
+    const model_table: ?core.word_model.Table = if (model) |m| acceptableWordModel(m.bytes()) else null;
     const places_path = try joinPath(dir, "place_names.tsv");
     defer gpa.free(places_path);
     const places: ?[]u8 = if (model_table != null) storage.read(io(), gpa, places_path) else null;
@@ -178,12 +179,43 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     if (model_table) |table| {
         const bytes = model.?;
         model = null; // the decoder owns it now, even if adopting fails
-        if (decoder.adoptWordModel(table, bytes)) |_| {
+        const adopted = switch (bytes) {
+            .heap => |b| decoder.adoptWordModel(table, b),
+            .mapped => |m| decoder.adoptMappedWordModel(table, m),
+        };
+        if (adopted) |_| {
             decoder.word_model_weight = default_word_model_weight;
         } else |_| {}
     }
     return decoder;
 }
+
+/// word_model.bin as a read-only mapping, or on the heap where mapping is
+/// unavailable: a mapped model's pages stay out of the process footprint.
+const ModelBytes = union(enum) {
+    heap: []u8,
+    mapped: storage.Mapped,
+
+    fn load(path: []const u8) ?ModelBytes {
+        if (storage.mapBytes(io(), path)) |m| return .{ .mapped = m };
+        if (storage.readBytes(io(), gpa, path)) |b| return .{ .heap = b };
+        return null;
+    }
+
+    fn bytes(self: ModelBytes) []const u8 {
+        return switch (self) {
+            .heap => |b| b,
+            .mapped => |m| m,
+        };
+    }
+
+    fn release(self: ModelBytes) void {
+        switch (self) {
+            .heap => |b| gpa.free(b),
+            .mapped => |m| storage.unmap(m),
+        }
+    }
+};
 
 export fn misstype_engine_new(resource_dir: ?[*:0]const u8, user_lexicon_path: ?[*:0]const u8) callconv(.c) ?*Engine {
     const dir = span(resource_dir) orelse return null;
@@ -197,12 +229,10 @@ fn engineNew(dir: []const u8, user_lexicon_path: ?[*:0]const u8) !?*Engine {
         return err;
     };
     errdefer engine.release();
+    // english.tsv is read when mixed English is first needed (Engine.englishLexicon).
     const english_path = try joinPath(dir, "english.tsv");
     defer gpa.free(english_path);
-    if (storage.read(io(), gpa, english_path)) |tsv| {
-        defer gpa.free(tsv);
-        engine.english_lexicon = try core.english.EnglishLexicon.create(gpa, tsv);
-    }
+    try engine.setPath(&engine.english_path, english_path);
     if (span(user_lexicon_path)) |path| {
         if (path.len > 0) try engine.setPath(&engine.user_lexicon_path, path);
     } else {
@@ -243,6 +273,7 @@ export fn misstype_engine_set_settings(engine_: ?*Engine, settings_: ?*const CSe
     s.candidate_keys = previous.candidate_keys;
     engine.settings = s;
     engine.setCandidateKeys(span(c.candidate_keys) orelse session_mod.default_keys) catch {};
+    engine.prepareEnglish();
 }
 
 export fn misstype_engine_set_repair_strength(engine_: ?*Engine, level: i32) callconv(.c) void {
@@ -873,7 +904,10 @@ export fn misstype_engine_set_setting(engine_: ?*Engine, name_: ?[*:0]const u8, 
         .shiftToggle => s.shift_toggle = on,
         .userLearning => s.user_learning = on,
         .channelLearning => s.channel_learning = on,
-        .mixedEnglish => s.mixed_english = on,
+        .mixedEnglish => {
+            s.mixed_english = on;
+            engine.prepareEnglish();
+        },
         .toneTolerance => s.tone_tolerance = on,
         .pageSize => s.page_size = session_mod.clampPageSize(value),
         .autoCommitSyllables => s.auto_commit_syllables = @intCast(@max(0, value)),

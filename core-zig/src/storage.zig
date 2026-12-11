@@ -16,6 +16,32 @@ pub fn read(io: Io, gpa: Allocator, path: []const u8) ?[]u8 {
     return data;
 }
 
+/// A read-only, private file mapping (`mapBytes`).
+pub const Mapped = []align(std.heap.page_size_min) const u8;
+
+/// Hosts where a resource can be mapped instead of copied onto the heap.
+pub const can_map = switch (builtin.os.tag) {
+    .macos, .ios, .linux, .freebsd, .netbsd, .openbsd => true,
+    else => false,
+};
+
+/// The whole file mapped read-only, or null (unsupported host, missing or
+/// empty file). Clean file-backed pages are shared with the page cache and
+/// not counted in the process footprint. The file must be replaced by
+/// rename, never rewritten in place, while mapped.
+pub fn mapBytes(io: Io, path: []const u8) ?Mapped {
+    if (!can_map) return null;
+    const file = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    const len = file.length(io) catch return null;
+    if (len == 0 or len > std.math.maxInt(usize)) return null;
+    return std.posix.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch null;
+}
+
+pub fn unmap(bytes: Mapped) void {
+    if (can_map) std.posix.munmap(bytes);
+}
+
 /// Whole file as raw bytes (binary resources; `read` only accepts UTF-8).
 pub fn readBytes(io: Io, gpa: Allocator, path: []const u8) ?[]u8 {
     return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch null;

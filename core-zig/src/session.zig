@@ -314,7 +314,13 @@ pub const Engine = struct {
     /// Bumped whenever learned phrases or typing slips change, so a host with
     /// no files (wasm) knows when to save them.
     learning_revision: u32 = 0,
+    /// Built on first use from `english_path` (`englishLexicon`), or set
+    /// directly by a host that has no files (wasm, `misstype_engine_load_english`).
     english_lexicon: ?*english_mod.EnglishLexicon = null,
+    /// english.tsv, read only when mixed English is first needed: its
+    /// deletion index is ~33 MB and macOS leaves mixed English off.
+    english_path: ?[]u8 = null,
+    english_load_failed: bool = false,
     user_dictionary: UserDictionary,
     user_dictionary_path: ?[]u8 = null,
     user_dictionary_stamp: ?i96 = null,
@@ -350,8 +356,28 @@ pub const Engine = struct {
         self.user_lexicon.deinit();
         self.channel_learner.deinit();
         self.user_dictionary.deinit();
-        for ([_]?[]u8{ self.user_lexicon_path, self.channel_path, self.user_dictionary_path, self.keys_storage }) |p| if (p) |s| gpa.free(s);
+        for ([_]?[]u8{ self.user_lexicon_path, self.channel_path, self.user_dictionary_path, self.keys_storage, self.english_path }) |p| if (p) |s| gpa.free(s);
         gpa.destroy(self);
+    }
+
+    /// The English word list, built from `english_path` the first time it
+    /// is asked for; null without a list (mixed English then changes nothing).
+    pub fn englishLexicon(self: *Engine) ?*english_mod.EnglishLexicon {
+        if (self.english_lexicon) |e| return e;
+        if (self.english_load_failed) return null;
+        const path = self.english_path orelse return null;
+        self.english_load_failed = true; // one attempt: a missing file stays missing
+        const tsv = storage.read(self.io, self.gpa, path) orelse return null;
+        defer self.gpa.free(tsv);
+        self.english_lexicon = english_mod.EnglishLexicon.create(self.gpa, tsv) catch return null;
+        self.english_load_failed = false;
+        return self.english_lexicon;
+    }
+
+    /// Builds the English list now when mixed English is on, so the first
+    /// key typed afterwards does not pay for it.
+    pub fn prepareEnglish(self: *Engine) void {
+        if (self.settings.mixed_english) _ = self.englishLexicon();
     }
 
     pub fn setPath(self: *Engine, slot: *?[]u8, path: ?[]const u8) !void {
@@ -1373,7 +1399,7 @@ pub const Session = struct {
         self.unread_tail = live.unread_tail;
         self.candidates = live.candidates;
         self.complete_texts = &.{};
-        if (settings.mixed_english and self.composition.caret == null) if (self.engine.english_lexicon) |english| {
+        if (settings.mixed_english and self.composition.caret == null) if (self.engine.englishLexicon()) |english| {
             if (try english_mod.applyEnglish(dec, a, live.candidates, self.composition.keys(), english, settings.fuzzyRepair(), settings.tone_tolerance, user_lex)) |mixed| {
                 self.candidates = mixed.candidates;
                 self.complete_texts = mixed.complete_texts;

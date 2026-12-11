@@ -119,12 +119,21 @@ const Cli = struct {
         if (std.c.getenv("MISSTYPE_LEARNED_SCALE")) |w| lexicon.learned_scale = try std.fmt.parseFloat(f64, std.mem.span(w));
         if (std.c.getenv("MISSTYPE_WORD_LM")) |path| {
             // Parsed once and adopted (no copy), as the C ABI loads a bundle.
-            const bytes = core.storage.readBytes(self.io, self.gpa, std.mem.span(path)) orelse return error.MissingWordModel;
-            const table = core.word_model.Table.parse(bytes) catch |err| {
-                self.gpa.free(bytes);
-                return err;
-            };
-            try lexicon.adoptWordModel(table, bytes);
+            // Mapped where the host allows it, as the C ABI loads it.
+            if (core.storage.mapBytes(self.io, std.mem.span(path))) |mapped| {
+                const table = core.word_model.Table.parse(mapped) catch |err| {
+                    core.storage.unmap(mapped);
+                    return err;
+                };
+                try lexicon.adoptMappedWordModel(table, mapped);
+            } else {
+                const bytes = core.storage.readBytes(self.io, self.gpa, std.mem.span(path)) orelse return error.MissingWordModel;
+                const table = core.word_model.Table.parse(bytes) catch |err| {
+                    self.gpa.free(bytes);
+                    return err;
+                };
+                try lexicon.adoptWordModel(table, bytes);
+            }
             const weight = if (std.c.getenv("MISSTYPE_WORD_LM_WEIGHT")) |w| try std.fmt.parseFloat(f64, std.mem.span(w)) else 0;
             if (!std.math.isFinite(weight) or weight < 0 or weight > 1) return error.BadWordModelWeight;
             lexicon.word_model_weight = weight;
@@ -662,10 +671,10 @@ fn traceEngine(cli: Cli) !*session_mod.Engine {
     const decoder = try cli.loadDecoder();
     const engine = try session_mod.Engine.create(cli.gpa, cli.io, decoder);
     const dir = cli.resourceDir();
-    if (try cli.resourceFile(dir, "english.tsv")) |tsv| {
-        defer cli.gpa.free(tsv);
-        engine.english_lexicon = try core.english.EnglishLexicon.create(cli.gpa, tsv);
-    }
+    // Read on first use, as the C ABI does (Engine.englishLexicon).
+    const english_path = try std.fs.path.join(cli.gpa, &.{ dir, "english.tsv" });
+    defer cli.gpa.free(english_path);
+    try engine.setPath(&engine.english_path, english_path);
     // The macOS preference defaults, which the Swift trace read.
     engine.settings = .{
         .auto_show_candidates = false,

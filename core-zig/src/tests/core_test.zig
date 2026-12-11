@@ -1972,3 +1972,32 @@ test "a pick keeps the shown text before it and lets the text after it re-decode
     // The kept 嚴 holds the text but is not learned as the typist's choice.
     for (try user_lexicon.learnedWords(d.a(), picked, &pins, null)) |w| try t.expect(!std.mem.eql(u8, w.text, "嚴"));
 }
+
+test "a mapped word model decodes like a copied one" {
+    const storage = @import("../storage.zig");
+    const fixture = &@import("../sparse_lm.zig").fixture;
+    var tmp = try h.TmpPath.init(t.allocator, "word_model.bin");
+    defer tmp.deinit();
+    defer t.allocator.free(tmp.path);
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    try tmp.tmp.dir.writeFile(threaded.io(), .{ .sub_path = "word_model.bin", .data = fixture });
+    const mapped = storage.mapBytes(threaded.io(), tmp.path) orelse
+        return if (storage.can_map) error.TestUnexpectedResult else error.SkipZigTest;
+    const rows = h.tsv(
+        \\ㄋㄧˇ|你|-5
+        \\ㄋㄧˇ|妳|-6
+    );
+    const copied = try Dec.init(rows);
+    defer copied.deinit();
+    try copied.lex.setWordModel(fixture);
+    const d = try Dec.init(rows);
+    defer d.deinit();
+    try d.lex.adoptMappedWordModel(try @import("../word_model.zig").Table.parse(mapped), mapped);
+    try expectModelIds(d.lex);
+    copied.lex.word_model_weight = 0.5;
+    d.lex.word_model_weight = 0.5;
+    const want = try copied.decodeParsed(try copied.comp("su3"), .{});
+    const got = try d.decodeParsed(try d.comp("su3"), .{});
+    try t.expectEqualStrings(want[0].text, got[0].text);
+    try t.expectEqual(want[0].score, got[0].score);
+}

@@ -2440,3 +2440,52 @@ symbol menu puts the typed mark first, so 『 headed the list. They now type
 『 』 stay on Shift+`'` (paired like `'`) and second in the menu. Session
 replay transcripts regenerated on Linux: only the transcripts of seeded fuzz
 cases that press `[` or `]` change. Linux C1-C15 pass.
+
+## English list on first use, word model mapped from the file (2026-12-11)
+
+Question: how much of the engine's resident memory is data the user never
+touches, or data that could stay file-backed? Measured with macOS
+`/usr/bin/time -l` ("peak memory footprint", the figure Activity Monitor
+shows as Memory), ReleaseFast `misstype-dev --session-batch` on one key line,
+shipped resources:
+
+| Loaded | Peak footprint |
+|---|---|
+| lexicon.tsv only | 58.9 MB |
+| + every resource except the word model | 98.0 MB |
+| + word model at weight 0.5 (the app) | 139.7 MB |
+| the same without english.tsv | 106.5 MB |
+
+The English list (46,717 words) builds a deletion index of about 33 MB at
+engine start, though macOS leaves mixed English off by default. The word
+model is a 22 MB file copied onto the heap; its table already reads the
+bytes in place, so a read-only private mapping keeps those pages
+file-backed and out of the footprint.
+
+Change: `Engine.english_path` replaces loading at start; `englishLexicon()`
+builds the list the first time mixed English needs it, one attempt per
+engine, and the C ABI builds it as soon as settings turn mixed English on,
+so the first key afterwards does not pay for it. `storage.mapBytes` maps
+word_model.bin (macOS, iOS, Linux, BSDs; elsewhere it is read onto the heap
+as before) and `Lexicon.adoptMappedWordModel` unmaps it with the lexicon.
+Hosts that hand over bytes (`misstype_engine_load_english`, the wasm build)
+are unchanged.
+
+Result, same binary flags, outputs compared with `ms` removed:
+
+| Path | Before | After |
+|---|---|---|
+| misstype-dev, load, mixed English off | 139.7 MB | 84.8 MB |
+| misstype-dev, 1,341 sentences, mixed English off | 155-174 MB | 107-109 MB |
+| misstype-dev, 1,341 sentences, mixed English on | 174 MB | 150-153 MB |
+| C ABI (`replay`, conformance script, shipped resources incl. model; mixed English on) | 153.8 MB | 132.6 MB |
+
+Session output over 1,341 full-sentence key lines is identical with mixed
+English off and on; the C ABI conformance transcript is identical; session
+replay (400 cases, seed 1) matches its golden file. CPU time over the 1,341
+lines was within run-to-run noise (load from parallel builds; 17-23 s user
+before, 17-22 s after). A file replaced in place while mapped would fault;
+the app bundle is replaced by rename, which keeps the old inode.
+
+Not done here: the lexicon itself (59 MB from a 5.2 MB TSV) and the
+place-name rows the model brings in are the larger share now.

@@ -14,6 +14,7 @@ const user_lexicon = @import("user_lexicon.zig");
 const channel_mod = @import("channel.zig");
 const homophone = @import("homophone.zig");
 const word_model = @import("word_model.zig");
+const storage = @import("storage.zig");
 const Syllable = keyboard.Syllable;
 const Candidate = candidate_mod.Candidate;
 const Span = candidate_mod.Span;
@@ -115,6 +116,9 @@ pub const Lexicon = struct {
     /// The bytes behind an adopted `word_model` (`adoptWordModel`), freed
     /// with the lexicon; null when the model lives in `arena`.
     word_model_owned: ?[]u8 = null,
+    /// The file mapping behind an adopted `word_model`
+    /// (`adoptMappedWordModel`), unmapped with the lexicon.
+    word_model_mapped: ?storage.Mapped = null,
     /// Multiplies learned-word and learned-context bonuses (not pins).
     /// 1 = as tuned without a word model.
     learned_scale: f64 = 1,
@@ -216,7 +220,7 @@ pub const Lexicon = struct {
         const table = try word_model.Table.parse(bytes);
         const a = self.arena.allocator();
         const owned = try a.dupe(u8, bytes);
-        self.installWordModel(table.rebase(bytes, owned), try a.create(word_model.LogCache), null);
+        self.installWordModel(table.rebase(bytes, owned), try a.create(word_model.LogCache), null, null);
     }
 
     /// Takes `bytes` (allocated with the lexicon's allocator, freed with
@@ -227,18 +231,33 @@ pub const Lexicon = struct {
             self.arena.child_allocator.free(bytes);
             return err;
         };
-        self.installWordModel(table, cache, bytes);
+        self.installWordModel(table, cache, bytes, null);
     }
 
-    /// Switches to `table` (over `owned` when adopted, else over the arena)
-    /// only once nothing can fail, then frees an earlier adopted model.
-    fn installWordModel(self: *Lexicon, table: word_model.Table, cache: *word_model.LogCache, owned: ?[]u8) void {
+    /// As `adoptWordModel`, for a file mapping (`storage.mapBytes`): the
+    /// model's pages stay file-backed instead of a heap copy. Unmaps
+    /// `mapped`, even when this fails.
+    pub fn adoptMappedWordModel(self: *Lexicon, table: word_model.Table, mapped: storage.Mapped) !void {
+        const cache = self.arena.allocator().create(word_model.LogCache) catch |err| {
+            storage.unmap(mapped);
+            return err;
+        };
+        self.installWordModel(table, cache, null, mapped);
+    }
+
+    /// Switches to `table` (over `owned` or `mapped` when adopted, else over
+    /// the arena) only once nothing can fail, then releases an earlier
+    /// adopted model.
+    fn installWordModel(self: *Lexicon, table: word_model.Table, cache: *word_model.LogCache, owned: ?[]u8, mapped: ?storage.Mapped) void {
         cache.* = .{};
         const previous = self.word_model_owned;
+        const previous_mapped = self.word_model_mapped;
         self.word_model = table;
         self.word_model_cache = cache;
         self.word_model_owned = owned;
+        self.word_model_mapped = mapped;
         if (previous) |old| self.arena.child_allocator.free(old);
+        if (previous_mapped) |old| storage.unmap(old);
         self.resolveModelIds();
     }
 
@@ -268,6 +287,7 @@ pub const Lexicon = struct {
     pub fn destroy(self: *Lexicon) void {
         const gpa = self.arena.child_allocator;
         if (self.word_model_owned) |bytes| gpa.free(bytes);
+        if (self.word_model_mapped) |bytes| storage.unmap(bytes);
         self.user_arena.deinit();
         self.arena.deinit();
         gpa.destroy(self);

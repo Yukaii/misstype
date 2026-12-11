@@ -274,3 +274,25 @@ test "the syllable being typed after English stays visible as raw Zhuyin" {
     try s.typed("v");
     try s.expectPreedit("你好pythonㄒ");
 }
+
+test "the English list is read when mixed English is first needed, once" {
+    var tmp = try h.TmpPath.init(t.allocator, "english.tsv");
+    defer tmp.deinit();
+    defer t.allocator.free(tmp.path);
+    const s = try Harness.init(zh_rows);
+    defer s.deinit();
+    try s.engine.setPath(&s.engine.english_path, tmp.path);
+    // Mixed English off (the macOS default): the list is never read.
+    s.engine.settings.mixed_english = false;
+    s.engine.prepareEnglish();
+    try t.expect(s.engine.english_lexicon == null);
+    // Missing file: one attempt, then mixed English changes nothing.
+    s.engine.settings.mixed_english = true;
+    try t.expect(s.engine.englishLexicon() == null);
+    try tmp.tmp.dir.writeFile(s.threaded.io(), .{ .sub_path = "english.tsv", .data = en_rows });
+    try t.expect(s.engine.englishLexicon() == null);
+    s.engine.english_load_failed = false;
+    s.engine.prepareEnglish();
+    try t.expect(s.engine.english_lexicon != null);
+    try t.expectEqual(s.engine.english_lexicon, s.engine.englishLexicon());
+}
