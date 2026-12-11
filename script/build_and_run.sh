@@ -9,7 +9,14 @@ python3 script/prepare_lexicon.py
 # The IMK target links the Zig C ABI; build its universal dylib before SwiftPM
 # resolves the macOS bridge target (skip when caller already staged it).
 if [[ "${MISSTYPE_SKIP_ZIG_BUILD:-0}" != "1" || ! -f dist/zig/macos-universal/libMisstypeCAPI.dylib ]]; then
-  script/zig/build_macos.sh
+  # Local builds without explicit --arch flags only compile Swift for the host
+  # architecture, so avoid compiling an unused second Zig slice unless requested
+  # (package_release.sh passes SWIFT_BUILD_FLAGS="--arch arm64 --arch x86_64").
+  if [[ -z "${MISSTYPE_MACOS_ARCH:-}" && "${SWIFT_BUILD_FLAGS:-}" != *--arch* ]]; then
+    MISSTYPE_MACOS_ARCH=native script/zig/build_macos.sh
+  else
+    script/zig/build_macos.sh
+  fi
 fi
 # SWIFT_BUILD_FLAGS lets release packaging add e.g. "--arch arm64 --arch x86_64".
 BUILD_FLAGS=(-c release ${=SWIFT_BUILD_FLAGS:-})
