@@ -2603,3 +2603,132 @@ lines in both modes; time over them 10.1-10.3 s before, 9.7-10.0 s after.
 Goldens: decode.tsv, parity and all four replay transcripts match;
 `typing_eval` 0 fewer / 0 more picks. The English deletion index (~34 MB)
 is now the largest piece when mixed English is on.
+
+## N-best rerank ceiling (2026-12-11)
+
+Question: on clean typed input with the shipped 5M-pair word bigram
+(`Resources/word_model.bin`, MSLM v3, 22.83 MB, weight 0.5), first-choice exact
+accuracy on `cv-legacy` is 82.55 % toned / 65.40 % toneless while the intended
+sentence appears in the decoder's top 16 for 95.20 % / 89.00 % (all returned up
+to 19: 95.30 % / 89.30 %; gap 12.65 / 23.60 pp in top-16). How much of that gap
+can an offline n-gram reranker over the decoder's own top-16 recover, with what
+model, and at what size and latency?
+
+Method:
+- Tools: `tools/nbest_rerank.py` (Python 3.11+, stdlib only; `mmap` + `struct`
+  readers for MSLM v1/v2/v3 and MSTL v1) and `tools/trigram_lm.py` (32-bucket
+  disk-partitioned HPLT trigram counter and Kneser-Ney MSTL v1 exporter; 8m 16s,
+  2.79 GB peak RSS for 139.6M unique trigrams). No `core-zig/src/` changes.
+- Candidates: all 4,924 clean decodes (`corpus` dev 226, holdout 236,
+  `cv-legacy` 2,000, toned and toneless) dumped once with
+  `misstype-dev --decode KEYS --align` (ReleaseFast, `25002c4`, shipped
+  resources + `word_model.bin` at 0.5). Reranking scores `candidates[:16]`
+  using the decoder's own `--align` word boundaries (re-segmenting with the
+  HPLT segmentation lexicon gave the same accuracy at 2x latency: 1.38 vs
+  0.68 ms).
+- Recovery-lane guard: `core-zig/src/lexicon.zig` clamps typo-recovery lane
+  candidates (`repairs > 0`) to `top1.score - 0.001` with the invariant that
+  they never displace a cleaner top-1 (266 of 2,000 `cv-legacy` toneless cases
+  have a shorter repaired candidate sitting 0.001 below top-1). The reranker
+  enforces `repairs <= top0.repairs` so rerank deltas never promote a clamped
+  recovery deletion over a clean reading.
+- Convex score replacement: for `repairs == 0`, the decoder score is
+  `0.5 * S_lex + 0.5 * S_shipped - 0.5 * n_words`. Subtracting `0.5 * S_shipped`
+  recovers `S_lex` cleanly so reranking evaluates
+  `(1 - w_lm) * S_lex + w_lm * S_new - 0.5 * n_words + w_eos * ln P(</s> | tail) + w_unk * n_unk`.
+  At `w_lm = 0.5`, `S_new = S_shipped`, `w_eos = w_unk = 0`, this reproduces
+  the baseline with 0.00 diff on every set.
+- Training corpus & exclusions: the four pinned HPLT `zho_Hant` shards
+  (`267,446,433` native + `172,876,435` converted tokens; 83,498 converted
+  docs, weighted `1, 0.6`; 2,494 excluded sentences and 4+ char Han runs from
+  `typing_corpus.tsv` + `cv-legacy` -> 22,259 runs dropped; `.cache/eval-reserve/`
+  was never read or used).
+- Weights were tuned strictly on `corpus:dev` + `cv-legacy`; `corpus:holdout`
+  was evaluated once on the frozen configurations below.
+
+Results (exact sentence % toned / toneless; rerank latency is pure Python
+stdlib per 16-candidate list via mmap, single thread):
+
+| experiment / model | size (MB) | weights (`w_lm`, `w_eos`, `w_unk`) | cv-legacy % (T / TL) | corpus dev % (T / TL) | corpus holdout % (T / TL) | rerank ms mean / p50 / p95 |
+|---|---:|---|---:|---:|---:|---:|
+| Baseline: shipped 5M bigram (MSLM v3) | 22.83 | 0.5, 0, 0 | 82.55 / 65.40 | 95.58 / 85.84 | 93.22 / 83.05 | 0.27 / 0.25 / 0.39 |
+| Top-16 oracle ceiling | — | — | 95.20 / 89.00 | 100.0 / 99.56 | 100.0 / 99.58 | — |
+| **Exp 1**: unpruned bigram `abs+kn` (28.4M pairs, v1 / v3 eq.) | 343.0 (116.4 v3) | 0.5, 0, 0 | 83.45 / 67.00 | 97.35 / 86.28 | 94.07 / 84.75 | 0.30 / 0.28 / 0.43 |
+| Exp 1 + bigram EOS (`abs+kn`) | 343.0 (116.4 v3) | 0.55, 0.5, 0 | 83.95 / 68.50 | 96.90 / 88.94 | 92.80 / 83.47 | 0.30 / 0.28 / 0.43 |
+| **Exp 2a**: full KN trigram `kn-mkn` (28.4M bi + 95.8M tri) | 877.82 | 0.5, 0, 0 | 84.85 / 69.00 | 96.90 / 89.82 | 94.92 / 87.71 | 1.27 / 0.93 / 3.12 |
+| Exp 2a + trigram EOS (`kn-mkn`) | 877.82 | 0.5, 0.5, 0 | 85.55 / 70.15 | 96.90 / 91.15 | 95.76 / 88.14 | 1.27 / 0.93 / 3.12 |
+| **Exp 2b**: full trigram `raw-mkn` (28.4M bi + 95.8M tri) | 877.82 | 0.5, 0, 0 | 85.00 / 69.15 | 96.90 / 89.38 | 94.49 / 88.56 | 0.66 / 0.60 / 1.04 |
+| Exp 2b + trigram EOS (`raw-mkn`) | 877.82 | 0.5, 0.5, 0 | 85.55 / 70.30 | 96.90 / 91.15 | 95.34 / 88.14 | 0.66 / 0.60 / 1.04 |
+| **Exp 3a**: side-table `ambig-1M` (+11.9 MB payload on 5M bi) | 14.15 (+22.8) | 0.5, 0, 0 | 83.60 / 66.90 | 95.13 / 86.73 | 94.07 / 85.59 | 0.47 / 0.44 / 0.70 |
+| Exp 3a + trigram EOS | 14.15 (+22.8) | 0.5, 0.5, 0 | 83.80 / 67.75 | 95.13 / 87.61 | 94.07 / 83.90 | 0.47 / 0.44 / 0.70 |
+| **Exp 3b**: side-table `mkn-2M` (+21.3 MB payload on 5M bi) | 23.60 (+22.8) | 0.5, 0, 0 | 83.75 / 67.15 | 95.58 / 87.61 | 93.64 / 85.59 | 0.49 / 0.45 / 0.76 |
+| Exp 3b + trigram EOS | 23.60 (+22.8) | 0.5, 0.5, 0 | 83.95 / 67.95 | 95.58 / 88.50 | 94.07 / 84.75 | 0.49 / 0.45 / 0.76 |
+| **Exp 3c**: standalone `bi10m-mkn-2M` (10M bi + 2M tri) | 64.01 | 0.5, 0, 0 | 84.20 / 67.55 | 96.90 / 88.94 | 92.80 / 85.17 | 0.49 / 0.46 / 0.74 |
+| Exp 3c + trigram EOS | 64.01 | 0.5, 0.5, 0 | 84.50 / 68.45 | 96.90 / 89.82 | 93.22 / 84.75 | 0.49 / 0.46 / 0.74 |
+| **Exp 3d**: standalone `bifull-mkn-5M` (28.4M bi + 5M tri) | 167.51 | 0.5, 0.5, 0 | 84.95 / 69.55 | 97.35 / 89.82 | 95.34 / 86.86 | 0.68 / 0.56 / 1.22 |
+| **Exp 3e**: standalone `bifull-mkn-10M` (28.4M bi + 10M tri) | 216.85 | 0.5, 0.5, 0 | 84.90 / 70.10 | 96.90 / 90.27 | 94.92 / 86.86 | 0.74 / 0.59 / 1.40 |
+| **Exp 4a**: shipped 5M bi + EOS + `<unk>` penalty (0 extra MB) | 22.83 | 0.5, 0.5, -1 | 83.05 / 66.60 | 95.58 / 86.73 | 92.80 / 81.78 | 0.27 / 0.25 / 0.39 |
+| **Exp 4b**: `bi10m-mkn-2M` + EOS + `<unk>` penalty | 64.01 | 0.5, 0.5, -1 | 84.60 / 68.60 | 96.90 / 89.82 | 93.22 / 84.75 | 0.49 / 0.46 / 0.74 |
+| **Exp 4c**: full `raw-mkn` + EOS + `<unk>` penalty (best overall) | 877.82 | 0.5, 0.5, -1 | **85.60 / 70.55** | **96.90 / 91.15** | **95.34 / 88.14** | 0.59 / 0.56 / 0.90 |
+
+Findings:
+- **Unpruned bigram ceiling (Exp 1) is small.** Lifting the 5M-pair cap to all
+  28.4M pairs (5.7x pairs, 116 MB compact) adds only +0.90 / +1.60 pp on
+  `cv-legacy` without EOS (+0.85 / +1.69 holdout), recovering ~7 % of the
+  top-16 gap. `mkn` discounts tie `abs` 0.75 (`83.95 / 68.40` vs `83.95 / 68.50`
+  with EOS), and KN continuation unigrams still beat add-one ML by +0.4 pp
+  toned. The shipped 5M bigram already captures ~90 % of the bigram lever.
+- **Full KN trigram (Exp 2) more than doubles the gain, then hits a ~24 %
+  ceiling.** Without EOS it adds +2.45 / +3.75 pp over baseline (+1.55 / +2.15
+  over Exp 1; holdout +1.27 / +5.51). With `0.5 * ln P(</s> | w_{k-1}, w_k)`
+  and `w_unk = -1` (Exp 4c) it reaches **85.60 / 70.55 %** (+3.05 / +5.15 pp
+  over baseline; holdout **95.34 / 88.14 %**, +2.12 / +5.08 pp) — recovering
+  **24.1 % toned / 21.8 % toneless** of the top-16 gap. Backing off trigrams
+  to standard MKN bigrams (`raw-mkn`) slightly edges out KN continuation
+  bigrams (`kn-mkn`, 70.30 vs 70.15 toneless; both 85.55 toned), confirming a
+  trigram side-table can back off to a standard bigram table without penalty.
+- **Trigram pruning (Exp 3) has a long tail, and mixed bigram+trigram beats
+  pure bigram iso-size.** At ~44 MB total, shipped 5M bigrams + 2M trigrams
+  (`side-mkn-2M`, +21.3 MB payload: `83.75 / 67.15` no EOS) beats a pure 10M
+  bigram (42.8 MB: `83.15 / 65.80`) by +0.60 / +1.35 pp. At 64 MB,
+  `bi10m-mkn-2M` (`84.20 / 67.55`, or `84.60 / 68.60` with EOS + `<unk>`) beats
+  both a pure 15M bigram (62.8 MB: `82.95 / 65.85`) and a 214 MB 20M-trigram
+  side-table over 5M bigrams (`84.05 / 67.45`). Filtering to tonelessly
+  ambiguous targets (`--ambiguous-only`, 59k/141k words) helps at 500k–1M
+  trigrams (+0.20 / +0.30 pp at 1M) but saturates at 2M due to split bias.
+  Keeping >= 80 % of Exp 2's full-trigram gain requires `bifull-mkn-5M`
+  (167.5 MB: `84.95 / 69.55` with EOS, holdout `95.34 / 86.86`).
+- **Cheap commit-time features (Exp 4):**
+  - `0.5 * ln P(</s> | tail)`: on the shipped bigram, gains +0.40 / +1.05 pp on
+    `cv-legacy` but **regresses `corpus:holdout` (-0.42 / -1.27)** because
+    single-word sentence endings over-penalize casual short clauses. On a
+    trigram (`P(</s> | w_{k-1}, w_k)`), it improves both `cv-legacy`
+    (+0.55 / +1.15) and `corpus:holdout` (toned +0.85).
+  - `w_unk = -1.0` per `<unk>` word (zero extra bytes): monotonic +0.05–0.10
+    toned / +0.15–0.25 toneless across every model with zero holdout loss,
+    preventing rare OOV Extension-A/B chars (`實體𡍲松`, `𠞩出`) from
+    inheriting the aggregate `<unk>` class mass.
+  - `w_words` and `w_single`: neutral (existing `word_penalty = 0.5` is
+    already at the optimum).
+- **Latency:** pure Python stdlib rerank over 16 candidates takes 0.27 ms mean
+  (bigram) to 0.49 ms (64 MB pruned trigram) to 0.59–0.66 ms (878 MB mmap
+  trigram; cold page faults push first pass to 1.27 ms). In Zig, the same
+  ~16 * 10 binary-search lookups would be well under 0.05 ms.
+- **Examples (`full-raw-mkn`, `w_lm=0.5, w_eos=0.5, w_unk=-1`, `cv-legacy`
+  toned +81/-20, toneless +142/-36):**
+  - Fixed: `張老先生是張家的大家常 -> 大家長`, `台中捷運侷限 -> 台中捷運橘線`,
+    `今天早上沒在發生了 -> 沒再發生了`, `巴非特五十年智慧合夥人 -> 巴菲特…`,
+    `美提個有五個選項 -> 每題各有五個選項` (toneless also: `北京就是透明的 ->
+    背景…`, `電量台灣 -> 點亮台灣`, `透過測站人的獨到眼光 -> 策展人…`).
+  - Newly broken: `更了解這個長期計畫 -> 長期計劃`, `記憶冠軍 -> 技藝冠軍`,
+    `跳跳糖跳回去 -> 跳跳堂跳回去`, `下雨天穿不防水布鞋很難受 -> 布斜很難受`,
+    `明天再寫 -> 明天在寫` (toneless also: `連入睡的表情都是笑著的 -> 臉如水…`).
+- **Why 9.6 / 18.5 pp remains unrecovered in top-16:** inspecting the 193
+  remaining in-top-16 toned misses on `cv-legacy`, 24 (1.2 pp) are pure
+  orthographic variants (`計畫/計劃`, `臺灣/台灣`), and the rest are pronoun
+  gender (`他/她`), rare proper nouns (`嶺口交流道`, `九濱公路`), and
+  long-range sentence semantics (`十六歲就能懂的投資祕訣 -> 懂得`,
+  `如果讀者渴望親臨現場 -> 可望`, `騙老師這題我會了 -> 片老師`) beyond a
+  3-word window. An n-gram reranker is bounded to ~+3 / +5 pp even at 878 MB;
+  recovering the rest requires a neural/causal LM reranker or personal context.
+  Offline, no LLM.
