@@ -12,7 +12,7 @@ for f in "$@"; do
   if [[ ! -f $f ]]; then
     echo "require_lfs: $f is missing" >&2
     status=1
-  elif [[ $(head -c 40 "$f" | tr -d '\0') == "version https://git-lfs.github.com/spec/"* ]]; then
+  elif head -c 40 "$f" | LC_ALL=C grep -aq '^version https://git-lfs.github.com/spec/'; then
     echo "require_lfs: $f is a Git LFS pointer; install git-lfs and run 'git lfs pull'" >&2
     status=1
   fi
