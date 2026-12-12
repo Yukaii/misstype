@@ -64,8 +64,24 @@ pub const Table = struct {
     fn f32at(b: []const u8, offset: usize) f64 {
         return @as(f32, @bitCast(u32at(b, offset)));
     }
-    fn expQ(q: u32) f64 {
-        return @exp(-@as(f64, @floatFromInt(q)) * q_step);
+    // Split LUT: exp(-q/512) = exp_hi[q>>8] * exp_lo[q&255] for q < 2^14.
+    // 320 f64s (2.5 KB): stays L1-resident and adds negligible binary size.
+    const exp_lo: [256]f64 = blk: {
+        var t: [256]f64 = undefined;
+        for (&t, 0..) |*v, i| v.* = @exp(-@as(f64, @floatFromInt(i)) * q_step);
+        break :blk t;
+    };
+    const exp_hi: [64]f64 = blk: {
+        var t: [64]f64 = undefined;
+        for (&t, 0..) |*v, i| v.* = @exp(-@as(f64, @floatFromInt(i * 256)) * q_step);
+        break :blk t;
+    };
+
+    inline fn expQ(q: u32) f64 {
+        return if (q < (@as(u32, 1) << q_bits))
+            exp_hi[q >> 8] * exp_lo[q & 255]
+        else
+            @exp(-@as(f64, @floatFromInt(q)) * q_step);
     }
     fn word(self: Table, id: usize) []const u8 {
         return self.words[id * 16 ..][0..16];
@@ -167,12 +183,7 @@ pub const Table = struct {
         if (m_bi > 0 and (table.biRowStart(0) != 0 or table.biRowStart(n) != m_bi)) return error.BadTrigramModel;
         if (table.ctxRowStart(0) != 0 or table.ctxRowStart(n_ctx) != m_tri) return error.BadTrigramModel;
 
-        // Precompute exp(-q/512) LUT once during validation so 12M entries pay no per-entry @exp.
-        const lut = if (!is_f32) std.heap.page_allocator.alloc(f64, @as(usize, 1) << q_bits) catch null else null;
-        defer if (lut) |d| std.heap.page_allocator.free(d);
-        if (lut) |d| for (d, 0..) |*v, q| {
-            v.* = expQ(@intCast(q));
-        };
+        // `exp_lut` is precomputed at comptime so validation and lookups pay no @exp.
 
         var unigram: f64 = 0;
         var previous_hash: u64 = 0;
@@ -203,7 +214,7 @@ pub const Table = struct {
                         const packed_val = u32at(table.bi_entries, i * 4);
                         target = packed_val >> q_bits;
                         const q = packed_val & q_mask;
-                        direct = if (lut) |d| d[q] else expQ(q);
+                        direct = expQ(q);
                     }
                     if (target >= n or target == table.bos) return error.BadTrigramModel;
                     if (prev_target) |last| if (target <= last) return error.BadTrigramModel;
@@ -226,10 +237,8 @@ pub const Table = struct {
             if (w1 >= n or w2 >= n) return error.BadTrigramModel;
             const bo3: f64 = if (is_f32)
                 f32at(table.ctx_bo, ctx * 4)
-            else blk: {
-                const q_bo = u16at(table.ctx_bo, ctx * 2);
-                break :blk if (lut != null and q_bo < lut.?.len) lut.?[q_bo] else expQ(q_bo);
-            };
+            else
+                expQ(u16at(table.ctx_bo, ctx * 2));
             if (!std.math.isFinite(bo3) or bo3 <= 0 or bo3 > 1) return error.BadTrigramModel;
             const lo = table.ctxRowStart(ctx);
             const hi = table.ctxRowStart(ctx + 1);
@@ -247,7 +256,7 @@ pub const Table = struct {
                     const packed_val = u32at(table.tri_entries, i * 4);
                     w3 = packed_val >> q_bits;
                     const q = packed_val & q_mask;
-                    direct = if (lut) |d| d[q] else expQ(q);
+                    direct = expQ(q);
                 }
                 if (w3 >= n or w3 == table.bos) return error.BadTrigramModel;
                 if (prev_w3) |last| if (w3 <= last) return error.BadTrigramModel;

@@ -663,8 +663,11 @@ pub const Session = struct {
 
     // MARK: Host API
 
+    const arena_retain_limit: usize = 256 * 1024;
+    const arena_idle_limit: usize = 64 * 1024;
+
     pub fn rawPhonetic(self: *Session) ![]const u8 {
-        _ = self.result_arena.reset(.retain_capacity);
+        _ = self.result_arena.reset(.{ .retain_with_limit = arena_retain_limit });
         return self.composition.rawPhonetic(self.result_arena.allocator());
     }
 
@@ -673,7 +676,7 @@ pub const Session = struct {
     }
 
     pub fn view(self: *Session) !View {
-        _ = self.view_arena.reset(.retain_capacity);
+        _ = self.view_arena.reset(.{ .retain_with_limit = arena_retain_limit });
         const va = self.view_arena.allocator();
         const preedit = try self.previewText(va);
         const page_size = self.settings.page_size;
@@ -769,7 +772,7 @@ pub const Session = struct {
     }
 
     pub fn handle(self: *Session, event_: KeyEvent) !KeyResult {
-        _ = self.result_arena.reset(.retain_capacity);
+        _ = self.result_arena.reset(.{ .retain_with_limit = arena_retain_limit });
         self.settings = self.engine.settings;
         const mods = event_.mods;
         const other_mods = mods & (mod_command | mod_control | mod_option | mod_caps_lock) != 0;
@@ -904,7 +907,7 @@ pub const Session = struct {
 
     /// Commit what is shown (focus loss, client request).
     pub fn commit(self: *Session) !?[]const u8 {
-        _ = self.result_arena.reset(.retain_capacity);
+        _ = self.result_arena.reset(.{ .retain_with_limit = arena_retain_limit });
         self.settings = self.engine.settings;
         const text = try self.commitText(false);
         // Focus loss or a client reset (every adapter calls this then, with
@@ -1391,7 +1394,7 @@ pub const Session = struct {
         }
         // Switch arenas: `previous` stays readable in the old one.
         self.cur = ~self.cur;
-        _ = self.arenas[self.cur].reset(.retain_capacity);
+        _ = self.arenas[self.cur].reset(.{ .retain_with_limit = arena_retain_limit });
         const a = self.arena();
         const user_lex = self.engine.activeUserLexicon(settings);
         const live = try self.livePreview(a, user_lex);
@@ -1611,7 +1614,7 @@ pub const Session = struct {
         if (self.composition.isEmpty()) return null;
         const r = self.result_arena.allocator();
         const learnable = !raw and self.raw_tail.len == 0 and self.hasSelected() and !self.showingComplete();
-        var text: []const u8 = if (raw) try self.composition.rawPhonetic(r) else try self.previewText(r);
+        var text: []const u8 = if (raw) try self.composition.rawPhonetic(r) else try r.dupe(u8, try self.previewText(r));
         if (text.len == 0) {
             const a = self.arena();
             const parsed = try self.composition.parsed(a);
@@ -1654,7 +1657,8 @@ pub const Session = struct {
         self.clearRetypeBefore();
         self.retypes.clearRetainingCapacity();
         self.unpicked_top = null;
-        _ = self.pick_arena.reset(.retain_capacity);
+        _ = self.pick_arena.reset(.{ .retain_with_limit = arena_idle_limit });
+        for (&self.arenas) |*a| _ = a.reset(.{ .retain_with_limit = arena_idle_limit });
     }
 
     fn resetPicks(self: *Session) void {

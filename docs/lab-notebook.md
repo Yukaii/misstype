@@ -2840,3 +2840,50 @@ Examples (`typing_eval`, Before → Config B):
 | Config B (single `MSTL v1`, shipped) | 64.01 MB | **47.0 / 151.3 MB** | 112.4 / 216.6 MB | 10.48 / 16.52 s |
 
 Mapped clean file pages add only +1.4 MB to peak memory footprint (mixed off).
+
+## Compact English index, bounded session arenas, and startup cleanup (2026-12-13)
+
+Hypothesis: `EnglishLexicon` grows two `StringHashMapUnmanaged` tables inside
+an `ArenaAllocator` and stores 16-byte slices for 296k delete keys and 333k
+postings (84.9 MB in `misstype-index-memory`, dominating memory when mixed
+English is enabled); `Session` resets its alternating decode arenas with
+unbounded `.retain_capacity`, letting one long toneless run pin tens of MB
+indefinitely; `loadDecoder` still reads and copies `homophone.bin` (2.4 MB)
+even when `word_model.bin` replaces it; and `trigram_lm.Table` calls `@exp`
+on every quantized lookup. Fixing all four should cut peak memory footprint
+substantially and reduce per-key latency with zero behavior change.
+
+Changes:
+- `core-zig/src/english.zig`: sort-built flat CSR `EnglishLexicon` allocated
+  directly from `gpa` (`word_buf`, `word_off`, `word_score`, `word_by_lex`,
+  sorted 64-bit `del_hash`, `del_post_start`, 1-byte `del_pos`, `u32`
+  `postings` in exact file order; no stored delete-key string buffer and no
+  abandoned rehash slabs).
+- `core-zig/src/session.zig`: cap arena retention on reset (`retain_with_limit`
+  256 KB while active, 64 KB on `clear`, after duping committed preview text
+  into `result_arena`).
+- `core-zig/src/capi.zig`, `core-zig/src/dev.zig`: skip loading `homophone.bin`
+  when a word model replaces it (unless `MISSTYPE_HOMOPHONE_IN_SEARCH` is set).
+- `core-zig/src/trigram_lm.zig`: 2.5 KB L1-resident split lookup table
+  (`exp_hi[64] * exp_lo[256]`) for quantized direct/backoff probabilities.
+- `core-zig/src/dev.zig`, `tools/first_choice_eval.py`: add `--decode-batch`
+  so `first_choice_eval.py` loads the lexicon/model once per worker (73.4 -> 1.2 s).
+
+Measurements (ReleaseFast, Apple M3, `Resources/word_model.bin` 64.01 MB at
+weight 0.5, single-process `misstype-dev --session-batch` over 2,420 zh
+dev+holdout traces / 42,620 keys, and C ABI `replay` on `conformance.txt`):
+
+| Measure | Before (`4f50d97`) | After | Delta |
+|---|---:|---:|---:|
+| `EnglishLexicon` (`misstype-index-memory`) | 84.90 MB (106.1 ms) | **6.27 MB (57.6 ms)** | -92.6 % |
+| Load-only footprint / RSS (mixed off) | 24.40 / 89.54 MB | **21.99 / 87.11 MB** | -2.41 MB |
+| Batch zh peak footprint (mixed off / on) | 57.90 / 144.11 MB | **30.69 / 45.83 MB** | -47.0 / -68.2 % |
+| Batch zh max RSS (mixed off / on) | 124.67 / 224.74 MB | **97.03 / 127.37 MB** | -27.6 / -97.4 MB |
+| C ABI `replay` peak footprint / RSS (mixed on) | 61.60 / 126.89 MB | **28.98 / 94.32 MB** | -53.0 % |
+| Per-key p50 / p95 / max (mixed off, ms) | 0.148 / 1.346 / 7.910 | **0.143 / 1.337 / 5.369** | faster |
+| Per-key p50 / p95 / max (mixed on, ms) | 0.155 / 1.956 / 46.117 | **0.152 / 1.920 / 35.127** | faster |
+
+Verification: `zig build test` passes; `compare.sh` matches 1,344/1,344 exact
+candidates bit for bit; `first_choice_eval.py` (4,924 decodes) has 0.0 diff;
+`typing_eval.py --set all` (12,600 cases, with word model) reports 0 FEWER /
+0 MORE picks. Offline, no LLM.

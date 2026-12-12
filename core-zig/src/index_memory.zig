@@ -29,12 +29,9 @@ pub fn main(init: std.process.Init) !void {
         defer lex.destroy();
         const elapsed = start.durationTo(Io.Timestamp.now(init.io, .awake)).nanoseconds;
         const postings = lex.postings.len;
-        const posting_capacity = lex.postings.len;
-        var key_bytes: usize = 0;
-        var it = lex.delete_index.keyIterator();
-        while (it.next()) |key| key_bytes += key.len;
-        try out.print("{{\"mode\":\"english\",\"arena_bytes\":{d},\"build_ms\":{d:.4},\"words\":{d},\"delete_keys\":{d},\"postings\":{d},\"posting_capacity\":{d},\"key_bytes\":{d}}}\n", .{
-            lex.arena.queryCapacity(), @as(f64, @floatFromInt(elapsed)) / 1e6, lex.scores.count(), lex.delete_index.count(), postings, posting_capacity, key_bytes,
+        const bytes = lex.compactBytes();
+        try out.print("{{\"mode\":\"english\",\"arena_bytes\":{d},\"compact_bytes\":{d},\"build_ms\":{d:.4},\"words\":{d},\"delete_keys\":{d},\"postings\":{d},\"posting_capacity\":{d},\"word_bytes\":{d}}}\n", .{
+            bytes, bytes, @as(f64, @floatFromInt(elapsed)) / 1e6, lex.wordCount(), lex.deleteKeyCount(), postings, postings, lex.word_buf.len,
         });
     } else {
         const lex = try core.Lexicon.create(init.gpa, &.{ text, supplement, places }, tones);

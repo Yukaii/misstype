@@ -154,23 +154,47 @@ def decode(keys: str) -> tuple[list[str], float]:
     return [line.split("\t", 1)[0] for line in lines[1:] if line], ms
 
 
+def decode_chunk(keys_list: list[str]) -> list[tuple[list[str], float]]:
+    if not keys_list:
+        return []
+    out = subprocess.run(
+        [str(APP_BIN), "--decode-batch", "-"],
+        input="\n".join(keys_list) + "\n",
+        capture_output=True, text=True, check=True,
+    ).stdout
+    blocks = [b for b in out.split("\n\n") if b.strip()]
+    if len(blocks) != len(keys_list):
+        raise RuntimeError(f"decode-batch count mismatch: {len(blocks)} != {len(keys_list)}")
+    results = []
+    for block in blocks:
+        lines = block.splitlines()
+        ms = float(lines[0].rsplit("decode_ms=", 1)[1]) if lines and "decode_ms=" in lines[0] else 0.0
+        results.append(([line.split("\t", 1)[0] for line in lines[1:] if line], ms))
+    return results
+
+
 def evaluate(rows, reverse, jobs: int) -> list[dict]:
     work = [(group, text, reading, toned) for group, text, reading in rows for toned in (True, False)]
-
-    def one(item):
-        group, text, reading, toned = item
-        candidates, ms = decode(keys_for(reading, toned))
+    all_keys = [keys_for(reading, toned) for _, _, reading, toned in work]
+    workers = max(1, min(jobs, len(work)))
+    chunks = [all_keys[i::workers] for i in range(workers)]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        chunk_outs = list(pool.map(decode_chunk, chunks))
+    decoded: list[tuple[list[str], float]] = [([], 0.0)] * len(work)
+    for w, out in enumerate(chunk_outs):
+        for j, res in enumerate(out):
+            decoded[w + j * workers] = res
+    results = []
+    for (group, text, reading, toned), (candidates, ms) in zip(work, decoded):
         top = candidates[0] if candidates else ""
         spans = words_of(text, reverse)
         same = len(top) == len(text)
         words_ok = sum(1 for s, e in spans if same and top[s:e] == text[s:e])
-        return {"group": group, "mode": "toned" if toned else "toneless", "text": text,
-                "reading": reading, "top": top, "words": len(spans), "words_ok": words_ok,
-                "cer": cer(text, top), "rank": candidates.index(text) + 1 if text in candidates else 0,
-                "n_cands": len(candidates), "ms": ms}
-
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        return list(pool.map(one, work))
+        results.append({"group": group, "mode": "toned" if toned else "toneless", "text": text,
+                        "reading": reading, "top": top, "words": len(spans), "words_ok": words_ok,
+                        "cer": cer(text, top), "rank": candidates.index(text) + 1 if text in candidates else 0,
+                        "n_cands": len(candidates), "ms": ms})
+    return results
 
 
 def summarize(results: list[dict]) -> dict:

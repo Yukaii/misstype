@@ -168,14 +168,8 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     if (std.c.getenv("MISSTYPE_WORD_PENALTY")) |value| {
         decoder.word_penalty = std.fmt.parseFloat(f64, std.mem.span(value)) catch 0.5;
     }
-    // Optional homophone word-bigram table; absent or malformed = decode as before.
-    const homophone_path = try joinPath(dir, "homophone.bin");
-    defer gpa.free(homophone_path);
-    if (storage.readBytes(io(), gpa, homophone_path)) |bytes| {
-        defer gpa.free(bytes);
-        decoder.setHomophoneTable(bytes) catch {};
-    }
-    // The model replaces the homophone rerank. Absent or malformed = decode as before.
+    // The word model replaces the homophone rerank; skip loading homophone.bin
+    // (2.4 MB heap) when a usable word model is installed.
     if (model_table) |table| {
         const bytes = model.?;
         model = null; // the decoder owns it now, even if adopting fails
@@ -186,6 +180,14 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
         if (adopted) |_| {
             decoder.word_model_weight = default_word_model_weight;
         } else |_| {}
+    }
+    if (decoder.word_model == null) {
+        const homophone_path = try joinPath(dir, "homophone.bin");
+        defer gpa.free(homophone_path);
+        if (storage.readBytes(io(), gpa, homophone_path)) |bytes| {
+            defer gpa.free(bytes);
+            decoder.setHomophoneTable(bytes) catch {};
+        }
     }
     return decoder;
 }
