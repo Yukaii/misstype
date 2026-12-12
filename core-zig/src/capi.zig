@@ -179,6 +179,7 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
         };
         if (adopted) |_| {
             decoder.word_model_weight = default_word_model_weight;
+            if (table.trigramTable() != null) decoder.rerank_eos_weight = default_rerank_eos_weight;
         } else |_| {}
     }
     if (decoder.word_model == null) {
@@ -868,6 +869,9 @@ const max_word_model_bytes = 96 * 1024 * 1024;
 /// The weight `word_model.bin` in a resource directory is loaded at
 /// (best on cv-legacy and typing_eval, 2026-11-21).
 const default_word_model_weight = 0.5;
+/// Right-boundary `ln P(</s> | w_{k-1}, w_k)` weight for trigram rerank
+/// (score-preserving within a run so mixed English stays invariant).
+const default_rerank_eos_weight = 0.35;
 
 /// An `MSLM` or `MSTL` model within the size limit, parsed (one validation pass).
 fn acceptableWordModel(model: []const u8) ?core.word_model.Table {

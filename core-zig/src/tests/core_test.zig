@@ -2107,3 +2107,93 @@ test "trigram rerank never promotes a repaired candidate above a cleaner top-1" 
     try t.expectEqualStrings("我去大", cands[0].text);
     try t.expectEqual(@as(i32, 0), cands[0].repairs);
 }
+
+test "OOV words keep lexicon score instead of inheriting <unk> mass" {
+    const trigram = @import("../trigram_lm.zig");
+    // In-vocab 常 has score -5 and small LM prob; rare OOV 㕞 has score -15.
+    // Even if <unk> carries large aggregate mass, 㕞 must not overtake 常.
+    const rows = h.tsv(
+        \\ㄔㄤˊ|常|-5
+        \\ㄔㄤˊ|㕞|-15
+    );
+    const vocab = &[_][]const u8{ "<s>", "</s>", "<unk>", "常" };
+    const bigrams = &[_]trigram.TestBigram{
+        .{ .h = "<s>", .w = "常", .direct = 0.01 },
+    };
+    const model = try trigram.buildTestFixture(t.allocator, vocab, bigrams, &.{}, false);
+    defer t.allocator.free(model);
+
+    const d = try Dec.init(rows);
+    defer d.deinit();
+    try d.lex.setWordModel(model);
+    d.lex.word_model_weight = 0.8;
+    const cands = try d.decodeSegs(try d.comp("t;6"), .{});
+    try t.expectEqualStrings("常", cands[0].text);
+    // OOV entry retains its exact lexicon score (-15 - word_penalty).
+    for (cands) |c| {
+        if (std.mem.eql(u8, c.text, "㕞")) {
+            try t.expectApproxEqAbs(@as(f64, -15.0), c.score, 1e-9);
+        }
+    }
+}
+
+test "toned clean single-syllable cap admits homophones past rank 4 with a word model" {
+    const trigram = @import("../trigram_lm.zig");
+    const rows = h.tsv(
+        \\ㄏㄣˇ|很|-4
+        \\ㄐㄧˊ|及|-5
+        \\ㄐㄧˊ|即|-5.1
+        \\ㄐㄧˊ|集|-5.2
+        \\ㄐㄧˊ|級|-5.3
+        \\ㄐㄧˊ|極|-5.4
+        \\ㄐㄧˊ|吉|-5.5
+        \\ㄐㄧˊ|急|-5.6
+    );
+    const vocab = &[_][]const u8{ "<s>", "</s>", "<unk>", "很", "及", "即", "集", "級", "極", "吉", "急" };
+    const bigrams = &[_]trigram.TestBigram{
+        .{ .h = "很", .w = "急", .direct = 0.9 },
+    };
+    const model = try trigram.buildTestFixture(t.allocator, vocab, bigrams, &.{}, false);
+    defer t.allocator.free(model);
+
+    const d = try Dec.init(rows);
+    defer d.deinit();
+    try d.lex.setWordModel(model);
+    d.lex.word_model_weight = 0.5;
+    const cands = try d.decodeSegs(try d.comp("cp3ru6"), .{});
+    try t.expectEqualStrings("很急", cands[0].text);
+}
+
+test "right-boundary <latin> rerank flips before Latin without lowering the run top score" {
+    const trigram = @import("../trigram_lm.zig");
+    const rows = h.tsv(
+        \\ㄓㄜˋ|這|-4
+        \\ㄊㄞˋ|太|-4.5
+        \\ㄊㄞˊ|台|-5.0
+    );
+    const vocab = &[_][]const u8{ "<s>", "</s>", "<unk>", "<latin>", "這", "太", "台" };
+    const bigrams = &[_]trigram.TestBigram{
+        .{ .h = "這", .w = "太", .direct = 0.35 },
+        .{ .h = "這", .w = "台", .direct = 0.25 },
+        .{ .h = "台", .w = "<latin>", .direct = 0.8 },
+        .{ .h = "太", .w = "<latin>", .direct = 0.01 },
+    };
+    const trigrams = &[_]trigram.TestTrigram{
+        .{ .w1 = "這", .w2 = "台", .w3 = "<latin>", .direct = 0.9 },
+    };
+    const model = try trigram.buildTestFixture(t.allocator, vocab, bigrams, trigrams, false);
+    defer t.allocator.free(model);
+
+    const d = try Dec.init(rows);
+    defer d.deinit();
+    try d.lex.setWordModel(model);
+    d.lex.word_model_weight = 0.5;
+    // Without Latin right boundary, toneless ㄓㄜ ㄊㄞ prefers 這太.
+    const plain = try d.decodeSegs(try d.comp("5kw9"), .{});
+    try t.expectEqualStrings("這太", plain[0].text);
+    // Immediately before Latin ("Mac"), right-boundary <latin> flips to 這台
+    // while keeping the run's top score identical to the un-penalized run.
+    const before_latin = try d.decodeSegs(try d.comp("5kw9"), .{ .after = .latin });
+    try t.expectEqualStrings("這台", before_latin[0].text);
+    try t.expectApproxEqAbs(plain[0].score, before_latin[0].score, 1e-12);
+}

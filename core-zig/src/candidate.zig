@@ -40,8 +40,12 @@ pub const Span = struct {
     /// syllable range) are homophones. `no_node` for raw readings and spans
     /// rebuilt outside the decoder.
     node: u32 = no_node,
+    /// Word-model target ID resolved during lattice decoding (`no_lm` when
+    /// unset or raw), so trigram rerank avoids re-hashing every word.
+    lm: u32 = no_lm,
 
     pub const no_node: u32 = std.math.maxInt(u32);
+    pub const no_lm: u32 = std.math.maxInt(u32);
 };
 
 /// Original raw-key ranges reinterpreted as English by the mixed pass.

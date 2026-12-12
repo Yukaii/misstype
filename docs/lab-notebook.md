@@ -2887,3 +2887,79 @@ Verification: `zig build test` passes; `compare.sh` matches 1,344/1,344 exact
 candidates bit for bit; `first_choice_eval.py` (4,924 decodes) has 0.0 diff;
 `typing_eval.py --set all` (12,600 cases, with word model) reports 0 FEWER /
 0 MORE picks. Offline, no LLM.
+
+## Decoder recall, OOV `<unk>` fix, and score-preserving right-boundary reranking (2026-12-13)
+
+Hypotheses tested on the existing `Resources/word_model.bin` (64.01 MB `MSTL v1`,
+`w = 0.5`) before touching the corpus or lexicon:
+1. **OOV `<unk>` probability inversion**: in `word_model.bin`, `p_low(<unk>)`
+   carries the aggregate share of all OOV tokens (`ln P = -4.18`, higher than
+   common characters like `的` at `-6.17`), boosting rare Extension-A OOV chars
+   above in-vocabulary homophones. Keeping `entry.score` for OOV words
+   (`target_id == unk_id`) fixes this and tightens the beam ceiling for OOV
+   entries.
+2. **Toned single-character recall starvation**: `decode_entries_per_node = 4`
+   gives toneless syllables ~16 single-char candidates across ~4 tone variants,
+   but toned syllables only 4. On `cv-legacy | toned`, 86/93 out-of-top-N
+   misses were single characters ranked > 4 (e.g. `急` rank 7 under `ㄐㄧˊ`).
+   Raising the cap to 12 only for clean toned single syllables (`tone != null`
+   and `option.correction == 0`) when a word model is active should recover
+   single-char recall with negligible latency cost.
+3. **Score-preserving right-boundary rerank (`<latin>`, punctuation, `</s>`)**:
+   previously `rerank_eos_weight > 0` broke `mixed:no-switch` because adding
+   negative `ln P(</s> | ...)` lowered multi-segment mixed runs relative to
+   pure-Zhuyin splits, and runs before Latin (`這台Mac很好用`) never scored
+   `P(<latin> | w_{k-1}, w_k)`. Adding `after = .latin | .punct` right-boundary
+   scoring and `rerank_eos_weight = 0.35`, then lifting eligible candidates in
+   each run by `best_before_right - best_eligible`, preserves exact relative
+   reranking within the run while keeping its top score invariant against
+   competing mixed-English splits.
+4. **Cached `Span.lm` in trigram rerank**: storing each decoded word's resolved
+   LM ID on `Span` avoids re-hashing and binary-searching the 141k-word table
+   in `rerankTrigrams`.
+
+Also tested and **rejected**:
+- **Lattice trigram search**: integrating trigram lookups into `decodeOptions`
+  scored 0.2 pp lower on `cv-legacy | toned` (84.0 vs 84.2 at `w = 0.5`) and
+  slowed toneless p95 by +0.7 ms (`2.64 -> 3.30 ms`). Kept post-hoc top-16
+  trigram reranking.
+- **Unlisted heterophone empirical rescoring from `BPMFMappings.txt`**:
+  raising unlisted heterophones (`得 ㄉㄜ˙`, `長 ㄓㄤˇ`, etc.) from
+  `HETEROPHONE_FLOOR` regressed `cv-legacy` by -0.1 to -0.3 pp and did not fix
+  `他跑得很快` (which segments as 3-word `他|跑得|很快` vs 4-word `他|跑|的|很快`;
+  the regression came from `(跑, 的, 很快)` in the 2012 web-novel corpus).
+  Reverted.
+
+Changes: `core-zig/src/candidate.zig` (`Span.lm`), `core-zig/src/word_model.zig`
+(`Table.unknownId`), `core-zig/src/lexicon.zig` (OOV `<unk>` fallback,
+`decode_clean_single_cap = 12` for clean toned single syllables with a word
+model, `DecodeOptions.after`, score-preserving right-boundary rerank, cached
+`Span.lm`), `core-zig/src/capi.zig` & `core-zig/src/dev.zig`
+(`default_rerank_eos_weight = 0.35` when a trigram word model loads), and unit
+tests in `core-zig/src/tests/core_test.zig`.
+
+Measurements (ReleaseFast, Apple M3, unchanged 64.01 MB `word_model.bin` at
+`w = 0.5`, `eos = 0.35`):
+
+| Metric | Baseline (`4f50d97`, `w=0.5, eos=0`) | Step 2 (`w=0.5, eos=0.35`) | Delta |
+|---|---:|---:|---:|
+| `cv-legacy` toned (sent / word / @N) | 84.2 / 95.3 / 95.3 % | **85.7 / 95.8 / 97.5 %** | +1.5 / +0.5 / +2.2 pp |
+| `cv-legacy` toneless (sent / word / @N) | 67.7 / 87.8 / 89.8 % | **68.3 / 88.1 / 90.2 %** | +0.6 / +0.3 / +0.4 pp |
+| `corpus:dev` toned / toneless | 96.9 / 88.9 % | **96.9 / 89.8 %** | +0.0 / +0.9 pp |
+| `corpus:holdout` toned / toneless | 92.8 / 85.2 % | **93.2 / 85.2 %** | +0.4 / +0.0 pp |
+| `typing_eval` `zh \| dev` exact / picks | 83.6 % / 1.35 | **84.0 % / 1.30** | +0.4 pp / -0.05 |
+| `typing_eval` `zh \| holdout` exact / picks | 81.1 % / 1.96 | **81.2 % / 1.94** | +0.1 pp / -0.02 |
+| `typing_eval` `zh \| clean` / `clean-toneless` | 94.8 / 86.8 % | **95.0 / 87.2 %** | +0.2 / +0.4 pp |
+| `typing_eval` `ALL \| mixed-dev` exact / picks | 60.8 % / 0.91 | **62.7 % / 0.68** | +1.9 pp / -0.23 |
+| `typing_eval` `ALL \| mixed-holdout` exact / picks | 55.7 % / 1.47 | **57.0 % / 1.32** | +1.3 pp / -0.15 |
+| `typing_eval` `mixed:no-switch` dev / ho | 73.8 / 69.9 % | **75.4 / 70.9 %** | +1.6 / +1.0 pp |
+| `typing_eval` `mixed:shift-first` dev / ho | 83.2 / 77.8 % | **86.3 / 79.4 %** | +3.1 / +1.6 pp |
+| `typing_eval` picks delta (12,600 cases) | — | **130 FEWER / 35 MORE** | +95 net |
+| `bench_zh` p50 / p95 / p99 / max (mixed off, ms) | 0.148 / 1.346 / 2.394 / 7.910 | **0.150 / 1.365 / 2.340 / 5.434** | p99/max faster |
+| `bench_zh` p50 / p95 / p99 / max (mixed on, ms) | 0.155 / 1.956 / 5.172 / 46.117 | **0.158 / 1.901 / 5.032 / 35.084** | faster |
+| `bench_zh` peak footprint (mixed off / on) | 57.90 / 144.11 MB | **30.84 / 50.59 MB** | -46.7 / -64.9 % |
+
+Verification: `zig build test` (333/333 pass); `compare.sh` (1,344/1,344),
+`parity.sh` (43,863/43,863), and `replay.sh` (48,081/48,081) match goldens bit
+for bit (`clean_single_cap` and `rerankTrigrams` activate only with a word
+model). Offline, no LLM.

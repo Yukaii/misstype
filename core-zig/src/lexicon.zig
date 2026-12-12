@@ -108,6 +108,10 @@ pub const WordOption = struct { text: []const u8, score: f64 };
 pub const beam_width = 16;
 /// Decode-time entries per node for multi-syllable input.
 const decode_entries_per_node = 4;
+/// Decode-time entries per node for clean toned single syllables when a word
+/// model is active (toneless already fans across ~4 tone variants x 4 = ~16;
+/// toned has 1 reading, so 4 starved single-char homophone recall).
+const decode_clean_single_cap = 12;
 const max_word_syllables = 8;
 const max_states = 32;
 /// Longest symbol-only run that can form one syllable.
@@ -187,9 +191,10 @@ pub const Lexicon = struct {
     rerank_model: ?trigram_lm.Table = null,
     rerank_model_owned: ?[]u8 = null,
     rerank_model_mapped: ?storage.Mapped = null,
-    /// Weight of the optional `ln P(</s> | w_{k-1}, w_k)` term in trigram
-    /// reranking. Defaults to 0: a Chinese run before English is not a
-    /// sentence end, and enabling EOS breaks mixed Chinese/English sessions.
+    /// Weight of the `ln P(</s> | w_{k-1}, w_k)` right-boundary term in
+    /// trigram reranking (`0` in unit tests; `capi`/`dev` set `0.35` when a
+    /// word model loads). Score-preserving lift keeps the top run score
+    /// invariant so mixed Chinese/English splitting is unaffected.
     rerank_eos_weight: f64 = 0,
     /// Multiplies learned-word and learned-context bonuses (not pins).
     /// 1 = as tuned without a word model.
@@ -1271,22 +1276,20 @@ pub const Lexicon = struct {
         word: []const u8,
     };
 
+    /// Right boundary immediately following a Zhuyin run (`DecodeOptions.after`).
+    pub const After = enum {
+        none,
+        latin,
+        punct,
+    };
+
     pub const DecodeOptions = struct {
         fuzzy: bool = true,
         tone_tolerance: bool = true,
         user_lexicon: ?*const UserLexicon = null,
         locked: ?*const UserLexicon = null,
-        /// What precedes the first run: the session's last committed word
-        /// (`.word`), English or digits (`.latin`), or nothing (`.start`).
-        /// Later runs of a mixed span get `.latin` after an English word or
-        /// number in the same clause and `.start` after punctuation. Only a
-        /// word model reads it: its first word is scored after this
-        /// instead of after sentence start.
         before: Before = .start,
-        /// Run the recovery lane (`recover`): typo readings one pick away
-        /// in the candidate list. Off where scores are compared across
-        /// hypotheses (the English pass), since the lane's are placed, not
-        /// earned.
+        after: After = .none,
         recover: bool = true,
     };
 
@@ -1366,7 +1369,7 @@ pub const Lexicon = struct {
         if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
             try self.recover(arena, &merger, tone_tolerance);
         const out = merger.finish();
-        self.rerankTrigrams(out, opts.before);
+        self.rerankTrigrams(out, opts.before, opts.after);
         return out;
     }
 
@@ -1607,14 +1610,18 @@ pub const Lexicon = struct {
         var seps: std.ArrayList([]const u8) = .empty;
         var latin_before: std.ArrayList(bool) = .empty;
         try latin_before.append(arena, false);
+        var latin_after: std.ArrayList(After) = .empty;
         for (segments) |segment| switch (segment) {
             .syllable => |s| try runs.items[runs.items.len - 1].append(arena, s),
             .punct, .latin => |mark| {
+                const is_latin_word = segment == .latin and latinWord(mark);
+                try latin_after.append(arena, if (is_latin_word) .latin else if (segment == .punct) .punct else .none);
                 try runs.append(arena, .empty);
                 try seps.append(arena, mark);
-                try latin_before.append(arena, segment == .latin and latinWord(mark));
+                try latin_before.append(arena, is_latin_word);
             },
         };
+        try latin_after.append(arena, .none);
         const run_tops = try arena.alloc([]const Candidate, runs.items.len);
         var non_empty_runs: usize = 0;
         var single_syllable_run = false;
@@ -1622,6 +1629,7 @@ pub const Lexicon = struct {
             const trailing = index == runs.items.len - 1;
             var run_opts = opts;
             run_opts.before = if (index == 0) opts.before else if (latin_before.items[index]) .latin else .start;
+            run_opts.after = if (trailing) opts.after else latin_after.items[index];
             var pins: ?UserLexicon = null;
             if (opts.locked) |locked| pins = try locked.pinsForRun(index);
             defer if (pins) |*p| p.deinit();
@@ -1676,6 +1684,8 @@ pub const Lexicon = struct {
                 try alignment.append(arena, .{
                     .syllables = .{ .start = span.syllables.start + syl_base, .end = span.syllables.end + syl_base },
                     .chars = .{ .start = span.chars.start + char_base, .end = span.chars.end + char_base },
+                    .node = span.node,
+                    .lm = span.lm,
                 });
             }
             const consumed: u32 = if (pick.alignment.len > 0) pick.alignment[pick.alignment.len - 1].syllables.end else 0;
@@ -1715,7 +1725,7 @@ pub const Lexicon = struct {
     /// Top candidates for syllables, best first.
     pub fn decode(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, opts: DecodeOptions) ![]Candidate {
         const out = try self.decodeRaw(arena, syllables, opts);
-        self.rerankTrigrams(out, opts.before);
+        self.rerankTrigrams(out, opts.before, opts.after);
         return out;
     }
 
@@ -1934,6 +1944,7 @@ pub const Lexicon = struct {
         var previous_words: [beam_width][]const u8 = undefined;
         // Word model: histories resolved once per span start, targets once per entry.
         const model: ?word_model.Table = if (self.word_model != null and self.word_model_weight > 0) self.word_model.? else null;
+        const unk_id: u32 = if (model) |m| m.unknownId() else Entry.no_lm_id;
         var model_history: [beam_width]u32 = undefined;
         // Models built with a `<latin>` symbol (tools/word_lm.py) start a run
         // that follows English or digits there; older models keep sentence
@@ -1962,9 +1973,9 @@ pub const Lexicon = struct {
             const raw_history: u32 = if (model) |m| m.history(raw) else 0;
             for (prefixes[0..prefix_count], paths[start].stable[0..prefix_count]) |prefix, prefix_stable| {
                 if (single) {
-                    try addUnbounded(arena, &single_items, &single_index, try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node));
+                    try addUnbounded(arena, &single_items, &single_index, try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node, Span.no_lm));
                 } else if (paths[start + 1].admits(prefix.score - 100)) {
-                    var raw_candidate = try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node);
+                    var raw_candidate = try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node, Span.no_lm);
                     raw_candidate.lm_history = raw_history;
                     paths[start + 1].add(raw_candidate, prefix_stable and raw_stable);
                 }
@@ -2014,7 +2025,12 @@ pub const Lexicon = struct {
                         const entry_len = entries.len();
                         // An inner trie node (a word's leading syllables) holds no words.
                         if (entry_len == 0) continue;
-                        const cap: usize = if (syllables.len == 1) entry_len else decode_entries_per_node;
+                        const cap: usize = if (syllables.len == 1)
+                            entry_len
+                        else if (model != null and end == start and option.correction == 0 and syllables[start].tone != null)
+                            decode_clean_single_cap
+                        else
+                            decode_entries_per_node;
                         span_key.clearRetainingCapacity();
                         for (grown.readings[0..grown.depth]) |id| {
                             const s = span_key.items.len;
@@ -2080,24 +2096,37 @@ pub const Lexicon = struct {
                                 const boost = self.learned_scale * (learned + contextual) + pin_term + settled_hits * user_lexicon.pin_bonus;
                                 var language_score = entry.score;
                                 if (model) |m| {
-                                    // log P <= 0, so the model can only lower this entry's score below
-                                    // (1 - weight) * score: skip the lookup when even that misses the beam.
-                                    const ceiling = (1 - self.word_model_weight) * entry.score + 1e-9;
+                                    // OOV words (<unk>) keep their lexicon score instead of inheriting
+                                    // the aggregate <unk> class probability. For in-vocab words, log P <= 0
+                                    // bounds language_score above by max(entry.score, (1 - w) * entry.score).
+                                    const ceiling = (if (entry.lm == unk_id)
+                                        entry.score
+                                    else
+                                        @max(entry.score, (1 - self.word_model_weight) * entry.score)) + 1e-9;
                                     if (!single and !self.homophoneInSearch() and
                                         !paths[end + 1].admits(prefix.score + ceiling - state.penalty - option.cost + boost - self.word_penalty)) continue;
                                     if (target_id == null) target_id = if (entry.lm != Entry.no_lm_id) entry.lm else m.target(entry.text);
-                                    const log_p = if (boundary != null and start == 0)
-                                        @log(m.conditional(model_history[index], target_id.?) + boundary.? * m.conditional(start_history, target_id.?))
-                                    else if (self.word_model_cache) |cache| cache.logConditional(m, model_history[index], target_id.?) else @log(m.conditional(model_history[index], target_id.?));
-                                    language_score = entry.score + self.word_model_weight * (log_p - entry.score);
+                                    if (target_id.? == unk_id) {
+                                        language_score = entry.score;
+                                    } else {
+                                        const log_p = if (boundary != null and start == 0)
+                                            @log(m.conditional(model_history[index], target_id.?) + boundary.? * m.conditional(start_history, target_id.?))
+                                        else if (self.word_model_cache) |cache|
+                                            cache.logConditional(m, model_history[index], target_id.?)
+                                        else
+                                            @log(m.conditional(model_history[index], target_id.?));
+                                        language_score = entry.score + self.word_model_weight * (log_p - entry.score);
+                                    }
                                 }
                                 if (self.homophoneInSearch() and previous_words[index].len > 0)
                                     language_score += self.homophone_in_search * self.homophone.?.bonus(previous_words[index], entry.text);
                                 const score = prefix.score + language_score - state.penalty - option.cost + boost - self.word_penalty;
                                 if (!single and !paths[end + 1].admits(score)) continue;
-                                var grown_candidate = try extend(arena, prefix, entry.text, score, prefix.repairs + state.repairs + option.correction, prefix.unresolved, start, end + 1, child_node);
+                                var grown_candidate = try extend(arena, prefix, entry.text, score, prefix.repairs + state.repairs + option.correction, prefix.unresolved, start, end + 1, child_node, target_id orelse Span.no_lm);
                                 grown_candidate.learned = prefix.learned + learned;
-                                if (model) |m| grown_candidate.lm_history = if (entry.text.len == 0) m.history("") else target_id.?;
+                                if (model) |m| {
+                                    grown_candidate.lm_history = if (entry.text.len == 0) m.history("") else target_id.?;
+                                }
                                 if (single) {
                                     try addUnbounded(arena, &single_items, &single_index, grown_candidate);
                                 } else {
@@ -2146,14 +2175,16 @@ pub const Lexicon = struct {
     /// term, default 0). Keeps the recovery-lane invariant: a candidate with
     /// more repairs than the current top-1 (or flagged `recovered`) never
     /// moves above top-1.
-    fn rerankTrigrams(self: *const Lexicon, out: []Candidate, before: Before) void {
+    fn rerankTrigrams(self: *const Lexicon, out: []Candidate, before: Before, after: After) void {
         if (out.len < 2 or self.word_model == null or self.word_model_weight <= 0) return;
         const lat = self.word_model.?;
         const same_bigram = self.rerank_model == null;
         const tri = self.rerank_model orelse (lat.trigramTable() orelse return);
         const w = self.word_model_weight;
         const w_eos = self.rerank_eos_weight;
-        if (same_bigram and w_eos == 0 and out[0].syllables.len <= 1) return;
+        const want_after_latin = after == .latin and tri.knows("<latin>");
+        const want_after_punct = after == .punct;
+        if (same_bigram and w_eos == 0 and !want_after_latin and !want_after_punct and out[0].syllables.len <= 1) return;
 
         const lat_first_h: ?u32 = switch (before) {
             .start => null,
@@ -2173,6 +2204,8 @@ pub const Lexicon = struct {
         };
         const tri_bos: u32 = @intCast(tri.bos);
         const tri_eos: u32 = @intCast(tri.eos);
+        const tri_latin: u32 = if (want_after_latin) tri.targetId("<latin>") else 0;
+        const lat_unk: u32 = lat.unknownId();
         const triBi = struct {
             fn f(t: trigram_lm.Table, l: word_model.Table, h: u32, target: u32) f64 {
                 return if (t.m_bi > 0) t.biConditional(h, target) else l.conditional(h, target);
@@ -2190,8 +2223,10 @@ pub const Lexicon = struct {
 
         const top_rep = out[0].repairs;
         var best_eligible: f64 = -std.math.inf(f64);
+        var best_before_right: f64 = -std.math.inf(f64);
         var min_eligible: f64 = std.math.inf(f64);
         var any_eligible = false;
+        var any_right = false;
         var max_guarded: f64 = -std.math.inf(f64);
         var any_guarded = false;
         var max_tail: f64 = -std.math.inf(f64);
@@ -2211,7 +2246,8 @@ pub const Lexicon = struct {
             }
             any_eligible = true;
             const spans = c.alignment;
-            if (spans.len > 0 and !(same_bigram and w_eos == 0 and spans.len == 1)) {
+            var base_score = c.score;
+            if (spans.len > 0 and !(same_bigram and w_eos == 0 and !want_after_latin and !want_after_punct and spans.len == 1)) {
                 var lat_h: u32 = lat_first_h orelse lat_start_h;
                 var tri_prev2: u32 = tri_first_h orelse tri_bos;
                 var tri_prev1: u32 = tri_bos;
@@ -2223,8 +2259,8 @@ pub const Lexicon = struct {
                 var cur_u16: u32 = 0;
                 var cur_byte: usize = 0;
                 for (spans, 0..) |span, wi| {
-                    const word_text = utf16SpanSlice(c.text, span.chars.start, span.chars.end, &cur_u16, &cur_byte);
                     if (span.node == Span.no_node) {
+                        const word_text = utf16SpanSlice(c.text, span.chars.start, span.chars.end, &cur_u16, &cur_byte);
                         // Raw unresolved syllable: lattice added -100 (no word-LM term)
                         // and advanced history to the raw text.
                         lat_h = lat.history(word_text);
@@ -2238,7 +2274,20 @@ pub const Lexicon = struct {
                         }
                         continue;
                     }
-                    const lat_wid = lat.target(word_text);
+                    const lat_wid = if (span.lm != Span.no_lm) span.lm else lat.target(utf16SpanSlice(c.text, span.chars.start, span.chars.end, &cur_u16, &cur_byte));
+                    const tri_wid = if (same_bigram) lat_wid else tri.targetId(utf16SpanSlice(c.text, span.chars.start, span.chars.end, &cur_u16, &cur_byte));
+                    const empty_word = span.chars.isEmpty();
+                    if (lat_wid == lat_unk) {
+                        lat_h = if (empty_word) lat_start_h else lat_wid;
+                        if (wi == 0) {
+                            tri_prev1 = tri_wid;
+                            use_mix_second = false;
+                        } else {
+                            tri_prev2 = tri_prev1;
+                            tri_prev1 = tri_wid;
+                        }
+                        continue;
+                    }
                     const lat_lp = if (wi == 0 and lat_boundary != null)
                         @log(lat.conditional(lat_first_h.?, lat_wid) + lat_boundary.? * lat.conditional(lat_start_h, lat_wid))
                     else if (self.word_model_cache) |cache|
@@ -2246,9 +2295,8 @@ pub const Lexicon = struct {
                     else
                         @log(lat.conditional(lat_h, lat_wid));
                     s_lat += lat_lp;
-                    lat_h = if (word_text.len == 0) lat_start_h else lat_wid;
+                    lat_h = if (empty_word) lat_start_h else lat_wid;
 
-                    const tri_wid = if (same_bigram) lat_wid else tri.targetId(word_text);
                     const tri_lp = if (wi == 0) blk: {
                         if (tri_boundary) |b_tri| {
                             p0_same = triBi(tri, lat, tri_first_h.?, tri_wid);
@@ -2274,16 +2322,40 @@ pub const Lexicon = struct {
                     };
                     s_tri += tri_lp;
                 }
-                var extra_eos: f64 = 0;
-                if (w_eos != 0) {
-                    extra_eos = w_eos * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
+                base_score += w * (s_tri - s_lat);
+                var extra_right: f64 = 0;
+                if (want_after_latin) {
+                    extra_right = w * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_latin));
+                    any_right = true;
+                } else if (want_after_punct) {
+                    extra_right = w * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
+                    any_right = true;
+                } else if (w_eos != 0) {
+                    extra_right = w_eos * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
+                    any_right = true;
                 }
-                c.score += w * (s_tri - s_lat) + extra_eos;
+                c.score = base_score + extra_right;
             }
+            if (base_score > best_before_right) best_before_right = base_score;
             if (c.score > best_eligible) best_eligible = c.score;
             if (c.score < min_eligible) min_eligible = c.score;
         }
         if (!any_eligible) return;
+
+        // Right-boundary terms (<latin>, </s>) rerank candidates within this
+        // run without lowering the run's top score against competing mixed-
+        // English segmentations (which pay no extra boundary term).
+        if (any_right) {
+            const lift = best_before_right - best_eligible;
+            if (lift != 0) {
+                for (out[0..@min(out.len, beam_width)]) |*c| {
+                    if (c.repairs > top_rep or c.recovered) continue;
+                    c.score += lift;
+                }
+                best_eligible += lift;
+                min_eligible += lift;
+            }
+        }
 
         // Preserve recovery-lane / repair-guard invariant: guarded candidates
         // stay below the winning eligible candidate in their original order.
@@ -2422,7 +2494,7 @@ pub const Lexicon = struct {
         return total;
     }
 
-    fn extend(arena: Allocator, prefix: Candidate, word: []const u8, score: f64, repairs_: i32, unresolved: i32, syllable_start: usize, syllable_end: usize, node: u32) !Candidate {
+    fn extend(arena: Allocator, prefix: Candidate, word: []const u8, score: f64, repairs_: i32, unresolved: i32, syllable_start: usize, syllable_end: usize, node: u32, lm: u32) !Candidate {
         const word_units = unicode.utf16Len(word);
         const alignment = try arena.alloc(Span, prefix.alignment.len + 1);
         @memcpy(alignment[0..prefix.alignment.len], prefix.alignment);
@@ -2430,6 +2502,7 @@ pub const Lexicon = struct {
             .syllables = Range.of(syllable_start, syllable_end),
             .chars = .{ .start = prefix.utf16_len, .end = prefix.utf16_len + word_units },
             .node = node,
+            .lm = lm,
         };
         return .{
             .text = try std.mem.concat(arena, u8, &.{ prefix.text, word }),

@@ -142,6 +142,9 @@ const Cli = struct {
             const weight = if (std.c.getenv("MISSTYPE_WORD_LM_WEIGHT")) |w| try std.fmt.parseFloat(f64, std.mem.span(w)) else 0;
             if (!std.math.isFinite(weight) or weight < 0 or weight > 1) return error.BadWordModelWeight;
             lexicon.word_model_weight = weight;
+            if (weight > 0 and lexicon.word_model != null and lexicon.word_model.?.trigramTable() != null) {
+                lexicon.rerank_eos_weight = 0.35;
+            }
         }
         if (std.c.getenv("MISSTYPE_RERANK_LM")) |path| {
             if (core.storage.mapBytes(self.io, std.mem.span(path))) |mapped| {

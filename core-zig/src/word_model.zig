@@ -83,6 +83,13 @@ pub const Table = union(enum) {
             .trigram => |table| table.knows(word),
         };
     }
+    pub fn unknownId(self: Table) u32 {
+        return switch (self) {
+            .full => |table| table.targetId("<unk>"),
+            .sparse => |table| @intCast(table.unknown),
+            .trigram => |table| @intCast(table.unknown),
+        };
+    }
     pub fn conditional(self: Table, h: u32, w: u32) f64 {
         return switch (self) {
             .full => |table| table.conditional(h, w),
