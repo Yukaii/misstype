@@ -4,6 +4,7 @@
 # usage: package_arch.sh <version> [fcitx5|ibus]   (default fcitx5)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+script/require_lfs.sh   # a release package must carry the word model
 version=${1:?usage: package_arch.sh <version> [fcitx5|ibus]}
 flavor=${2:-fcitx5}
 version=${version#v}

@@ -2,6 +2,16 @@
 
 這份文件收納原本放在 README 的開發者內容。使用者向的安裝與操作說明見 [README](../README.md)；開發循環與隱私原則見 [AGENTS.md](../AGENTS.md)。
 
+## Git LFS
+
+`Resources/word_model.bin`（詞模型，約 64 MB）放在 Git LFS。clone 前先裝好
+git-lfs（`brew install git-lfs` 或發行版套件，再 `git lfs install`）；已經 clone
+的話執行 `git lfs pull`。少了它，檔案只是一個幾百位元組的指標檔：核心會當成沒有
+模型照常解碼，Linux 的 CMake 會略過它並警告，打包腳本（`build_and_run.sh`、
+`script/linux/package_*.sh`、AUR 配方）則經 `script/require_lfs.sh` 直接失敗。
+CI 只有發布工作會下載 LFS 物件（`release.yml` 的 Linux 與 macOS 打包），測試工作
+不需要模型。較舊版本的模型仍是一般 blob，歷史沒有改寫。
+
 ## macOS 輸入法（建置與安裝）
 
 macOS 輸入法以 SwiftPM InputMethodKit bundle 形式提供，建置階段引入經雜湊驗證的小麥注音詞庫資料。

@@ -131,6 +131,7 @@ sudo pacman -U ./MisstypeIBus-*-arch-*.pkg.tar.zst           # Arch
 或從原始碼安裝：
 
 ```sh
+git lfs install   # 詞模型放在 Git LFS（docs/development.md）
 git clone https://github.com/Yukaii/misstype.git && cd misstype
 script/linux/build.sh
 sudo cmake --install build/ibus

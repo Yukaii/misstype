@@ -50,6 +50,7 @@ cp .cache/frequencywords/english.tsv "$APP_DIR/Contents/Resources/english.tsv"
 if [[ "${MISSTYPE_SKIP_WORD_MODEL:-0}" != "1" ]]; then
   model=Resources/word_model.bin
   [[ -f .cache/wordlm/word_model.bin ]] && model=.cache/wordlm/word_model.bin
+  [[ $model == Resources/word_model.bin ]] && script/require_lfs.sh "$model"
   cp "$model" "$APP_DIR/Contents/Resources/word_model.bin"
   cp Resources/place_names.tsv "$APP_DIR/Contents/Resources/place_names.tsv"
 fi

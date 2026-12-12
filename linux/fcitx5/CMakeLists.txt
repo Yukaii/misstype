@@ -65,8 +65,17 @@ endif()
 # Word-pair model and the place names it was trained with (CC0 / Taiwan open
 # data, see third_party/HPLT and third_party/TaiwanOpenData); the core loads
 # place_names.tsv only together with the model. Absent = decoding as before.
-if(EXISTS "${MISSTYPE_ROOT}/Resources/word_model.bin")
-    install(FILES "${MISSTYPE_ROOT}/Resources/word_model.bin" "${MISSTYPE_ROOT}/Resources/place_names.tsv" DESTINATION "${CMAKE_INSTALL_DATADIR}/misstype")
+# The model is a Git LFS file: a checkout without `git lfs pull` holds a
+# pointer, left out here like an absent model (packaging scripts refuse it,
+# script/require_lfs.sh).
+set(_misstype_model "${MISSTYPE_ROOT}/Resources/word_model.bin")
+if(EXISTS "${_misstype_model}")
+    file(READ "${_misstype_model}" _misstype_model_head LIMIT 40)
+    if(_misstype_model_head MATCHES "^version https://git-lfs")
+        message(WARNING "Resources/word_model.bin is a Git LFS pointer (run 'git lfs pull'); installing without the word model")
+    else()
+        install(FILES "${_misstype_model}" "${MISSTYPE_ROOT}/Resources/place_names.tsv" DESTINATION "${CMAKE_INSTALL_DATADIR}/misstype")
+    endif()
 endif()
 if(EXISTS "${MISSTYPE_ROOT}/.cache/frequencywords/english.tsv")
     install(FILES "${MISSTYPE_ROOT}/.cache/frequencywords/english.tsv" DESTINATION "${CMAKE_INSTALL_DATADIR}/misstype")

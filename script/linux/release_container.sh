@@ -45,7 +45,7 @@ arch)
             sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
             pacman -Qsq '^linux-(aarch64|firmware)' | xargs -r pacman -Rdd --noconfirm
         fi
-        pacman -Syu --noconfirm --needed base-devel git cmake ninja python gtk4 fcitx5 fcitx5-configtool fcitx5-gtk fcitx5-qt ibus
+        pacman -Syu --noconfirm --needed base-devel git git-lfs cmake ninja python gtk4 fcitx5 fcitx5-configtool fcitx5-gtk fcitx5-qt ibus
     fi
     id builder >/dev/null 2>&1 || useradd -m builder
     chown -R builder:builder /w
