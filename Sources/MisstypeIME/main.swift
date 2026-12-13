@@ -393,6 +393,18 @@ final class MisstypeInputController: IMKInputController {
         if let text = session.commit() { insert(text, client) }
         render(client)
     }
+    /// IMK's default inserts `originalString` (the raw Zhuyin) when a client
+    /// cancels the composition, as Chromium/Electron fields do on blur or a
+    /// script edit: that replaced every picked word with raw symbols. Keep
+    /// what the user sees instead, as a commit does.
+    override func cancelComposition() {
+        Runtime.debugLog("[ime] cancelComposition")
+        guard let client = (client() as IMKTextInput?) ?? lastClient else {
+            _ = session.commit()
+            return
+        }
+        commitComposition(client)
+    }
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         activeController = self
