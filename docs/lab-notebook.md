@@ -3153,3 +3153,141 @@ via headless `--session-trace`):
 Verification: `zig build test` passes; `swift test` 9/9 pass; `first_choice_eval`
 (4,924 decodes) 0.0 diff; `typing_eval --set all` (12,600 cases) 0 FEWER /
 0 MORE picks vs `6309a4a`. Offline, deterministic, no LLM.
+
+## Contrastive homophone fine-tuning for `MSNM v1` (2026-12-13)
+
+Hypothesis: `MSNM v1` was trained solely with causal next-character
+cross-entropy (`tools/train_char_lm.py`), so it never observes the actual
+same-reading alternatives proposed by the lattice or how its log-probabilities
+combine with `MSTL v2`. Fine-tuning the exact same 3.65 MB per-row int8 4-layer
+causal character Transformer (`d=256, L=4, H=4, ff=640`, 0 bytes growth on disk
+or in memory) with a fused listwise contrastive objective over lattice-proposed
+alternatives on pure Tier-0 Taiwan text (toned, partial-tone, and toneless)
+should sharpen single-character homophone disambiguation and toneless accuracy
+at zero runtime cost.
+
+Method (`tools/train_contrastive_lm.py`):
+- Generated 350,100 natural-distribution contrastive training tuples strictly
+  from our own pinned Tier-0 Taiwan HPLT shards (35 % toned, 25 % partial-tone,
+  40 % toneless; eval/dev/holdout sentences and shard `01650` excluded). Each
+  row contains the reference sentence and up to 12 lattice-proposed
+  alternatives with their `MSTL v2` base scores.
+- Fused listwise objective:
+  `L = L_fused + lambda_lm * L_lm + alpha_pure * L_pure`, where `L_fused`
+  trains the combined score `s_base + w_nn * s_nn` (`w_nn = 0.40`, label
+  smoothing `0.04`), `L_pure` trains standalone neural ranking (`alpha_pure =
+  0.15`), and `L_lm` anchors causal next-character log-likelihood on the true
+  sentence (`lambda_lm = 0.25`).
+- 1,000 steps, batch size 64, AdamW cosine LR `1.5e-4 -> 5e-6`, exported to
+  per-row int8 `MSNM v1` and repacked into `Resources/word_model.bin`
+  (`58,657,484` bytes, +0 B vs `6309a4a`).
+
+Rejected ablations:
+- **Training-time distillation from an open 7B causal LLM (Apache-2.0)**: lifted
+  formal news (`tw_news` toned `83.0 -> 83.6 %`, `corpus:dev` `95.6 -> 97.8 %`)
+  but pulled down colloquial Taiwan text (`tw_chat` `82.2 -> 81.4 %`) and
+  `cv-legacy` toneless (`77.2 -> 76.4 %`) due to Mainland-heavy pretraining
+  priors and perplexity drift (`50.9 -> 57.6`). Rejected; zero third-party
+  teacher weights or outputs are used in the shipped model.
+- **Hard-negative oversampling (pure Tier-0, no teacher)**: oversampling hard
+  toned misses also skewed posterior calibration on colloquial text (`tw_chat`
+  `82.2 -> 81.4 %`). Rejected in favor of the natural corpus distribution.
+- **Stronger LM anchor (`lambda_lm = 0.50`, `lr = 8e-5`)**: the causal LM term
+  (`~1.98`) swamped the fused contrastive loss (`~0.55`), under-training
+  toneless discrimination (`first_choice_eval` `ALL` toneless `78.8 %` vs
+  `79.4 %`). Rejected.
+- **Weight-space model soups** (averaging contrastive, strong-anchor, and base
+  checkpoints): slightly trailed the single natural-distribution checkpoint.
+  Rejected.
+
+## Forgiving input (wrong-key recovery, partial-tone, toneless) and lattice speedups (2026-12-13)
+
+Hypothesis: under sloppy input (single-key typos, partial tones, toneless),
+four core bottlenecks limited first-choice accuracy:
+1. `repairs` checked `scored.list.items.len == 0` instead of whether a
+   zero-correction option existed, so a wrong-tone fallback (`correction = 1`)
+   suppressed key-edit repairs on invalid syllables, while deleting `index == 0`
+   of a tone-terminated run could eat a standalone syllable at the start of a
+   partial-tone split.
+2. `repairComplete` collapsed invalid 2–3 key typos that split into two valid
+   1-key syllables, dropping atomic single-syllable repairs (`u-6` -> `延`,
+   `sum3` -> `你`).
+3. `recover()` candidates were never rescored by `rerankTrigrams` or
+   `rerankNeural` and were always clamped below `best_clean - 1e-3`, so a
+   one-key typo that accidentally spelled valid nonsense syllables could never
+   reach top-1 even when the language models overwhelmingly favored the
+   repaired sentence (`25.9 %` top-1 on single-key substitution on our
+   1,500-sentence public dev set).
+4. Clean toneless recall was capped at 4 options per syllable, and single-char
+   runs before `.latin` (`先backup`) could be flipped by digit-dominated
+   `<latin>` training prefixes (`限100`) inside `rerankNeural`.
+
+Changes (`core-zig/src/{lexicon.zig,candidate.zig,dev.zig}`,
+`core-zig/src/tests/recovery_test.zig`):
+- **3A (`repairs`)**: gate edit repairs on `clean_empty` (no zero-correction
+  option) while keeping `no_base` for brute-force insertion and
+  `slotCompletions`; when `!no_base and clean_empty`, price edits above
+  wrong-tone (`neighbor_cost = 6.5`, `swap_cost = 6.0` vs tone `5.0`) so
+  wrong-tone remains preferred unless edit context wins; raise `del_cost = 8`
+  when deleting `index == 0` of a tone-terminated run whose leading key is a
+  valid syllable.
+- **3B (`repairComplete`)**: keep atomic single-syllable repairs alongside
+  multi-syllable splits for `keys.len <= 3`.
+- **3C (Calibrated LM-backed recovery promotion)**: add `Candidate.promotable`
+  (padding bit, 0 extra bytes) and `Lexicon.recover_promote_margin = 5.0`
+  (`MISSTYPE_RECOVER_PROMOTE_MARGIN`). With a word model and `split.len >= 3`,
+  same-length 1-repair recovery candidates are rescored through both
+  `rerankTrigrams` and `rerankNeural` (`promo_min_score = top_score - 2.0`),
+  then `finalizeRecovered()` promotes a candidate only if `score - margin >
+  best_clean` (`margin = 5.0` toned, `9.0` when any syllable is toneless), else
+  clamps it below `best_clean - 1e-3`.
+- **3D (Toneless recall + mixed `<latin>` guard)**: raise
+  `decode_clean_toneless_cap` from `4` to `6` (kept at `4` inside `recover()`,
+  configurable via `MISSTYPE_TONELESS_CAP`), and guard 1-syllable runs in
+  `rerankNeural` when `before != .word and after != .punct`.
+- **Bit-identical lattice speedups**: `PinLookup` fast flags (`has_plain_keys`,
+  `has_non_positional_at`, `max_at_offset`, `any_active`) for `span_no_boost`
+  pruning and unsettled-tail fast skips; monotonic entry upper-bound `break`;
+  hoisted `entry_ceiling` with descending-prefix `break`; `hasChildren` skip in
+  `decodeOptions`; `O(1)` `!fuzzy` fast path in `segmentations()`.
+
+Rejected ideas:
+- Per-`Merger` `alt_cache` in `lexicon.zig`: added +1.7 MB footprint and
+  +0.09 ms p95 from arena duping/hashing; reverted.
+- Extending the `del_cost = 8` guard to 2+1 partial-tone splits: broke
+  punctuation-dismissal recovery (`jit4` -> `握到了。`); reverted.
+
+Combined Step 1 + 2 + 3 measurements vs `6309a4a` (ReleaseFast, Apple M3,
+`MISSTYPE_RESOURCES`, `MISSTYPE_WORD_LM`, `MISSTYPE_WORD_LM_WEIGHT=0.5`,
+offline, deterministic, no LLM):
+
+| Metric | Baseline (`6309a4a`) | Final (`exp/climb-ranking-2`) | Delta |
+|---|---:|---:|---:|
+| `Resources/word_model.bin` on disk | 58.66 MB | **58.66 MB** | +0 B |
+| `first_choice_eval` `ALL` toned / toneless | 90.7 / 78.3 % | **91.0 / 79.4 %** | +0.3 / +1.1 pp |
+| `first_choice_eval` `corpus:dev` toned / toneless | 95.6 / 91.2 % | **97.3 / 93.8 %** | +1.7 / +2.6 pp |
+| `first_choice_eval` `corpus:holdout` toned / toneless | 95.3 / 87.3 % | **96.2 / 88.6 %** | +0.9 / +1.3 pp |
+| `first_choice_eval` `cv-legacy` toned / toneless | 89.6 / 75.8 % | **89.7 / 76.8 %** | +0.1 / +1.0 pp |
+| Public forgiving dev (1,500 sents) `toned` | 85.7 % | **85.9 %** | +0.2 pp |
+| Public forgiving dev `partial_25` (25 % tones dropped) | 72.4 % | **74.0 %** | +1.6 pp |
+| Public forgiving dev `toneless` | 68.2 % | **69.9 %** | +1.7 pp |
+| Public forgiving dev `typo_sub1` (1 wrong key, sent / char) | 25.9 / 79.6 % | **73.4 / 95.9 %** | +47.5 / +16.3 pp |
+| Public forgiving dev `typo_mixed1` (1 mixed typo, sent / char) | 50.3 / 86.3 % | **74.4 / 95.5 %** | +24.1 / +9.2 pp |
+| Public forgiving dev `typo_tone1` (1 wrong tone, @1 / @5) | 77.3 / 89.4 % | **77.1 / 89.7 %** | -0.2 / +0.3 pp |
+| `typing_eval` `zh \| dev` exact / picks / fix / unreach | 83.6 % / 1.36 / 0.36 / 7.8 % | **86.8 % / 0.91 / 0.25 / 7.3 %** | +3.2 pp / -0.45 picks |
+| `typing_eval` `zh \| holdout` exact / picks / fix / unreach | 82.9 % / 1.64 / 0.41 / 7.2 % | **85.2 % / 1.33 / 0.33 / 6.6 %** | +2.3 pp / -0.31 picks |
+| `typing_eval` `zh \| clean` / `clean-partial` / `clean-toneless` | 95.2 / 92.4 / 88.2 % | **96.7 / 93.9 / 90.5 %** | +1.5 / +1.5 / +2.3 pp |
+| `typing_eval` `zh \| average` / `partial-tones` / `toneless` / `sloppy` | 83.2 / 78.5 / 76.7 / 50.2 % | **89.2 / 82.1 / 79.8 / 53.5 %** | +6.0 / +3.6 / +3.1 / +3.3 pp |
+| `typing_eval` `ALL \| mixed-dev` / `mixed-holdout` | 62.3 / 56.7 % | **62.4 / 56.8 %** | +0.1 / +0.1 pp |
+| `typing_eval` picks delta (12,600 cases, with LM) | — | **259 FEWER / 9 MORE** | 28.8:1 ratio |
+| `typing_eval` picks delta (12,600 cases, no LM) | — | **44 FEWER / 13 MORE** | `zh \| average` +2.1 pp |
+| Interleaved A/B `bench_zh` p95 (mixed off / on, ms) | 1.458 / 1.463 | **1.381 / 1.402** | -5.3 / -4.2 % |
+| Interleaved A/B `bench_zh` peak fp (mixed off / on) | 48.00 / 49.16 MB | **26.73 / 26.27 MB** | -44.3 / -46.6 % |
+| Standalone idle `bench_zh` peak fp (mixed off / on) | 45.09 / 74.14 MB | **26.58 / 27.56 MB** | -41.1 / -62.8 % |
+| `MisstypeIME --session-trace` 28-key / 40-key toneless fp | 27.14 / 37.03 MB | **19.55 / 19.75 MB** | -28.0 / -46.7 % |
+| C ABI `replay` (`conformance.txt`) peak fp | 28.11 MB | **22.58 MB** | -19.7 % |
+
+Golden files (`parity.tsv.gz`, `replay_{100,400}_{1,487}.txt.gz`; `decode.tsv`
+unchanged) and `tools/baseline/typing_eval.json` were regenerated and reviewed;
+`recovery_test.zig` adds regression coverage for all three forgiving-input
+repairs (338/338 `zig build test` pass). Offline, deterministic, no LLM.

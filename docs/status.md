@@ -81,7 +81,17 @@ Last reviewed: 2026-12-13 (latest release v0.6.4, 2026-12-02).
   more picks with word model and 0 regressions without it; per-key p95
   1.346 -> 1.34 ms mixed off / 1.956 -> 1.86 ms mixed on; peak footprint
   57.9 -> 45.1 MB mixed off, 144.1 -> 77.4 MB mixed on, C ABI `replay`
-  61.6 -> 28.1 MB; disk -5.35 MB) with
+  61.6 -> 28.1 MB; disk -5.35 MB; followed on 2026-12-13 by mmap'd TSV loads,
+  bounded decode scratch arenas, lazy macOS candidate-panel construction,
+  contrastive homophone fine-tuning of `MSNM v1` (`tools/train_contrastive_lm.py`,
+  same 58.66 MB file), LM-backed single-typo recovery promotion, toneless
+  recall `cap=6`, and lattice speedups: `first_choice_eval` ALL 90.7 -> 91.0 %
+  toned / 78.3 -> 79.4 % toneless (`corpus:dev` 97.3 / 93.8 %, `corpus:holdout`
+  96.2 / 88.6 %), `typing_eval` `zh` dev 83.6 -> 86.8 % (picks 1.36 -> 0.91)
+  and holdout 82.9 -> 85.2 % (picks 1.64 -> 1.33, `average` 83.2 -> 89.2 %,
+  259 fewer / 9 more picks, mixed steady at 62.4 / 56.8 %), peak footprint
+  26.6 MB mixed off / 27.6 MB mixed on (`MisstypeIME --session-trace`
+  19.6–19.8 MB, C ABI `replay` 22.6 MB), and interleaved A/B p95 -4 to -5 %) with
   `place_names.tsv` (33,802 Taiwan road, village and district names, Open
   Government Data License v1), which the core loads only together with the
   model; macOS and Linux bundle both, the web demo does not.

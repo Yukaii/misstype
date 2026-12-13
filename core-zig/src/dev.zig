@@ -205,6 +205,12 @@ const Cli = struct {
                 lexicon.neural_max_cands = try std.fmt.parseInt(usize, std.mem.span(n), 10);
             }
         }
+        if (std.c.getenv("MISSTYPE_RECOVER_PROMOTE_MARGIN")) |m| {
+            lexicon.recover_promote_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_CAP")) |n| {
+            lexicon.decode_clean_toneless_cap = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+        }
         return lexicon;
     }
 
