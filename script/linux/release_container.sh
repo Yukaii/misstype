@@ -33,7 +33,8 @@ ubuntu24.04)
 arch)
     if [[ "${MISSTYPE_PKG_PREBAKED:-0}" == "1" ]]; then
         # Keep rolling Arch ABI current against the latest repos (~5s incremental).
-        pacman -Syu --noconfirm
+        # git-lfs: the PKGBUILD pulls word_model.bin (images baked before it lack it).
+        pacman -Syu --noconfirm --needed git-lfs
     else
         if [[ $(uname -m) == aarch64 ]]; then
             # Arch Linux ARM rootfs: trust its keyring, and skip free-space checks
