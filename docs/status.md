@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-13 (latest release v0.6.4, 2026-12-02).
+Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
 
 ## Platforms
 
@@ -117,6 +117,16 @@ Last reviewed: 2026-12-13 (latest release v0.6.4, 2026-12-02).
   maintainer's typing: tones chosen per run (most runs toned, a tenth
   toneless), ~0.9 % of keys noticed slips fixed at once. The other personas
   stay as assumptions for comparison.
+- **Ranking research (2026-12-14)**. On the current model, 104 of 166
+  recoverable toned misses and 148 of 342 toneless misses are already at
+  rank 2. Letting the neural scorer consider 16 candidates gained one net
+  sentence across both modes. A local 7B teacher gained 20 / 84 sentences
+  on close candidates, but the short distilled continuation tied its
+  label-only control within one sentence per mode. Hard pruning and growing
+  the student failed the quality or latency gates. Next experiment for
+  ranking is to train on the current model's close pairs with both teacher
+  wins and false promotions represented. No shipped changes. See
+  [the probe results](lab-notebook.md#where-the-next-sentence-gain-might-come-from-2026-12-14).
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /
