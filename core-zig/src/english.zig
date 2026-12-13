@@ -467,7 +467,8 @@ pub fn mixedPass(decoder: *const Lexicon, arena: Allocator, keys: []const Key, e
     }.lt);
     const chosen_spans = spans.items[0..@min(spans.items.len, max_spans)];
 
-    var h: Hypotheses = .{ .decoder = decoder, .arena = arena, .keys = keys, .spans = chosen_spans, .opts = opts };
+    defer _ = decoder.mixed_scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+    var h: Hypotheses = .{ .decoder = decoder, .arena = arena, .scratch = decoder.mixed_scratch, .keys = keys, .spans = chosen_spans, .opts = opts };
     if (chosen_spans.len == 0) {
         return .{ .candidates = if (opts.include_plain) try h.get(&.{}) else &.{}, .plain_score = null };
     }
@@ -556,6 +557,7 @@ fn extendSubsets(arena: Allocator, subsets: *std.ArrayList([]const usize), spans
 const Hypotheses = struct {
     decoder: *const Lexicon,
     arena: Allocator,
+    scratch: *std.heap.ArenaAllocator,
     keys: []const Key,
     spans: []const SpanWord,
     opts: PassOptions,
@@ -569,8 +571,9 @@ const Hypotheses = struct {
     }
 
     fn compute(h: *Hypotheses, subset: []const usize, rerank: bool) ![]MixedCandidate {
-        const arena = h.arena;
-        const chosen = try arena.alloc(SpanWord, subset.len);
+        const sa = h.scratch.allocator();
+        defer _ = h.scratch.reset(.{ .retain_with_limit = 256 * 1024 });
+        const chosen = try sa.alloc(SpanWord, subset.len);
         for (subset, chosen) |i, *c| c.* = h.spans[i];
         std.mem.sort(SpanWord, chosen, {}, struct {
             fn lt(_: void, a: SpanWord, b: SpanWord) bool {
@@ -585,26 +588,26 @@ const Hypotheses = struct {
             if (span) |s| {
                 // A typo'd span renders the corrected word, once, at its start.
                 if (index == s.range.start) {
-                    for (s.word) |ch| _ = try c.appendLatin(arena, &.{ch});
+                    for (s.word) |ch| _ = try c.appendLatin(sa, &.{ch});
                 }
             } else switch (key) {
-                .latin => |ch| _ = try c.appendLatin(arena, &.{ch}),
-                .literal => |l| _ = try c.appendLiteral(arena, @import("punctuation.zig").literals[l]),
+                .latin => |ch| _ = try c.appendLatin(sa, &.{ch}),
+                .literal => |l| _ = try c.appendLiteral(sa, @import("punctuation.zig").literals[l]),
                 .key => |k| {
                     if (k == ' ') {
-                        _ = try c.appendSpace(arena);
+                        _ = try c.appendSpace(sa);
                     } else {
-                        _ = try c.append(arena, k);
+                        _ = try c.append(sa, k);
                     }
                 },
             }
         }
-        const pending = (try c.parsed(arena)).pending;
-        const cut = if (h.opts.live_tail) try h.decoder.livePendingCut(arena, pending, false, h.opts.tone_tolerance) else pending.len;
+        const pending = (try c.parsed(sa)).pending;
+        const cut = if (h.opts.live_tail) try h.decoder.livePendingCut(sa, pending, false, h.opts.tone_tolerance) else pending.len;
         var tail: std.ArrayList(u8) = .empty;
-        for (pending[cut..]) |k| try tail.appendSlice(arena, keyboard.symbol(k).?);
+        for (pending[cut..]) |k| try tail.appendSlice(sa, keyboard.symbol(k).?);
         const tail_count: f64 = @floatFromInt(pending.len - cut);
-        const decoded = try h.decoder.decodeSegments(arena, try c.segments(arena), pending[0..cut], .{
+        const decoded = try h.decoder.decodeSegments(sa, try c.segments(sa), pending[0..cut], .{
             .fuzzy = h.opts.fuzzy,
             .tone_tolerance = h.opts.tone_tolerance,
             .user_lexicon = h.opts.user_lexicon,
@@ -615,15 +618,15 @@ const Hypotheses = struct {
         for (chosen) |s| extra = extra + s.score - h.opts.switch_penalty;
         extra = extra - raw_key_cost * tail_count;
         const n = @min(decoded.len, 2);
-        const out = try arena.alloc(MixedCandidate, n);
-        const english_spans = try arena.alloc(@import("candidate.zig").EnglishSpan, chosen.len);
+        const out = try h.arena.alloc(MixedCandidate, n);
+        const english_spans = try h.arena.alloc(@import("candidate.zig").EnglishSpan, chosen.len);
         for (chosen, english_spans) |s, *span| span.* = .{ .keys = s.range, .exact = s.exact };
         for (decoded[0..n], out) |sentence, *o| {
-            var shown = sentence;
+            var shown = try sentence.deepCopy(h.arena);
             shown.english_spans = english_spans;
             if (tail.items.len > 0) {
-                shown.text = try std.mem.concat(arena, u8, &.{ sentence.text, tail.items });
-                shown.utf16_len = sentence.utf16_len + unicode.utf16Len(tail.items);
+                shown.text = try std.mem.concat(h.arena, u8, &.{ shown.text, tail.items });
+                shown.utf16_len = shown.utf16_len + unicode.utf16Len(tail.items);
             }
             o.* = .{ .sentence = shown, .score = sentence.score + extra };
         }

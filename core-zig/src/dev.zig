@@ -58,10 +58,10 @@ const Cli = struct {
         return core.storage.read(self.io, self.gpa, path);
     }
 
-    fn resourceFile(self: Cli, dir: []const u8, name: []const u8) !?[]u8 {
+    fn resourceText(self: Cli, dir: []const u8, name: []const u8) !?core.storage.TextFile {
         const path = try std.fs.path.join(self.gpa, &.{ dir, name });
         defer self.gpa.free(path);
-        return self.read(path);
+        return core.storage.TextFile.open(self.io, self.gpa, path);
     }
 
     fn resourceDir(self: Cli) []const u8 {
@@ -73,19 +73,23 @@ const Cli = struct {
     /// The shipping decoder, as LexiconLoader builds it.
     fn loadDecoder(self: Cli) !*core.Lexicon {
         const dir = self.resourceDir();
-        const lexicon_tsv = (try self.resourceFile(dir, "lexicon.tsv")) orelse {
+        const lexicon_tsv = (try self.resourceText(dir, "lexicon.tsv")) orelse {
             std.debug.print("misstype-dev: no lexicon.tsv in {s} (set --resources or MISSTYPE_RESOURCES)\n", .{dir});
             std.process.exit(1);
         };
-        defer self.gpa.free(lexicon_tsv);
-        const supplement = (try self.resourceFile(dir, "local_phrases.tsv")) orelse try self.gpa.dupe(u8, "");
-        defer self.gpa.free(supplement);
-        const toneless = (try self.resourceFile(dir, "toneless.tsv")) orelse try self.gpa.dupe(u8, "");
-        defer self.gpa.free(toneless);
+        defer lexicon_tsv.release(self.gpa);
+        const supplement = try self.resourceText(dir, "local_phrases.tsv");
+        defer if (supplement) |s| s.release(self.gpa);
+        const toneless = try self.resourceText(dir, "toneless.tsv");
+        defer if (toneless) |t| t.release(self.gpa);
         // place_names.tsv rides with a word model, as in the C ABI loader.
-        const places = (if (std.c.getenv("MISSTYPE_WORD_LM") != null) try self.resourceFile(dir, "place_names.tsv") else null) orelse try self.gpa.dupe(u8, "");
-        defer self.gpa.free(places);
-        const lexicon = try core.Lexicon.create(self.gpa, &.{ lexicon_tsv, supplement, places }, toneless);
+        const places = if (std.c.getenv("MISSTYPE_WORD_LM") != null) try self.resourceText(dir, "place_names.tsv") else null;
+        defer if (places) |p| p.release(self.gpa);
+        const lexicon = try core.Lexicon.create(self.gpa, &.{
+            lexicon_tsv.slice(),
+            if (supplement) |s| s.slice() else "",
+            if (places) |p| p.slice() else "",
+        }, if (toneless) |t| t.slice() else "");
         // Optional homophone word-bigram table (binary): skipped when a word
         // model replaces it (unless homophone-in-search is explicitly active).
         const want_homophone = std.c.getenv("MISSTYPE_NO_HOMOPHONE") == null and

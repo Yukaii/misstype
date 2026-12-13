@@ -138,16 +138,16 @@ fn joinPath(dir: []const u8, name: []const u8) ![]u8 {
 fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     const lexicon_path = try joinPath(dir, "lexicon.tsv");
     defer gpa.free(lexicon_path);
-    const tsv = storage.read(io(), gpa, lexicon_path) orelse return null;
-    defer gpa.free(tsv);
+    const tsv = storage.TextFile.open(io(), gpa, lexicon_path) orelse return null;
+    defer tsv.release(gpa);
     const supplement_path = try joinPath(dir, "local_phrases.tsv");
     defer gpa.free(supplement_path);
-    const supplement = storage.read(io(), gpa, supplement_path);
-    defer if (supplement) |s| gpa.free(s);
+    const supplement = storage.TextFile.open(io(), gpa, supplement_path);
+    defer if (supplement) |s| s.release(gpa);
     const toneless_path = try joinPath(dir, "toneless.tsv");
     defer gpa.free(toneless_path);
-    const toneless = storage.read(io(), gpa, toneless_path);
-    defer if (toneless) |t| gpa.free(t);
+    const toneless = storage.TextFile.open(io(), gpa, toneless_path);
+    defer if (toneless) |t| t.release(gpa);
     // Optional word-pair model and the place names it was trained with
     // (place_names.tsv): the names load only with a usable model, since
     // without its counts obscure place stems outrank everyday words
@@ -161,9 +161,13 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     const model_table: ?core.word_model.Table = if (model) |m| acceptableWordModel(m.bytes()) else null;
     const places_path = try joinPath(dir, "place_names.tsv");
     defer gpa.free(places_path);
-    const places: ?[]u8 = if (model_table != null) storage.read(io(), gpa, places_path) else null;
-    defer if (places) |p| gpa.free(p);
-    const decoder = try core.Lexicon.create(gpa, &.{ tsv, supplement orelse "", places orelse "" }, toneless orelse "");
+    const places: ?storage.TextFile = if (model_table != null) storage.TextFile.open(io(), gpa, places_path) else null;
+    defer if (places) |p| p.release(gpa);
+    const decoder = try core.Lexicon.create(gpa, &.{
+        tsv.slice(),
+        if (supplement) |s| s.slice() else "",
+        if (places) |p| p.slice() else "",
+    }, if (toneless) |t| t.slice() else "");
     decoder.word_penalty = 0.5;
     if (std.c.getenv("MISSTYPE_WORD_PENALTY")) |value| {
         decoder.word_penalty = std.fmt.parseFloat(f64, std.mem.span(value)) catch 0.5;

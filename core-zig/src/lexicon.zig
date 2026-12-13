@@ -269,6 +269,10 @@ pub const Lexicon = struct {
     user_children: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     user_nodes: std.AutoHashMapUnmanaged(u32, UserNode) = .empty,
     user_word_count: usize = 0,
+    /// Reusable per-split and per-mixed-probe scratch arenas: bound peak
+    /// decode memory across long toneless runs without per-keystroke mallocs.
+    decode_scratch: *std.heap.ArenaAllocator = undefined,
+    mixed_scratch: *std.heap.ArenaAllocator = undefined,
 
     fn homophoneInSearch(self: *const Lexicon) bool {
         return self.homophone != null and self.homophone_in_search > 0;
@@ -331,7 +335,23 @@ pub const Lexicon = struct {
     /// single char's score when its syllable is typed without a tone.
     pub fn create(gpa: Allocator, tsv: []const []const u8, toneless: []const u8) !*Lexicon {
         const self = try gpa.create(Lexicon);
-        self.* = .{ .arena = .init(gpa), .user_arena = .init(gpa) };
+        const decode_scratch = gpa.create(std.heap.ArenaAllocator) catch |err| {
+            gpa.destroy(self);
+            return err;
+        };
+        const mixed_scratch = gpa.create(std.heap.ArenaAllocator) catch |err| {
+            gpa.destroy(decode_scratch);
+            gpa.destroy(self);
+            return err;
+        };
+        decode_scratch.* = .init(gpa);
+        mixed_scratch.* = .init(gpa);
+        self.* = .{
+            .arena = .init(gpa),
+            .user_arena = .init(gpa),
+            .decode_scratch = decode_scratch,
+            .mixed_scratch = mixed_scratch,
+        };
         errdefer self.destroy();
         try self.buildCompact(gpa, tsv);
         try self.applyToneless(gpa, toneless);
@@ -352,16 +372,18 @@ pub const Lexicon = struct {
     pub fn setWordModel(self: *Lexicon, bytes: []const u8) !void {
         const table = try word_model.Table.parse(bytes);
         const a = self.arena.allocator();
+        const gpa = self.arena.child_allocator;
         const owned = try a.dupe(u8, bytes);
-        self.installWordModel(table.rebase(bytes, owned), try a.create(word_model.LogCache), null, null);
+        self.installWordModel(table.rebase(bytes, owned), try gpa.create(word_model.LogCache), null, null);
     }
 
     /// Takes `bytes` (allocated with the lexicon's allocator, freed with
     /// it, even when this fails) and `table`, already parsed from them: a
     /// file-backed model needs neither a second copy nor a second pass.
     pub fn adoptWordModel(self: *Lexicon, table: word_model.Table, bytes: []u8) !void {
-        const cache = self.arena.allocator().create(word_model.LogCache) catch |err| {
-            self.arena.child_allocator.free(bytes);
+        const gpa = self.arena.child_allocator;
+        const cache = gpa.create(word_model.LogCache) catch |err| {
+            gpa.free(bytes);
             return err;
         };
         self.installWordModel(table, cache, bytes, null);
@@ -371,7 +393,8 @@ pub const Lexicon = struct {
     /// model's pages stay file-backed instead of a heap copy. Unmaps
     /// `mapped`, even when this fails.
     pub fn adoptMappedWordModel(self: *Lexicon, table: word_model.Table, mapped: storage.Mapped) !void {
-        const cache = self.arena.allocator().create(word_model.LogCache) catch |err| {
+        const gpa = self.arena.child_allocator;
+        const cache = gpa.create(word_model.LogCache) catch |err| {
             storage.unmap(mapped);
             return err;
         };
@@ -413,6 +436,7 @@ pub const Lexicon = struct {
     /// backing buffer.
     fn installWordModel(self: *Lexicon, table: word_model.Table, cache: *word_model.LogCache, owned: ?[]u8, mapped: ?storage.Mapped) void {
         cache.* = .{};
+        const previous_cache = self.word_model_cache;
         const previous = self.word_model_owned;
         const previous_mapped = self.word_model_mapped;
         // If an earlier word model provided an embedded neural model (no separate
@@ -433,6 +457,7 @@ pub const Lexicon = struct {
                 } else |_| {}
             }
         }
+        if (previous_cache) |old| self.arena.child_allocator.destroy(old);
         if (previous) |old| self.arena.child_allocator.free(old);
         if (previous_mapped) |old| storage.unmap(old);
         self.resolveModelIds();
@@ -526,6 +551,7 @@ pub const Lexicon = struct {
     pub fn destroy(self: *Lexicon) void {
         const gpa = self.arena.child_allocator;
         if (self.neural_eval) |eval| eval.destroy();
+        if (self.word_model_cache) |cache| gpa.destroy(cache);
         if (self.neural_model_owned) |bytes| gpa.free(bytes);
         if (self.neural_model_mapped) |bytes| storage.unmap(bytes);
         if (self.word_model_owned) |bytes| gpa.free(bytes);
@@ -543,6 +569,10 @@ pub const Lexicon = struct {
         gpa.free(self.toneless_start);
         gpa.free(self.toneless_score);
         gpa.free(self.toneless_entry);
+        self.decode_scratch.deinit();
+        gpa.destroy(self.decode_scratch);
+        self.mixed_scratch.deinit();
+        gpa.destroy(self.mixed_scratch);
         self.user_arena.deinit();
         self.arena.deinit();
         gpa.destroy(self);
@@ -1427,7 +1457,8 @@ pub const Lexicon = struct {
                 return self.decode(arena, try concat(arena, complete, &.{.{ .keys = pending, .tone = null }}), opts);
             }
         }
-        var merger: Merger = .{ .lexicon = self, .arena = arena, .opts = opts };
+        defer _ = self.decode_scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
+        var merger: Merger = .{ .lexicon = self, .arena = arena, .scratch = self.decode_scratch, .opts = opts };
         for (expanded.items) |prefix| {
             for (segment_options) |segmentation| {
                 if (merger.budget <= 0) break;
@@ -1491,6 +1522,7 @@ pub const Lexicon = struct {
     const Merger = struct {
         lexicon: *const Lexicon,
         arena: Allocator,
+        scratch: *std.heap.ArenaAllocator,
         opts: DecodeOptions,
         merged: std.ArrayList(Candidate) = .empty,
         by_text: std.StringHashMapUnmanaged(usize) = .empty,
@@ -1540,8 +1572,19 @@ pub const Lexicon = struct {
             return true;
         }
 
+        fn copyToArena(arena: Allocator, c: Candidate, syllables: []const Syllable) !Candidate {
+            var copy = c;
+            copy.text = try arena.dupe(u8, c.text);
+            copy.alignment = try arena.dupe(Span, c.alignment);
+            copy.syllables = syllables;
+            copy.runs = try arena.dupe(Range, c.runs);
+            if (c.english_spans.len > 0) copy.english_spans = try arena.dupe(candidate_mod.EnglishSpan, c.english_spans);
+            return copy;
+        }
+
         fn merge(m: *Merger, syllables: []const Syllable) !void {
-            const decoded = try m.lexicon.decodeRaw(m.arena, syllables, m.opts);
+            const decoded = try m.lexicon.decodeRaw(m.scratch.allocator(), syllables, m.opts);
+            defer _ = m.scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
             for (decoded) |c| {
                 const plain = c.score - c.learned;
                 if (m.plain_best == null or plain > m.plain_best.?) {
@@ -1549,13 +1592,14 @@ pub const Lexicon = struct {
                     m.plain_split = syllables;
                 }
             }
-            try m.insert(syllables.len, decoded, 0);
+            try m.insert(syllables, decoded, 0, true);
             m.budget -= 1;
         }
 
         /// `room`: beam slots beyond `beam_width` (the recovery lane's, so
         /// its candidates never evict the decoder's own).
-        fn insert(m: *Merger, syllable_count: usize, decoded: []const Candidate, room: usize) !void {
+        fn insert(m: *Merger, syllables: []const Syllable, decoded: []const Candidate, room: usize, copy_to_arena: bool) !void {
+            const syllable_count = syllables.len;
             if (syllable_count == 1 and !m.unbounded) {
                 m.unbounded = true;
                 for (m.merged.items, 0..) |existing, i| {
@@ -1567,17 +1611,26 @@ pub const Lexicon = struct {
                     const slot = try m.by_text.getOrPut(m.arena, c.text);
                     if (slot.found_existing) {
                         const existing = &m.merged.items[slot.value_ptr.*];
-                        if (candidate_mod.better(c, existing.*)) existing.* = c;
+                        if (candidate_mod.better(c, existing.*)) {
+                            existing.* = if (copy_to_arena) try copyToArena(m.arena, c, syllables) else c;
+                        }
                     } else {
+                        const kept = if (copy_to_arena) try copyToArena(m.arena, c, syllables) else c;
+                        slot.key_ptr.* = kept.text;
                         slot.value_ptr.* = m.merged.items.len;
-                        try m.merged.append(m.arena, c);
+                        try m.merged.append(m.arena, kept);
                     }
                 }
             } else {
                 // Stability per merged text, kept in step with `merged` (see `sameText`).
+                const cap = beam_width + room;
+                const cutoff: ?Candidate = if (m.merged.items.len >= cap) m.merged.items[cap - 1] else null;
                 var stable: std.ArrayList(bool) = .empty;
                 for (m.merged.items) |existing| try stable.append(m.arena, unicode.canonicalStable(existing.text));
                 for (decoded) |c| {
+                    if (cutoff) |cut| {
+                        if (!candidate_mod.better(c, cut)) continue;
+                    }
                     const c_stable = unicode.canonicalStable(c.text);
                     var skip = false;
                     for (m.merged.items, 0..) |existing, i| {
@@ -1591,7 +1644,8 @@ pub const Lexicon = struct {
                         break;
                     }
                     if (skip) continue;
-                    try m.merged.append(m.arena, c);
+                    const kept = if (copy_to_arena) try copyToArena(m.arena, c, syllables) else c;
+                    try m.merged.append(m.arena, kept);
                     try stable.append(m.arena, c_stable);
                 }
                 std.mem.sort(Candidate, m.merged.items, {}, struct {
@@ -1599,7 +1653,7 @@ pub const Lexicon = struct {
                         return candidate_mod.better(a, b);
                     }
                 }.lt);
-                m.merged.shrinkRetainingCapacity(@min(m.merged.items.len, beam_width + room));
+                m.merged.shrinkRetainingCapacity(@min(m.merged.items.len, cap));
             }
         }
     };
@@ -1626,7 +1680,7 @@ pub const Lexicon = struct {
         var lane_lexicon = self.*;
         lane_lexicon.repair_valid_readings = true;
         lane_lexicon.max_alternatives = recovery_alternatives;
-        var lane: Merger = .{ .lexicon = &lane_lexicon, .arena = arena, .opts = merger.opts };
+        var lane: Merger = .{ .lexicon = &lane_lexicon, .arena = arena, .scratch = merger.scratch, .opts = merger.opts };
         try lane.merge(split);
         // A stray key read as a syllable of its own (ㄅㄟ|ㄢ for ㄅㄢ,
         // ㄨㄟ|ㄤ in 為昂什麼, ㄇㄣ|ㄤ˙ for ㄇㄣ˙): join it to its neighbor and
@@ -1635,7 +1689,7 @@ pub const Lexicon = struct {
         // a final (ㄢ, ㄤ; rarely a syllable of its own, unlike 一 or 是), or
         // a syllable the winning reading leaves as a one-character word.
         // The variants need only the usual repairs: decode them at normal cost.
-        var variants: Merger = .{ .lexicon = self, .arena = arena, .opts = merger.opts };
+        var variants: Merger = .{ .lexicon = self, .arena = arena, .scratch = merger.scratch, .opts = merger.opts };
         const words = if (Merger.sameSplit(top.syllables, split)) top.alignment else &.{};
         var joined: usize = 0;
         for (0..split.len -| 1) |i| {
@@ -1677,7 +1731,7 @@ pub const Lexicon = struct {
             try added.append(arena, moved);
             if (added.items.len == recovery_room) break;
         }
-        try merger.insert(split.len, added.items, merger.merged.items.len -| beam_width + recovery_room);
+        try merger.insert(split, added.items, merger.merged.items.len -| beam_width + recovery_room, false);
     }
 
     fn hasText(candidates: []const Candidate, stable: []const bool, text: []const u8, text_stable: bool) bool {

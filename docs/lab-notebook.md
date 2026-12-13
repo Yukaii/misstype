@@ -3086,3 +3086,70 @@ offline, deterministic, no LLM):
 All six golden files (`decode.tsv`, `parity.tsv.gz`, `replay_{100,400}_{1,487}.txt.gz`)
 were regenerated and reviewed (40 lines changed in `decode.tsv`, mainly `這份`
 from the Taiwan phrase supplement). Offline, deterministic, no LLM.
+
+## Installed IME memory audit and decode scratch-arena bounds (2026-12-13)
+
+Hypothesis: profiling the live installed `MisstypeIME` process (`6309a4a`) via
+`proc_pid_rusage`, `footprint`, `vmmap`, and `heap -s` showed 34.5 MB steady /
+54.8 MB peak physical footprint (`DefaultMallocZone` 26 MB dirty+swapped with
+30 % fragmentation, plus 2.66 MB of CoreAnimation backing surfaces for 42 layers
+from `CandidatesPanel`'s eager 4×10 button grid), while scripted `MisstypeIME
+--session-trace` peaked at 27.14 MB (short trace) and 37.03 MB (40-key toneless
+trace) and `bench_zh` peaked at 45.09 MB mixed off / 74.14 MB mixed on. Four
+root causes explain the gap above the ~9.3 MB steady-state Zig tables:
+1. `capi.zig`, `dev.zig`, and `Engine.englishLexicon` heap-read 8.2 MB of TSVs
+   (`lexicon.tsv`, `place_names.tsv`, `local_phrases.tsv`, `toneless.tsv`,
+   `english.tsv`) via `storage.read`, overlapping with `Lexicon.buildCompact`'s
+   5.6 MB `RawRow` buffer and final compact arrays and fragmenting the malloc
+   zone at launch.
+2. `Lexicon.adoptMappedWordModel` allocated `word_model.LogCache` (512 KB)
+   inside `Lexicon.arena` (already 422 KB), triggering a 1,104 KB arena slab
+   with ~580 KB of unused slack.
+3. `Merger.merge` (`decodeComposition` / `recover`, up to 18+ splits) and
+   `english.zig`'s `Hypotheses.compute` (`mixedPass`) allocated every temporary
+   lattice beam and discarded `extend()` string directly into the session's
+   decode arena without resetting between splits/probes, causing +17 to +40 MB
+   spikes on long toneless runs.
+4. `Session.clear` left idle arenas at 64–256 KB per client controller, and
+   `main.swift` eagerly constructed `CandidatesPanel` with all 4 grid columns
+   (40 `NSButton`s and ~400 constraints) at launch even when `autoShowCandidates`
+   and grid layout are off.
+
+Changes (zero decode behavior change):
+- `core-zig/src/storage.zig`, `capi.zig`, `dev.zig`, `session.zig`: add
+  `storage.TextFile.open` (read-only `mmap` with UTF-8 validation and heap
+  fallback) and use it for the shipping TSVs (`lexicon.tsv`, `local_phrases.tsv`,
+  `toneless.tsv`, `place_names.tsv`, `english.tsv`).
+- `core-zig/src/lexicon.zig`, `neural_lm.zig`: allocate `word_model.LogCache`
+  directly from `gpa`; size `Evaluator`'s `h_final_buf` and RoPE tables to the
+  loaded model dimensions (`d`, `head_dim / 2`); add reusable `decode_scratch`
+  and `mixed_scratch` arenas reset between splits/probes (`retain_with_limit`
+  1 MB / 256 KB) and copy only surviving candidates into the caller's arena
+  with beam-cutoff pruning in `Merger.insert`.
+- `core-zig/src/english.zig`: run `Hypotheses.compute` in `decoder.mixed_scratch`
+  and copy only the `<= 2` kept candidates per subset into `h.arena`.
+- `core-zig/src/session.zig`: lower `arena_idle_limit` to 16 KB and release
+  `pick_arena` and the inactive decode arena on `Session.clear`.
+- `Sources/MisstypeIME/main.swift`, `CandidatesPanel.swift`: create
+  `CandidatesPanel` lazily on first candidate display, and construct grid
+  columns 1–3 only when grid layout is enabled.
+
+Measurements (ReleaseFast, Apple M3, `Resources/word_model.bin` 58.66 MB at
+`w = 0.5`; live GUI automation not run, installed app measured idle/live and
+via headless `--session-trace`):
+
+| Metric | Baseline (`6309a4a`) | After Step 1 | Delta |
+|---|---:|---:|---:|
+| Live installed `MisstypeIME` steady / peak footprint | 34.52 / 54.8 MB | *(not reinstalled)* | — |
+| `MisstypeIME --session-trace` short 28-key fp / RSS | 27.14 / 90.94 MB | **19.66 / 83.44 MB** | -7.48 MB (-27.6 %) |
+| `MisstypeIME --session-trace` 40-key toneless fp / RSS | 37.03 / 100.83 MB | **17.97 / 83.34 MB** | -19.06 MB (-51.5 %) |
+| `misstype-dev` 1-trace load fp / RSS (mixed off) | 23.23 / 79.50 MB | **15.92 / 74.39 MB** | -7.31 MB (-31.5 %) |
+| `bench_zh` peak footprint (mixed off / on) | 45.09 / 74.14 MB | **27.98 / 32.25 MB** | -37.9 / -56.5 % |
+| `bench_zh` max RSS (mixed off / on) | 102.47 / 131.56 MB | **85.34 / 89.67 MB** | -17.1 / -41.9 MB |
+| `bench_zh` p50 / p95 (mixed off, ms) | 0.156 / 1.326 | **0.158 / 1.359** | +0.03 ms |
+| `bench_zh` p50 / p95 (mixed on, ms) | 0.165 / 1.839 | **0.167 / 1.829** | faster |
+| C ABI `replay` (`conformance.txt`) peak fp / RSS | 28.11 / 84.50 MB | **22.81 / 79.17 MB** | -5.30 MB (-18.9 %) |
+
+Verification: `zig build test` passes; `swift test` 9/9 pass; `first_choice_eval`
+(4,924 decodes) 0.0 diff; `typing_eval --set all` (12,600 cases) 0 FEWER /
+0 MORE picks vs `6309a4a`. Offline, deterministic, no LLM.

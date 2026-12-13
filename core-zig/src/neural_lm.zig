@@ -200,21 +200,22 @@ pub const Evaluator = struct {
         edge_logp: f32, // ln P(token | prefix before token); 0 for root
         top_ready: bool,
         log_z_top: f32,
-        h_final: [max_d]f32,
     };
 
     gpa: Allocator,
     cp_map: []CpEntry,
     nodes: []Node,
+    /// Per-node final hidden states [cache_cap * d]
+    h_final_buf: []f32,
     /// Flat f16 KV cache: node_idx * n_layers * 2 * d + layer * 2 * d + (0=K, 1=V) * d
     kv_buf: []f16,
-    /// Per-node cached top logits [cache_cap * max_head_total] (576 f32s = 2.3 KB/node = 294 KB)
+    /// Per-node cached top logits [cache_cap * head_total]
     top_logits_buf: []f32,
     edge_map: [edge_slots]EdgeEntry = @splat(.{}),
     node_count: usize = 0,
     /// RoPE cos/sin tables: [max_seq * (head_dim / 2)]
-    rope_cos: [max_seq * (max_d / 2)]f32 = undefined,
-    rope_sin: [max_seq * (max_d / 2)]f32 = undefined,
+    rope_cos: []f32,
+    rope_sin: []f32,
     n_layers: usize,
     d: usize,
     head_dim: usize,
@@ -234,23 +235,32 @@ pub const Evaluator = struct {
         }
         const nodes = try gpa.alloc(Node, cache_cap);
         errdefer gpa.free(nodes);
+        const h_final_buf = try gpa.alloc(f32, cache_cap * table.d);
+        errdefer gpa.free(h_final_buf);
         const kv_buf = try gpa.alloc(f16, cache_cap * table.n_layers * 2 * table.d);
         errdefer gpa.free(kv_buf);
         const top_logits_buf = try gpa.alloc(f32, cache_cap * (table.head_size + table.n_clusters));
         errdefer gpa.free(top_logits_buf);
+        const half = table.head_dim / 2;
+        const rope_cos = try gpa.alloc(f32, max_seq * half);
+        errdefer gpa.free(rope_cos);
+        const rope_sin = try gpa.alloc(f32, max_seq * half);
+        errdefer gpa.free(rope_sin);
 
         self.* = .{
             .gpa = gpa,
             .cp_map = cp_map,
             .nodes = nodes,
+            .h_final_buf = h_final_buf,
             .kv_buf = kv_buf,
             .top_logits_buf = top_logits_buf,
+            .rope_cos = rope_cos,
+            .rope_sin = rope_sin,
             .n_layers = table.n_layers,
             .d = table.d,
             .head_dim = table.head_dim,
             .head_total = table.head_size + table.n_clusters,
         };
-        const half = table.head_dim / 2;
         for (0..max_seq) |p| {
             for (0..half) |i| {
                 const freq = 1.0 / std.math.pow(f64, 10000.0, @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(table.head_dim)));
@@ -263,8 +273,11 @@ pub const Evaluator = struct {
     }
 
     pub fn destroy(self: *Evaluator) void {
+        self.gpa.free(self.rope_sin);
+        self.gpa.free(self.rope_cos);
         self.gpa.free(self.top_logits_buf);
         self.gpa.free(self.kv_buf);
+        self.gpa.free(self.h_final_buf);
         self.gpa.free(self.nodes);
         self.gpa.free(self.cp_map);
         self.gpa.destroy(self);
@@ -331,6 +344,10 @@ pub const Evaluator = struct {
         return self.kv_buf[base..][0..self.d];
     }
 
+    inline fn hFinalSlice(self: *Evaluator, node_idx: usize) []f32 {
+        return self.h_final_buf[node_idx * self.d ..][0..self.d];
+    }
+
     inline fn topLogitsSlice(self: *Evaluator, node_idx: usize) []f32 {
         return self.top_logits_buf[node_idx * self.head_total ..][0..self.head_total];
     }
@@ -339,7 +356,7 @@ pub const Evaluator = struct {
         if (self.nodes[node_idx].top_ready) return;
         const d = table.d;
         var x_q: [max_d]i8 = undefined;
-        const x_scale = quantizeAct(self.nodes[node_idx].h_final[0..d], x_q[0..d]);
+        const x_scale = quantizeAct(self.hFinalSlice(node_idx), x_q[0..d]);
         const out = self.topLogitsSlice(node_idx);
 
         // Head tokens 0..head_size (tied with E[0..head_size])
@@ -385,7 +402,7 @@ pub const Evaluator = struct {
 
         const d = table.d;
         var x_q: [max_d]i8 = undefined;
-        const x_scale = quantizeAct(self.nodes[node_idx].h_final[0..d], x_q[0..d]);
+        const x_scale = quantizeAct(self.hFinalSlice(node_idx), x_q[0..d]);
         const row_start = table.head_size + k * table.cluster_size;
         var tail_logits: [max_cluster_size]f32 = undefined;
         matvecI8(
@@ -565,17 +582,15 @@ pub const Evaluator = struct {
 
         // Final RMSNorm
         table.readF32Slice(table.off_g_final, g_buf[0..d]);
-        var node: Node = .{
+        self.nodes[idx] = .{
             .parent = parent_key,
             .token = token,
             .pos = @intCast(pos),
             .edge_logp = edge_lp,
             .top_ready = false,
             .log_z_top = 0,
-            .h_final = undefined,
         };
-        rmsNorm(node.h_final[0..d], x[0..d], g_buf[0..d]);
-        self.nodes[idx] = node;
+        rmsNorm(self.hFinalSlice(idx), x[0..d], g_buf[0..d]);
         self.putChild(parent_key, token, idx);
         return idx;
     }

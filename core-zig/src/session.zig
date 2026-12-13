@@ -367,9 +367,9 @@ pub const Engine = struct {
         if (self.english_load_failed) return null;
         const path = self.english_path orelse return null;
         self.english_load_failed = true; // one attempt: a missing file stays missing
-        const tsv = storage.read(self.io, self.gpa, path) orelse return null;
-        defer self.gpa.free(tsv);
-        self.english_lexicon = english_mod.EnglishLexicon.create(self.gpa, tsv) catch return null;
+        const tsv = storage.TextFile.open(self.io, self.gpa, path) orelse return null;
+        defer tsv.release(self.gpa);
+        self.english_lexicon = english_mod.EnglishLexicon.create(self.gpa, tsv.slice()) catch return null;
         self.english_load_failed = false;
         return self.english_lexicon;
     }
@@ -664,7 +664,7 @@ pub const Session = struct {
     // MARK: Host API
 
     const arena_retain_limit: usize = 256 * 1024;
-    const arena_idle_limit: usize = 64 * 1024;
+    const arena_idle_limit: usize = 16 * 1024;
 
     pub fn rawPhonetic(self: *Session) ![]const u8 {
         _ = self.result_arena.reset(.{ .retain_with_limit = arena_retain_limit });
@@ -1657,8 +1657,10 @@ pub const Session = struct {
         self.clearRetypeBefore();
         self.retypes.clearRetainingCapacity();
         self.unpicked_top = null;
-        _ = self.pick_arena.reset(.{ .retain_with_limit = arena_idle_limit });
-        for (&self.arenas) |*a| _ = a.reset(.{ .retain_with_limit = arena_idle_limit });
+        _ = self.pick_arena.reset(.free_all);
+        _ = self.arenas[1 - self.cur].reset(.free_all);
+        _ = self.arenas[self.cur].reset(.{ .retain_with_limit = arena_idle_limit });
+        _ = self.view_arena.reset(.{ .retain_with_limit = arena_idle_limit });
     }
 
     fn resetPicks(self: *Session) void {
