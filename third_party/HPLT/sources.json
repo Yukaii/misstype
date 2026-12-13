@@ -21,39 +21,88 @@
   },
   "notes": "--ambiguity toneless counts pairs whose second word shares its reading with tones dropped (a superset of the 2026-10-12 build). Exporting the same pairs.tsv with --ambiguity reading --top-pairs 200000 reproduces the previous homophone.bin bit for bit (sha256 fda8d3167e5ca7c4e4c18a5f9a30ee1d7f7aa7144a16126d4ecaf8b11c840207); the 300,000-pair table contains all of its pairs plus 100,000 cross-tone ones.",
   "word_model": {
-    "description": "Resources/word_model.bin: MSTL v1 unified word bigram+trigram model (10,000,000 gain-ranked bigrams + 2,000,000 gain-ranked trigrams across 941,926 contexts, 64,012,316 bytes) counted over all documents of the four pinned shards; documents with a Simplified->Traditional conversion marker (tools/word_lm.py CONVERTED) count 0.6, native documents 1; modified Kneser-Ney smoothing with Kneser-Ney continuation unigrams (2026-12-12). The lattice uses the 10M bigram table and the N-best reranker adds the 2M trigrams.",
-    "segmentation": "the pinned segmentation lexicon plus Resources/place_names.tsv (Open Government Data License v1, third_party/TaiwanOpenData) and Resources/local_phrases.tsv (the 2026-12-08 everyday vocabulary), so every supplement word has corpus counts",
-    "excluded": "Han runs equal to an evaluation sentence, or to a 4+ character Han run inside one (tools/first_choice_eval.py cv-legacy, tools/eval/typing_corpus.tsv; 2,494 lines, sha256 092f7aff7bbbd815898e151bcdb304d0eafa6b0cbf8046ed62985db12e566f3d; 22,259 runs) are not counted",
+    "description": "Resources/word_model.bin: MSTL v2 unified word bigram+trigram model (2-level CSR, 8,000,000 gain-ranked bigrams + 2,500,000 gain-ranked trigrams across 1,165,319 contexts, 55,006,392 bytes) with an embedded MSNM v1 per-row int8 character causal Transformer reranker (d=256, L=4, H=4, ff=640, V=4608 tied 2-level adaptive softmax, 3.56M params, 3,651,092 bytes; header flags |= 2) in one 58,657,484-byte file (2026-12-13). Counted over 32 pinned 2022 cc22 HPLT 2.0 zho_Hant shards filtered to pure Tier-0 native Taiwan documents (zero converted documents), with exact integer modified Kneser-Ney smoothing.",
+    "shards": {
+      "zho_Hant/train-01460-of-01722.parquet": "702630dba0fd50b55f96a28a86673075a94727b49e8ef1e7aea56f143f49a4f6",
+      "zho_Hant/train-01465-of-01722.parquet": "eaa976745b997387dc555939e10b50662e63dda259da5eacb52748c670b1958a",
+      "zho_Hant/train-01475-of-01722.parquet": "9932705ecbcc17dbe797cd710940e0acae6d014b8c1a0ea02867d6405a201bc9",
+      "zho_Hant/train-01480-of-01722.parquet": "cd33eca04aa80b3e7db1d588e5e68baf67fd641c4ad6640429a71341268cbb92",
+      "zho_Hant/train-01490-of-01722.parquet": "d4b5c1bbc1ec28df58e883f3543e50ae4661dd27762b89d5f00e64f6385e1a00",
+      "zho_Hant/train-01495-of-01722.parquet": "7a84ce482eea9a5c7c129cd550cfb3cc759ba50ea7ec4d6375514e10b583b68f",
+      "zho_Hant/train-01505-of-01722.parquet": "8cbfe6bf790d77ce9a97056607a046d46e0c1600756a0c6b090a61380d7272d1",
+      "zho_Hant/train-01510-of-01722.parquet": "5ba520a4972a402989a621fc0b4e6dca52f153f82f3dfee9a12ac3b42ed801dc",
+      "zho_Hant/train-01520-of-01722.parquet": "7d78ce6887e1c0769403a40985c23065ae4158d3cabf2331284a9db7481d7c95",
+      "zho_Hant/train-01525-of-01722.parquet": "1700618d3972e3f296c9123604426166f1f09dfd6bfbd78d02eec4fc5e445050",
+      "zho_Hant/train-01535-of-01722.parquet": "36f52464624b0d403ce10e80bae79bb3377b6ac300545089560c51d131aaa210",
+      "zho_Hant/train-01540-of-01722.parquet": "37a1f09f5a961cfa7349f03838794360260e18fe3e87b17d4767e527e136fee5",
+      "zho_Hant/train-01550-of-01722.parquet": "021e61a02a15051bd567aa84dd28a403076ca2f188c4c4402c017c972f745aea",
+      "zho_Hant/train-01555-of-01722.parquet": "f7de27ac4ad1c8b9084806e4a110f915a18a4a5e72992616fc3699532debe2d5",
+      "zho_Hant/train-01565-of-01722.parquet": "25fec4ef96be5a69d605067eca24a70f551cb0398dd7a0f64a579022b9040704",
+      "zho_Hant/train-01570-of-01722.parquet": "4e915bd6e87c7209a32cbc2705335997c61608a76a132198e71bcb3b4a9794c2",
+      "zho_Hant/train-01580-of-01722.parquet": "c7860537eaab72bb518ce9bb71798e3ffc259a037502b1a0e03b52611ad8d9e0",
+      "zho_Hant/train-01585-of-01722.parquet": "2daf1f32e423a5f9ee6e695145c649c26c8bb2bf025f8dbae6e3db5ab7ca30d7",
+      "zho_Hant/train-01590-of-01722.parquet": "c23e962eec4277d97a3dd558822fedc44777f94a54cc6993d91202b03009b3e1",
+      "zho_Hant/train-01595-of-01722.parquet": "930bf712089dec4cfecaa77044f8b06d928d3c1306509c1f0c2d2c4d210415cd",
+      "zho_Hant/train-01600-of-01722.parquet": "ad1531ed8d39dc704b2e39d08ad59da79bf62da251255215c02e70b9074497f9",
+      "zho_Hant/train-01605-of-01722.parquet": "b75fcf6e42aa39305a741e15b27ce3cf260643c089572f028aefe6a96ff7f740",
+      "zho_Hant/train-01610-of-01722.parquet": "97afab98e1c582970ec9248c4059d51a3222ae6b066f5bbfc5701a62d7eee4f1",
+      "zho_Hant/train-01612-of-01722.parquet": "f041c37da6b24ca4b4c0bda89b8d3260bf3e35be168006fecc7343355403e9e9",
+      "zho_Hant/train-01615-of-01722.parquet": "2e823d04656c92d52435cb68035bd323e6c1ac341e82e1d5a137d51f614959bd",
+      "zho_Hant/train-01618-of-01722.parquet": "707cc072e099a9568958d3d076981b1498883e6a8ef079c694bdf639faae76b2",
+      "zho_Hant/train-01620-of-01722.parquet": "26e7219319420068b67e1116aad1d9d979318144913fbbbd84f541a976fd6db4",
+      "zho_Hant/train-01625-of-01722.parquet": "11efc8c9f23e8d0dbbfe08fbf8f2d367bfef05fbfcb4dc2b01932361a2393a21",
+      "zho_Hant/train-01630-of-01722.parquet": "7c8fe8fb6082224b5acc2a4906c4f549a83f3bc9ed742dc32b49b70af73ca9b7",
+      "zho_Hant/train-01635-of-01722.parquet": "89276c2a677e8874079f49524a07ea7cbbfec97ae368b23e3c7f2eb2dc25db69",
+      "zho_Hant/train-01640-of-01722.parquet": "7a1b2736f27da296802d7363cc61e4351eca3255435588b3083372485f4f79e8",
+      "zho_Hant/train-01645-of-01722.parquet": "34d2229d6d036325c01690dab9f3c143e907bd1d444389ecf249192a0458b240"
+    },
+    "segmentation": "the pinned segmentation lexicon plus Resources/place_names.tsv (Open Government Data License v1, third_party/TaiwanOpenData) and Resources/local_phrases.tsv (including the 2026-12-13 modern Taiwan supplement rescued from pinned third_party/McBopomofo BPMFMappings.txt)",
+    "excluded": "Han runs equal to an evaluation sentence, or to a 4+ character Han run inside one (tools/first_choice_eval.py cv-legacy, tools/eval/typing_corpus.tsv, and the held-out 2023 Taiwan dev split from shard 01650; 3,494 sentences, 27,361 runs) are not counted",
     "build": [
-      "python3 tools/nbest_rerank.py exclude --out .cache/rerank/exclude.txt",
-      "uv run --offline --with pyarrow --with numpy --python 3.12 python tools/trigram_lm.py count --extra-lexicon Resources/place_names.tsv --extra-lexicon Resources/local_phrases.tsv --exclude .cache/rerank/exclude.txt --out-dir .cache/rerank/tri-buckets",
-      "uv run --offline --with pyarrow --with numpy --python 3.12 python tools/trigram_lm.py export --buckets .cache/rerank/tri-buckets --weights 1,0.6 --discounts mkn --bi-mode raw --bi-budget 10000000 --budgets 2000000 --out .cache/rerank/models --tag bi10m-mkn"
+      "python3 tools/nbest_rerank.py exclude --out .cache/tw_lm/exclude.txt",
+      "uv run --offline --with pyarrow --with numpy --python 3.12 python tools/trigram_lm.py count --taiwan-filter --tier0-only --extra-lexicon Resources/place_names.tsv --extra-lexicon Resources/local_phrases.tsv --exclude .cache/tw_lm/exclude.txt --out-dir .cache/tw_lm/tri-buckets-32 <32 pinned cc22 shards>",
+      "uv run --offline --with pyarrow --with numpy --python 3.12 python tools/trigram_lm.py export --buckets .cache/tw_lm/tri-buckets-32 --format v2 --weights 1,0 --discounts mkn --bi-mode raw --bi-budget 8000000 --budgets 2500000 --out .cache/tw_lm/models --tag tw32-bi8m",
+      "python3 tools/train_char_lm.py --train .cache/tw_corpus/train.u16 --val .cache/tw_corpus/val.u16 --vocab .cache/tw_corpus/vocab.json --d-model 256 --n-layers 4 --n-heads 4 --d-ff 640 --steps 16000 --out .cache/tw_lm/char_lm_d256_l4.msnm",
+      "python3 tools/train_char_lm.py --train .cache/tw_corpus/train_t0_only.u16 --val .cache/tw_corpus/val.u16 --vocab .cache/tw_corpus/vocab.json --d-model 256 --n-layers 4 --n-heads 4 --d-ff 640 --resume .cache/tw_lm/char_lm_d256_l4.safetensors --steps 6000 --lr 4e-4 --out .cache/tw_lm/char_lm_d256_l4_t0.msnm",
+      "python3 tools/trigram_lm.py pack --mstl .cache/tw_lm/models/tw32-bi8m-2500000.bin --neural .cache/tw_lm/char_lm_d256_l4_t0.msnm --out Resources/word_model.bin"
     ],
     "extra_lexicon_sha256": {
       "Resources/place_names.tsv": "f760a4defd0c0bb7e5a940f17b6d0ef6de278309c90041f24cbe37abde581a3a",
-      "Resources/local_phrases.tsv": "d473274c56dd235124c379c70fe04efdbfb994cc97dce1e5cbee15dfc174af5d"
+      "Resources/local_phrases.tsv": "72e0d768bbe8149524a5edc8abbbd2c7f66d015641af5d3e25ea6c4404f2a467"
     },
     "target_tokens": {
-      "native": 267446433,
-      "converted": 172876435,
-      "weighted": 371172294.0
+      "native": 422045691,
+      "converted": 0,
+      "weighted": 422045691.0
     },
-    "unique_trigrams": 139589474,
-    "converted_documents": 83498,
-    "smoothing": "modified Kneser-Ney: d2=(0.6649, 1.1414, 1.4111) for bigrams, d3=(0.7748, 1.2358, 1.3606) for trigrams; words back off to the continuation probability N1+(., w) / N1+(., .) with one pseudo-count each, while </s>, <unk> and <latin> keep their add-one frequency share; no (*, <unk>) bigram or trigram is retained; direct probabilities quantized to 14-bit (1/512 nat) and trigram backoffs to 16-bit (1/512 nat)",
+    "unique_trigrams": 138479498,
+    "converted_documents": 0,
+    "smoothing": "modified Kneser-Ney on exact integer pure Tier-0 counts: d2=(0.6490, 1.1164, 1.4723) for bigrams, d3=(0.7665, 1.2173, 1.4296) for trigrams; words back off to continuation probability N1+(., w) / N1+(., .) with one pseudo-count each; direct probabilities quantized to 14-bit (1/512 nat) and trigram backoffs to 16-bit (1/512 nat)",
+    "neural_reranker": {
+      "format": "MSNM v1",
+      "embedded_offset": 55006392,
+      "bytes": 3651092,
+      "sha256": "c107573eeb7c32374dfe6f70640777d5757a6c3fd21a1b444630a351d0dde208",
+      "architecture": "4-layer causal RoPE RMSNorm SwiGLU character Transformer (d=256, H=4, ff=640, V=4608 = 512 head + 64x64 tied adaptive softmax, 3.56M params, per-row int8)",
+      "val_loss": 3.98,
+      "val_ppl": 53.51
+    },
     "output": {
-      "Resources/word_model.bin": "485238804999763e0b7033963b0c7b11971eab71f5485e5116415b5c064df649"
+      "Resources/word_model.bin": "5a53c7bbea0cfcd1df4a5685886ee03bfde73c7c8058b90f1f516e7e6d6163e6"
     },
     "previous_output": {
-      "Resources/word_model.bin": "a138df4b11209ee8d49ab948690f32eacaeb28b289878f53972740e3b5e02c3d",
+      "Resources/word_model.bin": "485238804999763e0b7033963b0c7b11971eab71f5485e5116415b5c064df649",
       "mslm_v3_native_sha256": "04998cb5dc27a02c87c7994a5381cfcac0d6d6f5ed693edec49394676e80bda2",
       "mslm_v3_converted_sha256": "5f89dc24984bd0956526a648490cd9843278dcdcb07cff08f7eebe6029f05fc4"
     },
-    "vocabulary": 141265,
-    "bigrams": 10000000,
-    "trigram_contexts": 941926,
-    "trigrams": 2000000,
+    "vocabulary": 153491,
+    "bigrams": 8000000,
+    "trigram_contexts": 1165319,
+    "trigrams": 2500000,
     "weight": 0.5,
-    "eos_weight": 0.0
+    "rerank_trigram_weight": 0.58,
+    "eos_weight": 0.35,
+    "neural_weight": 0.4,
+    "neural_eos_weight": 0.15
   }
 }

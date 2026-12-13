@@ -2963,3 +2963,126 @@ Verification: `zig build test` (333/333 pass); `compare.sh` (1,344/1,344),
 `parity.sh` (43,863/43,863), and `replay.sh` (48,081/48,081) match goldens bit
 for bit (`clean_single_cap` and `rerankTrigrams` activate only with a word
 model). Offline, no LLM.
+
+## Pure Tier-0 modern Taiwan MSTL v2 corpus and lexicon supplement (2026-12-13)
+
+Hypothesis: the shipped `word_model.bin` was counted from the first four HPLT
+shards (`00000`–`00003`, mostly ~2012 crawls with ~39 % Simplified-to-Traditional
+converted web novels and Hong Kong sites), leaving modern Taiwanese vocabulary
+and phrasing under-represented. Filtering 32 pinned 2022 (`cc22`) HPLT 2.0
+`zho_Hant` shards (`01460`–`01645`, strictly excluding `01650` and 3,494 eval
+sentences / 27,361 Han runs) down to pure Tier-0 native Taiwan domains (zero
+converted documents, 422.0M tokens, 138.5M unique trigrams), rescuing 1,559
+missing modern Taiwan words from pinned `third_party/McBopomofo`
+`BPMFMappings.txt` into `Resources/local_phrases.tsv`, and switching to a more
+compact 2-level CSR `MSTL v2` format (8M bigrams + 2.5M trigrams = 55.01 MB vs
+64.01 MB `MSTL v1`) should improve Taiwanese accuracy while shrinking disk size.
+
+Experiments and rejected ideas:
+- **Pure Tier-0 (`--weights 1,0`) vs mixed Tier-1 (`--weights 1,0.5`)**:
+  fractional weight `0.5` caused `np.rint` banker's-rounding artifacts on
+  count-of-counts (`d3[2] = -0.2832`) and lost 0.9–1.2 pp across `cv-legacy`
+  and the held-out 2023 Taiwan dev split (`tw_news` / `tw_chat`, 500 sentences
+  each from excluded shard `01650`). Pure Tier-0 native Taiwan gives exact
+  integer counts and clean MKN discounts `d2=(0.6490, 1.1164, 1.4723)`,
+  `d3=(0.7665, 1.2173, 1.4296)`.
+- **Raising lattice `w_lm` from `0.50` to `0.65`**: regressed `mixed-holdout`
+  by -2.6 pp by shifting Chinese vs English scores. Kept lattice `w_lm = 0.50`
+  and added a score-preserving `rerank_trigram_weight = 0.58` inside
+  `rerankTrigrams` (guarded by `before != .latin`).
+- **Lifting `w * (s_tri - s_lat)` away in `rerankTrigrams`**: removed the
+  trigram backoff penalty on spurious Chinese decodes of English words,
+  dropping `mixed:no-switch | mixed-dev` by -4.6 pp. Kept
+  `base_score += w * (s_tri - s_lat)` and lifted only the extra trigram weight
+  `(w_tri - w) * s_tri` plus right-boundary terms.
+- **Calibrating `Resources/place_names.tsv` from Taiwan corpus counts**:
+  regressed `cv-legacy` by -0.2 pp (`87.4 -> 87.2 %`) because rare village
+  names fell too low. Reverted; kept `place_names.tsv` untouched.
+- **No-LM `local_phrases.tsv` collision check**: adding 2-char `這部` (`-11.7`),
+  `這台` (`-12.0`), and `凱基` (`-13.465`) caused 34 no-LM `typing_eval`
+  regressions because the 2-char span deduplicated away `[這][部]`/`[這][台]`
+  and bypassed `homophone.bin`'s 2-span bonus (`homophoneClass`), while exact
+  `ㄎㄞˇ-ㄐㄧ` (`凱基`) intercepted a tone-3 slip on `開機`. Raising `這部`
+  to `-10.6` and `這台` to `-11.5`/`-12.2` and removing `凱基` brought no-LM
+  `typing_eval --fail-on-regression` back to **0 FEWER / 0 MORE picks** across
+  all 12,600 cases while preserving full with-LM accuracy.
+
+Measurements (55.01 MB `MSTL v2` alone, before neural reranker):
+- `first_choice_eval` `ALL` toned `87.1 -> 88.2 %`, toneless `72.4 -> 74.1 %`;
+  `cv-legacy` toned `85.7 -> 87.2 %`, toneless `68.3 -> 71.1 %`.
+- Held-out 2023 Taiwan dev split (excluded shard `01650`, 500 each): `tw_news`
+  toned `73.0 -> 80.2 %` (+7.2 pp), `tw_chat` toned `75.8 -> 78.6 %` (+2.8 pp).
+
+## Embedded pure-Zig int8 character Transformer reranker (`MSNM v1`) and latency optimization (2026-12-13)
+
+Hypothesis: remaining single-character homophone errors (`藥/要`, `署/數`,
+`建置/建制`, `她/他`, `他跑得很快`) require longer character-level semantic
+context beyond word trigrams. A compact 3.65 MB per-row int8 4-layer causal
+character Transformer (`d=256, L=4, H=4, ff=640`, 3.56M params, 2-level tied
+adaptive softmax `V = 4608 = 512 + 64×64`, clause-isolated causal RoPE
+attention) trained on the same pinned HPLT Taiwan shards (Stage 1: 16k steps
+general Taiwan -> `val_loss 4.0189`, `ppl 55.64`; Stage 2: 6k-step fine-tune
+on 330.3M pure Tier-0 native Taiwan tokens -> `val_loss 3.9800`, `ppl 53.51`)
+and embedded directly inside `Resources/word_model.bin` (`MSTL v2` header
+`flags |= 2`, total **58.66 MB**, still 5.35 MB smaller than `main`'s 64.01 MB)
+should deliver a large accuracy jump while staying at or below `main`'s per-key
+p95 latency and memory footprint.
+
+Implementation and speed optimizations (`core-zig/src/neural_lm.zig`,
+`trigram_lm.zig`, `word_model.zig`, `lexicon.zig`, `english.zig`, `capi.zig`,
+`dev.zig`, `tools/train_char_lm.py`, `tools/trigram_lm.py pack`):
+- **Pure-Zig `MSNM v1` engine (`neural_lm.zig`)**: zero external runtime
+  dependencies; 16-wide portable SIMD `matvecI8` plus ARM64 `.dotprod` `sdot`
+  fast path (bit-exact unit test against scalar); vectorized `rmsNorm`,
+  `quantizeAct`, `logSumExp`, and attention; 256-node persistent f16
+  prefix-trie KV-cache (`need_logp = false` skips output projection on prefix
+  characters).
+- **2-pass right-boundary EOS & mixed-English guards (`lexicon.zig`,
+  `english.zig`)**: Pass 1 scores `body_logp` (`w_nn = 0.40`, `margin = 3.2`,
+  `max_cands = 5`) with zero leaf Transformer passes; Pass 2 runs `<eos>`/`<latin>`
+  (`w_nn_eos = 0.15`) only when >=2 candidates stay within 1.5 nats. Skips
+  `rerankNeural` on `<= 2`-syllable tails after `.latin` (`review一下`), treats
+  `.latin` prefix as `<bos>`, and sets `.rerank_neural = false` on discarded
+  split probes in `english.zig` `mixedPass` (reranking only surviving winners).
+- **Bit-identical lattice & table speedups**: `LogCache.slots = 1 << 15`,
+  branchless `csel` binary search in `trigram_lm.zig`, `need_span_key` guard,
+  `max_prefix_score` pre-filter, `model_history` register memo, and branchless
+  trie `child()` lookup.
+- **Shared defaults (`Lexicon.applyDefaultModelWeights`)**: called identically
+  by `capi.zig` and `dev.zig`, auto-installing embedded `MSNM v1` zero-copy on
+  `MSTL v2` adoption (`w_lm = 0.50`, `w_eos = 0.35`, `w_tri = 0.58`,
+  `w_nn = 0.40`, `w_nn_eos = 0.15`).
+
+Final measurements vs `main @ 4f50d97` (ReleaseFast, Apple M3, exact app-parity
+env `MISSTYPE_RESOURCES`, `MISSTYPE_WORD_LM`, `MISSTYPE_WORD_LM_WEIGHT=0.5`,
+offline, deterministic, no LLM):
+
+| Metric | Baseline (`4f50d97`) | Final (`58.66 MB` MSTL v2 + MSNM v1) | Delta |
+|---|---:|---:|---:|
+| `Resources/word_model.bin` on disk | 64.01 MB | **58.66 MB** | -5.35 MB (-8.4 %) |
+| Runtime assets (`.cache/res/`) on disk | 74.59 MB | **69.30 MB** | -5.29 MB (-7.1 %) |
+| `first_choice_eval` `ALL` toned (sent / char / @N) | 86.1 / 97.5 / 96.2 % | **90.7 / 98.3 / 98.0 %** | +4.6 / +0.8 / +1.8 pp |
+| `first_choice_eval` `ALL` toneless (sent / char / @N) | 71.3 / 92.9 / 91.6 % | **78.3 / 94.9 / 93.3 %** | +7.0 / +2.0 / +1.7 pp |
+| `first_choice_eval` `cv-legacy` toned / toneless | 84.2 / 67.7 % | **89.6 / 75.8 %** | +5.4 / +8.1 pp |
+| `first_choice_eval` `corpus:dev` toned / toneless | 96.9 / 88.9 % | **95.6 / 91.2 %** | -1.3 / +2.3 pp |
+| `first_choice_eval` `corpus:holdout` toned / toneless | 92.8 / 85.2 % | **95.3 / 87.3 %** | +2.5 / +2.1 pp |
+| Held-out 2023 `tw_news` toned / toneless (vs Step 2) | 73.0 / 46.4 % | **83.0 / 58.6 %** | +10.0 / +12.2 pp |
+| Held-out 2023 `tw_chat` toned / toneless (vs Step 2) | 75.8 / 56.0 % | **82.2 / 66.2 %** | +6.4 / +10.2 pp |
+| `typing_eval` `zh \| dev` exact / picks / fix | 83.6 % / 1.35 / 0.43 | **83.6 % / 1.36 / 0.36** | +0.0 pp / -0.07 fix |
+| `typing_eval` `zh \| holdout` exact / picks / fix | 81.1 % / 1.96 / 0.53 | **82.9 % / 1.64 / 0.41** | +1.8 pp / -0.32 picks |
+| `typing_eval` `zh \| clean` / `clean-toneless` / `measured` | 94.8 / 86.8 / 90.6 % | **95.2 / 88.2 / 91.6 %** | +0.4 / +1.4 / +1.0 pp |
+| `typing_eval` `ALL \| mixed-dev` exact / picks | 60.8 % / 0.91 | **62.3 % / 0.74** | +1.5 pp / -0.17 |
+| `typing_eval` `ALL \| mixed-holdout` exact / picks | 55.7 % / 1.47 | **56.7 % / 1.26** | +1.0 pp / -0.21 |
+| `typing_eval` `mixed:no-switch` dev / ho | 73.8 / 69.9 % | **74.3 / 70.6 %** | +0.5 / +0.7 pp |
+| `typing_eval` `mixed:shift-first` dev / ho | 83.2 / 77.8 % | **86.3 / 78.8 %** | +3.1 / +1.0 pp |
+| `typing_eval` picks delta (12,600 cases, with LM) | — | **370 FEWER / 235 MORE** | +135 net |
+| `typing_eval` picks delta (12,600 cases, no LM) | — | **0 FEWER / 0 MORE** | 0 regressions |
+| `bench_zh` p50 / p95 / p99 / max (mixed off, ms) | 0.148 / 1.346 / 2.394 / 7.910 | **0.157 / 1.336–1.344 / 2.361 / 5.675** | faster p95/p99/max |
+| `bench_zh` p50 / p95 / p99 / max (mixed on, ms) | 0.155 / 1.956 / 5.172 / 46.117 | **0.168 / 1.860 / 4.868 / 37.311** | -4.9 % p95 |
+| `bench_zh` peak footprint (mixed off / on) | 57.90 / 144.11 MB | **45.14 / 77.41 MB** | -22.0 / -46.3 % |
+| `bench_zh` max RSS (mixed off / on) | 124.67 / 224.74 MB | **91.17 / 128.50 MB** | -26.9 / -42.8 % |
+| C ABI `replay` peak footprint / RSS (`conformance.txt`) | 61.60 / 126.89 MB | **28.11 / 84.50 MB** | -54.4 / -33.4 % |
+
+All six golden files (`decode.tsv`, `parity.tsv.gz`, `replay_{100,400}_{1,487}.txt.gz`)
+were regenerated and reviewed (40 lines changed in `decode.tsv`, mainly `這份`
+from the Taiwan phrase supplement). Offline, deterministic, no LLM.
