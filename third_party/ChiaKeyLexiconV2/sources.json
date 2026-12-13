@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/chiakich/ChiaKey-Lexicon-V2",
+  "release_tag": "stats-2026.12.12b",
+  "license": "CC-BY-4.0",
+  "files": {
+    "v2-stats-2026.12.12b.tar.zst": "3583d4748d076b871379293648a0c7060e3f59719b321fa75fb0e9edd1af4b00"
+  },
+  "used_members": [
+    "all-c4.tsv",
+    "start-*.tsv",
+    "end-*.tsv"
+  ]
+}

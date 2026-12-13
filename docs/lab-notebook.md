@@ -3291,3 +3291,95 @@ Golden files (`parity.tsv.gz`, `replay_{100,400}_{1,487}.txt.gz`; `decode.tsv`
 unchanged) and `tools/baseline/typing_eval.json` were regenerated and reviewed;
 `recovery_test.zig` adds regression coverage for all three forgiving-input
 repairs (338/338 `zig build test` pass). Offline, deterministic, no LLM.
+
+## Taiwan CC BY 4.0 corpus n-gram interpolation under `MSNM v1` (2026-12-13)
+
+Hypothesis: interpolating Taiwan-specific CC BY 4.0 unigram/bigram corpus
+statistics (government press releases, Legislative Yuan gazettes, court rulings,
+law database, PTT, Plurk, zh-TW Wikipedia) mixed 70/30 with libchewing's CC BY
+4.0 `static_lm.arpa` into `MSTL v2`'s unigram and bigram tables—while keeping
+the exact 153,491-word vocabulary, 8,000,000-bigram budget, 2,500,000 trigrams,
+and embedded 3.65 MB int8 `MSNM v1` reranker—improves top-16 candidate recall
+and first-choice ranking at zero size, memory, or latency cost.
+
+Gate 1 (oracle recall on `first_choice_eval`, `fbcdd12` baseline, ReleaseFast,
+full `MSTL v2 + MSNM v1` at `w_lm = 0.5`; `@32` measured with a temporary
+`beam_width = 32` build):
+- **Toned**: `ALL` (n=2,462) `@1 = 91.02 %`, `@4 = 96.51 %`, `@16 = 98.01 %`
+  (`@32 = 98.42 %`); `corpus:dev` `97.35 / 100.00 / 100.00 / 100.00 %`;
+  `corpus:holdout` `96.19 / 100.00 / 100.00 / 100.00 %`; `cv-legacy`
+  `89.70 / 95.70 / 97.55 / 98.05 %`.
+- **Toneless**: `ALL` `@1 = 79.45 %`, `@4 = 89.07 %`, `@16 = 93.38 %`
+  (`@32 = 95.04 %`); `corpus:dev` `93.81 / 98.67 / 100.00 / 100.00 %`;
+  `corpus:holdout` `88.56 / 97.88 / 99.58 / 99.58 %`; `cv-legacy`
+  `76.75 / 86.95 / 91.90 / 93.95 %`.
+- Verdict: **PASS** — toneless recall@16 sits at `91.90 %` on `cv-legacy` /
+  `93.38 %` overall (well below 99 %), and `MSTL v2` supplies ~58 % of the
+  fused score before `MSNM v1`.
+
+Method (`tools/mix_word_lm.py`, run with `python3 -I`; attribution in
+`THIRD_PARTY_NOTICES.md` and `third_party/`):
+- Strictly uses CC BY 4.0 aggregate count tables (`all-c4.tsv`, `start-*.tsv`,
+  `end-*.tsv`) and CC BY 4.0 `static_lm.arpa`; never ingests LGPL word lists or
+  CC BY-ND readings. Every token is mapped strictly by FNV-1a 64-bit hash onto
+  our existing 153,491-word `MSTL v2` vocabulary (105,509 unigrams and
+  10,116,020 raw>=2 bigrams matched from the Taiwan stats; 84,650 unigrams and
+  1,418,566 bigrams from `static_lm.arpa`).
+- Balanced Taiwan register weights (~26 % Plurk, ~35 % PTT, ~16 % LY,
+  ~16 % News+Press, ~6 % Wiki, ~1 % Law/Judicial) blended 70/30 with
+  `static_lm.arpa`, Kneser-Ney continuation unigrams, scale-invariant absolute
+  discounting (`D = 0.75`), `min_raw = 5` (keeping BOS/EOS tables and full
+  weighted row denominators), linear interpolation `alpha = 0.50` (unigrams,
+  strictly over words with `u_E > 0` so unattested lexicon phrases and special
+  tokens keep exact base mass) and `beta = 0.35` (bigrams, keeping `<latin>`
+  and `<unk>` transitions untouched and pinning `<latin>` pairs from the 8M
+  gain-ranked pruning budget).
+- Exact same file size (`58,657,484` bytes, +0 B), exact same `MSNM v1`
+  trailer, zero Zig core changes.
+
+Rejected ablations (dev/holdout only):
+- **Joint-probability and log-linear bigram mixing**: both regressed toneless
+  first-choice accuracy (`-0.57` to `-0.85 pp`, McNemar `p = 0.029`).
+- **True unigram denominator `max(ck_uni, row_wc)`**: over-discounted `d_ck`
+  due to OOV followers and punctuation boundaries, hurting toneless (`-0.12` to
+  `-0.28 pp`).
+- **Unweighted / natural source weights (Plurk=1x)**: lost colloquial Taiwan
+  gains (`typing_eval` `80 FEWER / 107 MORE`, `zh | toneless -0.4 pp`,
+  `mixed-holdout -0.7 pp`).
+- **Dropping BOS/EOS (`start-*.tsv`, `end-*.tsv`)**: lost `-0.25 pp` toneless.
+- **No `min_raw` floor (`min_raw = 2`) or low `beta = 0.10..0.25`**: low-count
+  Plurk pairs multiplied by 4–10x spiked above backoff (`傳給 -> 我媽` raw=3),
+  hurting `mixed-dev` (`-1.2 pp`); raising `min_raw = 5` removed those spikes
+  while keeping the full colloquial lift, whereas `min_raw >= 8`, two-tier
+  `beta_new <= 0.15`, or tight trust-region clipping (`tau <= 2.0`) over-pruned
+  tail bigrams and regressed `zh | toneless` (`-0.4` to `-0.8 pp`).
+
+Measurements vs `fbcdd12` (ReleaseFast, Apple M3, `MISSTYPE_RESOURCES`,
+`MISSTYPE_WORD_LM`, `MISSTYPE_WORD_LM_WEIGHT=0.5`, offline, deterministic,
+no LLM):
+
+| Metric | Baseline (`fbcdd12`) | Final (`exp/climb-ranking-3`) | Delta |
+|---|---:|---:|---:|
+| `Resources/word_model.bin` on disk | 58,657,484 B | **58,657,484 B** | +0 B |
+| `first_choice_eval` `ALL` toned (`@1 / @4 / @8 / @16`) | 91.02 / 96.51 / 97.28 / 98.01 % | **91.31 / 96.83 / 97.36 / 98.05 %** | +0.28 / +0.32 / +0.08 / +0.04 pp (17W/10L, p=0.248) |
+| `first_choice_eval` `ALL` toneless (`@1 / @4 / @8 / @16`) | 79.45 / 89.07 / 91.75 / 93.38 % | **79.61 / 89.24 / 92.20 / 93.50 %** | +0.16 / +0.16 / +0.45 / +0.12 pp (28W/24L, p=0.678) |
+| `first_choice_eval` `corpus:dev` toned / toneless (`@1`) | 97.35 / 93.81 % | **98.23 / 95.13 %** | +0.88 / +1.33 pp |
+| `first_choice_eval` `corpus:holdout` toned / toneless (`@1`) | 96.19 / 88.56 % | **97.03 / 88.56 %** | +0.85 / 0.00 pp (char +0.15 / +0.07 pp) |
+| `first_choice_eval` `cv-legacy` toned / toneless (`@1`) | 89.70 / 76.75 % | **89.85 / 76.80 %** | +0.15 / +0.05 pp (`@8` +0.10 / +0.55 pp) |
+| `first_choice_eval` MSTL-only (`w_nn=0`) `ALL` toned / toneless | 88.99 / 76.24 % | **89.36 / 76.89 %** | +0.37 / +0.65 pp (toneless 46W/30L, p=0.085) |
+| Seeded forgiving eval (1,462 sents) `toned` / `partial_25` / `toneless` | 92.41 / 90.01 / 82.42 % | **92.89 / 90.56 / 82.83 %** | +0.48 / +0.55 / +0.41 pp |
+| Seeded forgiving eval `typo_sub1` / `typo_mixed1` / `typo_tone1` (`@1`) | 63.27 / 72.23 / 83.58 % | **64.09 / 72.44 / 83.86 %** | +0.82 / +0.21 / +0.28 pp |
+| `typing_eval` `zh \| dev` / `holdout` exact % (with LM) | 86.8 / 85.2 % | **87.5 / 85.8 %** | +0.7 / +0.6 pp |
+| `typing_eval` `zh \| clean` / `clean-partial` / `clean-toneless` | 96.7 / 93.9 / 90.5 % | **97.3 / 95.0 / 90.9 %** | +0.6 / +1.1 / +0.4 pp |
+| `typing_eval` `zh \| average` / `partial-tones` / `toneless` / `sloppy` | 89.2 / 82.1 / 79.8 / 53.5 % | **89.8 / 82.9 / 80.1 / 54.1 %** | +0.6 / +0.8 / +0.3 / +0.6 pp |
+| `typing_eval` `mixed:no-switch` `mixed-dev` / `mixed-holdout` (CER) | 74.4 / 70.6 % (7.31 / 8.84 %) | **74.3 / 70.6 % (6.91 / 8.94 %)** | -0.1 / 0.0 pp (dev CER -0.40 pp) |
+| `typing_eval` `ALL \| mixed-dev` / `mixed-holdout` | 62.4 / 56.6 % | **61.7 / 56.7 %** | -0.7 / +0.1 pp (dev CER -0.1 pp) |
+| `typing_eval` picks delta (12,600 cases, with LM / no LM) | — | **120 FEWER / 69 MORE** (LM); **0 / 0** (no LM) | +51 net fewer-pick cases |
+| Interleaved A/B `bench_zh` p50 / p95 / p99 (mixed off, ms) | 0.140 / 1.309 / 2.090 | **0.138 / 1.305 / 2.062** | -0.004 ms p95 |
+| Interleaved A/B `bench_zh` p50 / p95 / p99 (mixed on, ms) | 0.150 / 1.621 / 4.298 | **0.149 / 1.625 / 4.353** | +0.004 ms p95 (noise) |
+| Interleaved A/B `bench_zh` peak fp (mixed off / on, MB) | 27.00 / 34.28 | **26.97 / 35.31** (rep2: 34.80 vs 34.91) | -0.03 MB mixed off |
+
+Verification: `zig build test` passes, golden gates (`compare.sh`, `parity.sh`,
+`replay.sh`) MATCH with zero changes, `swift test` 9/9 pass, Python unittest
+94/94 pass, `typing_eval --baseline tools/baseline/typing_eval.json` (no LM)
+0 FEWER / 0 MORE. Offline, deterministic, no LLM.

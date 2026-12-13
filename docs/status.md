@@ -91,7 +91,19 @@ Last reviewed: 2026-12-13 (latest release v0.6.4, 2026-12-02).
   and holdout 82.9 -> 85.2 % (picks 1.64 -> 1.33, `average` 83.2 -> 89.2 %,
   259 fewer / 9 more picks, mixed steady at 62.4 / 56.8 %), peak footprint
   26.6 MB mixed off / 27.6 MB mixed on (`MisstypeIME --session-trace`
-  19.6–19.8 MB, C ABI `replay` 22.6 MB), and interleaved A/B p95 -4 to -5 %) with
+  19.6–19.8 MB, C ABI `replay` 22.6 MB), and interleaved A/B p95 -4 to -5 %;
+  followed on 2026-12-13 by interpolating CC BY 4.0 Taiwan corpus n-gram
+  statistics and the CC BY 4.0 libchewing bigram LM (`tools/mix_word_lm.py`,
+  `alpha=0.50`, `beta=0.35`, `min_raw=5`, exact same 58.66 MB file and embedded
+  `MSNM v1`): `first_choice_eval` ALL 91.0 -> 91.3 % toned / 79.4 -> 79.6 %
+  toneless (`corpus:dev` 97.3 -> 98.2 / 93.8 -> 95.1 %, `corpus:holdout`
+  96.2 -> 97.0 / 88.6 -> 88.6 %, `cv-legacy` 89.7 -> 89.8 / 76.75 -> 76.80 %),
+  `typing_eval` `zh` dev 86.8 -> 87.5 % and holdout 85.2 -> 85.8 % (all 10
+  personas up, `clean-partial-tones` +1.1 pp, `partial-tones` +0.8 pp,
+  `clean-toneless` +0.4 pp, `toneless` +0.3 pp, 120 fewer / 69 more picks with
+  LM, 0/0 without LM; `mixed:no-switch` 74.3 / 70.6 % with CER -0.4 pp,
+  `mixed-holdout` +0.1 pp), interleaved A/B `bench_zh` p95 1.309 -> 1.305 ms
+  and peak footprint 27.00 -> 26.97 MB mixed off) with
   `place_names.tsv` (33,802 Taiwan road, village and district names, Open
   Government Data License v1), which the core loads only together with the
   model; macOS and Linux bundle both, the web demo does not.
