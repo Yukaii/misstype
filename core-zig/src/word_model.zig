@@ -83,6 +83,13 @@ pub const Table = union(enum) {
             .trigram => |table| table.knows(word),
         };
     }
+    pub fn unknownId(self: Table) u32 {
+        return switch (self) {
+            .full => |table| table.targetId("<unk>"),
+            .sparse => |table| @intCast(table.unknown),
+            .trigram => |table| @intCast(table.unknown),
+        };
+    }
     pub fn conditional(self: Table, h: u32, w: u32) f64 {
         return switch (self) {
             .full => |table| table.conditional(h, w),
@@ -102,7 +109,7 @@ pub const LogCache = struct {
     keys: [slots]u64 = @splat(empty),
     values: [slots]f64 = undefined,
 
-    pub const slots = 1 << 14;
+    pub const slots = 1 << 15;
     const empty = std.math.maxInt(u64);
 
     pub fn logConditional(cache: *LogCache, table: Table, h: u32, w: u32) f64 {
@@ -132,7 +139,7 @@ test "a rebased table scores like a fresh parse of the copy" {
         const slices: []const []const u8 = switch (moved) {
             .full => |t| &.{ t.words, t.pairs },
             .sparse => |t| &.{ t.words, t.pairs, t.offsets },
-            .trigram => |t| &.{ t.words, t.bi_offsets, t.bi_entries, t.ctx_keys, t.ctx_bo, t.ctx_offsets, t.tri_entries },
+            .trigram => |t| &.{ t.words, t.bi_offsets, t.bi_entries, t.ctx_keys, t.ctx_bo, t.tri_w1_offsets, t.ctx_w2_bo, t.ctx_offsets, t.tri_entries, t.neural_bytes },
         };
         for (slices) |s| if (s.len > 0) {
             try std.testing.expect(@intFromPtr(s.ptr) >= @intFromPtr(copy.ptr) and @intFromPtr(s.ptr) + s.len <= @intFromPtr(copy.ptr) + copy.len);

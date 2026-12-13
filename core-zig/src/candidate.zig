@@ -40,8 +40,12 @@ pub const Span = struct {
     /// syllable range) are homophones. `no_node` for raw readings and spans
     /// rebuilt outside the decoder.
     node: u32 = no_node,
+    /// Word-model target ID resolved during lattice decoding (`no_lm` when
+    /// unset or raw), so trigram rerank avoids re-hashing every word.
+    lm: u32 = no_lm,
 
     pub const no_node: u32 = std.math.maxInt(u32);
+    pub const no_lm: u32 = std.math.maxInt(u32);
 };
 
 /// Original raw-key ranges reinterpreted as English by the mixed pass.
@@ -60,6 +64,9 @@ pub const Candidate = struct {
     /// Added by the recovery lane (`Lexicon.recover`): a typo reading
     /// placed below the first candidate, in room of its own.
     recovered: bool = false,
+    /// Same-length single-repair recovery candidate eligible for calibrated
+    /// LM-backed promotion in `decodeComposition` (internal; cleared before return).
+    promotable: bool = false,
     /// Word-model ID of the last word, set and read only inside one
     /// `Lexicon.decodeOptions` (its history for the next word).
     lm_history: u32 = 0,

@@ -32,136 +32,319 @@ pub const max_keys = 48;
 pub const raw_key_cost = 5.0;
 
 pub const EnglishLexicon = struct {
-    arena: std.heap.ArenaAllocator,
-    scores: std.StringHashMapUnmanaged(f64) = .empty,
-    /// Words of at least `fuzzy_min_length`, by themselves and by every
-    /// one-letter deletion (symmetric delete), as runs of `postings`.
-    delete_index: std.StringHashMapUnmanaged(Run) = .empty,
-    postings: []const []const u8 = &.{},
+    gpa: Allocator,
+    /// Flat UTF-8 bytes of all distinct words in file order.
+    word_buf: []u8 = &.{},
+    /// Byte offsets into `word_buf` (`word_count + 1`).
+    word_off: []u32 = &.{},
+    /// Score of each word in file order (`word_count`).
+    word_score: []f64 = &.{},
+    /// Word IDs sorted lexicographically by word text (`word_count`), for
+    /// exact lookup without hash-map overhead.
+    word_by_lex: []u32 = &.{},
+    /// Symmetric-delete index: sorted 64-bit hashes of every unique delete
+    /// key (`key_count`), their posting slices in `postings`, and the deleted
+    /// byte offset (`no_del` = full word) within the first posted word so no
+    /// separate 2+ MB key-string buffer is needed.
+    del_hash: []u64 = &.{},
+    del_post_start: []u32 = &.{},
+    del_pos: []u8 = &.{},
+    /// Word IDs in ascending file order per delete key.
+    postings: []u32 = &.{},
 
-    pub const Run = struct { start: u32, len: u32 };
+    const no_del: u8 = std.math.maxInt(u8);
+
+    const ParsedRow = struct {
+        word: []const u8,
+        score: f64,
+        order: u32,
+    };
+
+    const DelPair = struct {
+        hash: u64,
+        wid: u32,
+        pos: u8,
+    };
+
+    fn hashBytes(s: []const u8) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        for (s) |b| h = (h ^ b) *% 0x100000001b3;
+        return h;
+    }
+
+    fn hashDelete(w: []const u8, pos: u8) u64 {
+        if (pos == no_del) return hashBytes(w);
+        var h: u64 = 0xcbf29ce484222325;
+        for (w[0..pos]) |b| h = (h ^ b) *% 0x100000001b3;
+        for (w[pos + 1 ..]) |b| h = (h ^ b) *% 0x100000001b3;
+        return h;
+    }
+
+    fn deleteKeyLen(w: []const u8, pos: u8) usize {
+        return if (pos == no_del) w.len else w.len - 1;
+    }
+
+    inline fn deleteKeyByte(w: []const u8, pos: u8, i: usize) u8 {
+        return if (pos == no_del or i < pos) w[i] else w[i + 1];
+    }
+
+    fn deleteKeyOrder(a_w: []const u8, a_pos: u8, b_w: []const u8, b_pos: u8) std.math.Order {
+        const a_len = deleteKeyLen(a_w, a_pos);
+        const b_len = deleteKeyLen(b_w, b_pos);
+        const n = @min(a_len, b_len);
+        for (0..n) |i| {
+            const ac = deleteKeyByte(a_w, a_pos, i);
+            const bc = deleteKeyByte(b_w, b_pos, i);
+            if (ac != bc) return std.math.order(ac, bc);
+        }
+        return std.math.order(a_len, b_len);
+    }
+
+    fn deleteKeyEql(key: []const u8, w: []const u8, pos: u8) bool {
+        if (pos == no_del) return std.mem.eql(u8, key, w);
+        if (key.len + 1 != w.len) return false;
+        return std.mem.eql(u8, key[0..pos], w[0..pos]) and std.mem.eql(u8, key[pos..], w[pos + 1 ..]);
+    }
+
+    pub inline fn wordText(self: *const EnglishLexicon, wid: u32) []const u8 {
+        return self.word_buf[self.word_off[wid]..self.word_off[wid + 1]];
+    }
+
+    pub fn wordCount(self: *const EnglishLexicon) usize {
+        return self.word_score.len;
+    }
+
+    pub fn deleteKeyCount(self: *const EnglishLexicon) usize {
+        return self.del_hash.len;
+    }
+
+    pub fn compactBytes(self: *const EnglishLexicon) usize {
+        return self.word_buf.len +
+            self.word_off.len * @sizeOf(u32) +
+            self.word_score.len * @sizeOf(f64) +
+            self.word_by_lex.len * @sizeOf(u32) +
+            self.del_hash.len * @sizeOf(u64) +
+            self.del_post_start.len * @sizeOf(u32) +
+            self.del_pos.len * @sizeOf(u8) +
+            self.postings.len * @sizeOf(u32);
+    }
+
+    pub fn scoreOf(self: *const EnglishLexicon, typed: []const u8) ?f64 {
+        var lo: usize = 0;
+        var hi = self.word_by_lex.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const wid = self.word_by_lex[mid];
+            switch (std.mem.order(u8, self.wordText(wid), typed)) {
+                .eq => return self.word_score[wid],
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
 
     /// `word<TAB>ln p` rows.
     pub fn create(gpa: Allocator, tsv: []const u8) !*EnglishLexicon {
         const self = try gpa.create(EnglishLexicon);
-        self.* = .{ .arena = .init(gpa) };
+        self.* = .{ .gpa = gpa };
         errdefer self.destroy();
-        const a = self.arena.allocator();
-        var order: std.ArrayList([]const u8) = .empty;
-        defer order.deinit(gpa);
+
+        const est_rows = if (tsv.len > 0) std.mem.count(u8, tsv, "\n") + 1 else 0;
+        var rows: std.ArrayList(ParsedRow) = try .initCapacity(gpa, est_rows);
+        defer rows.deinit(gpa);
         var lines = std.mem.tokenizeScalar(u8, tsv, '\n');
+        var ord: u32 = 0;
         while (lines.next()) |line| {
             var fields = std.mem.tokenizeScalar(u8, line, '\t');
             const word = fields.next() orelse continue;
             const value = fields.next() orelse continue;
             if (fields.next() != null) continue;
             const score = std.fmt.parseFloat(f64, value) catch continue;
-            const slot = try self.scores.getOrPut(a, word);
-            if (!slot.found_existing) {
-                slot.key_ptr.* = try a.dupe(u8, word);
-                try order.append(gpa, slot.key_ptr.*);
-            }
-            slot.value_ptr.* = score;
+            try rows.append(gpa, .{ .word = word, .score = score, .order = ord });
+            ord += 1;
         }
-        // Builder-only deduplication and variants must not live as long as
-        // the dictionary. Reuse scratch between words; index owns new keys.
-        var scratch: std.heap.ArenaAllocator = .init(gpa);
-        defer scratch.deinit();
-        // Count first, then fill one exact array in file order: growable
-        // per-key lists left most of their slots empty, and WASM memory
-        // never shrinks, so building big and compacting would not help.
-        var filled: [][]const u8 = &.{};
-        for ([_]BuildPass{ .count, .fill }) |pass| {
-            for (order.items) |word| {
-                if (unicode.characterCount(word) < fuzzy_min_length) continue;
-                _ = scratch.reset(.retain_capacity);
-                const temporary = scratch.allocator();
-                try self.index(pass, filled, word, word);
-                var seen: std.StringHashMapUnmanaged(void) = .empty;
-                for (0..word.len) |i| {
-                    const variant = try std.mem.concat(temporary, u8, &.{ word[0..i], word[i + 1 ..] });
-                    if ((try seen.getOrPut(temporary, variant)).found_existing) continue;
-                    try self.index(pass, filled, variant, word);
-                }
+        if (rows.items.len == 0) return self;
+
+        // Deduplicate: keep first-seen file order and last-seen score.
+        std.mem.sortUnstable(ParsedRow, rows.items, {}, struct {
+            fn lt(_: void, a: ParsedRow, b: ParsedRow) bool {
+                const c = std.mem.order(u8, a.word, b.word);
+                return if (c == .eq) a.order < b.order else c == .lt;
             }
-            if (pass == .count) {
-                var total: u32 = 0;
-                var runs = self.delete_index.valueIterator();
-                while (runs.next()) |run| {
-                    run.start = total;
-                    total += run.len;
-                    run.len = 0;
-                }
-                filled = try a.alloc([]const u8, total);
+        }.lt);
+        var unique_count: usize = 0;
+        var total_word_bytes: usize = 0;
+        for (rows.items) |row| {
+            if (unique_count > 0 and std.mem.eql(u8, rows.items[unique_count - 1].word, row.word)) {
+                rows.items[unique_count - 1].score = row.score;
+            } else {
+                rows.items[unique_count] = row;
+                unique_count += 1;
+                total_word_bytes += row.word.len;
             }
         }
-        self.postings = filled;
+        rows.shrinkRetainingCapacity(unique_count);
+        std.mem.sortUnstable(ParsedRow, rows.items, {}, struct {
+            fn lt(_: void, a: ParsedRow, b: ParsedRow) bool {
+                return a.order < b.order;
+            }
+        }.lt);
+
+        self.word_buf = try gpa.alloc(u8, total_word_bytes);
+        self.word_off = try gpa.alloc(u32, unique_count + 1);
+        self.word_score = try gpa.alloc(f64, unique_count);
+        self.word_by_lex = try gpa.alloc(u32, unique_count);
+        var off: u32 = 0;
+        for (rows.items, 0..) |row, i| {
+            self.word_off[i] = off;
+            @memcpy(self.word_buf[off..][0..row.word.len], row.word);
+            off += @intCast(row.word.len);
+            self.word_score[i] = row.score;
+            self.word_by_lex[i] = @intCast(i);
+        }
+        self.word_off[unique_count] = off;
+        std.mem.sortUnstable(u32, self.word_by_lex, self, struct {
+            fn lt(lex: *const EnglishLexicon, a: u32, b: u32) bool {
+                return std.mem.order(u8, lex.wordText(a), lex.wordText(b)) == .lt;
+            }
+        }.lt);
+        rows.clearAndFree(gpa);
+
+        // Count delete pairs first so the temporary pair array never reallocs.
+        var total_pairs: usize = 0;
+        for (0..unique_count) |i| {
+            const w = self.wordText(@intCast(i));
+            if (unicode.characterCount(w) < fuzzy_min_length or w.len >= no_del) continue;
+            total_pairs += 1;
+            for (0..w.len) |pos| {
+                if (pos > 0 and w[pos] == w[pos - 1]) continue;
+                total_pairs += 1;
+            }
+        }
+        if (total_pairs == 0) return self;
+
+        var pairs = try gpa.alloc(DelPair, total_pairs);
+        defer gpa.free(pairs);
+        var p_idx: usize = 0;
+        for (0..unique_count) |i| {
+            const wid: u32 = @intCast(i);
+            const w = self.wordText(wid);
+            if (unicode.characterCount(w) < fuzzy_min_length or w.len >= no_del) continue;
+            pairs[p_idx] = .{ .hash = hashDelete(w, no_del), .wid = wid, .pos = no_del };
+            p_idx += 1;
+            for (0..w.len) |pos| {
+                if (pos > 0 and w[pos] == w[pos - 1]) continue;
+                const dpos: u8 = @intCast(pos);
+                pairs[p_idx] = .{ .hash = hashDelete(w, dpos), .wid = wid, .pos = dpos };
+                p_idx += 1;
+            }
+        }
+        std.mem.sortUnstable(DelPair, pairs, self, struct {
+            fn lt(lex: *const EnglishLexicon, a: DelPair, b: DelPair) bool {
+                if (a.hash != b.hash) return a.hash < b.hash;
+                const c = deleteKeyOrder(lex.wordText(a.wid), a.pos, lex.wordText(b.wid), b.pos);
+                return if (c == .eq) a.wid < b.wid else c == .lt;
+            }
+        }.lt);
+
+        var key_count: usize = 1;
+        for (1..pairs.len) |i| {
+            const prev = pairs[i - 1];
+            const cur = pairs[i];
+            if (prev.hash != cur.hash or deleteKeyOrder(self.wordText(prev.wid), prev.pos, self.wordText(cur.wid), cur.pos) != .eq) {
+                key_count += 1;
+            }
+        }
+        self.del_hash = try gpa.alloc(u64, key_count);
+        self.del_post_start = try gpa.alloc(u32, key_count + 1);
+        self.del_pos = try gpa.alloc(u8, key_count);
+        self.postings = try gpa.alloc(u32, pairs.len);
+
+        var k_idx: usize = 0;
+        for (pairs, 0..) |cur, i| {
+            const new_key = i == 0 or
+                pairs[i - 1].hash != cur.hash or
+                deleteKeyOrder(self.wordText(pairs[i - 1].wid), pairs[i - 1].pos, self.wordText(cur.wid), cur.pos) != .eq;
+            if (new_key) {
+                self.del_hash[k_idx] = cur.hash;
+                self.del_post_start[k_idx] = @intCast(i);
+                self.del_pos[k_idx] = cur.pos;
+                k_idx += 1;
+            }
+            self.postings[i] = cur.wid;
+        }
+        self.del_post_start[key_count] = @intCast(pairs.len);
         return self;
     }
 
-    const BuildPass = enum { count, fill };
-
-    fn index(self: *EnglishLexicon, pass: BuildPass, filled: [][]const u8, key: []const u8, word: []const u8) !void {
-        switch (pass) {
-            .count => {
-                const a = self.arena.allocator();
-                const slot = try self.delete_index.getOrPut(a, key);
-                if (!slot.found_existing) {
-                    slot.key_ptr.* = try a.dupe(u8, key);
-                    slot.value_ptr.* = .{ .start = 0, .len = 0 };
-                }
-                slot.value_ptr.len += 1;
-            },
-            .fill => {
-                const run = self.delete_index.getPtr(key).?;
-                filled[run.start + run.len] = word;
-                run.len += 1;
-            },
+    /// Word IDs indexed under a symmetric-delete key, in file order.
+    pub fn indexedIds(self: *const EnglishLexicon, key: []const u8) []const u32 {
+        if (self.del_hash.len == 0) return &.{};
+        const h = hashBytes(key);
+        var lo: usize = 0;
+        var hi = self.del_hash.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.del_hash[mid] < h) lo = mid + 1 else hi = mid;
         }
-    }
-
-    /// Words indexed under a symmetric-delete key, in file order.
-    pub fn indexed(self: *const EnglishLexicon, key: []const u8) []const []const u8 {
-        const run = self.delete_index.get(key) orelse return &.{};
-        return self.postings[run.start..][0..run.len];
+        while (lo < self.del_hash.len and self.del_hash[lo] == h) : (lo += 1) {
+            const start = self.del_post_start[lo];
+            if (deleteKeyEql(key, self.wordText(self.postings[start]), self.del_pos[lo])) {
+                return self.postings[start..self.del_post_start[lo + 1]];
+            }
+        }
+        return &.{};
     }
 
     pub fn destroy(self: *EnglishLexicon) void {
-        const gpa = self.arena.child_allocator;
-        self.arena.deinit();
+        const gpa = self.gpa;
+        gpa.free(self.word_buf);
+        gpa.free(self.word_off);
+        gpa.free(self.word_score);
+        gpa.free(self.word_by_lex);
+        gpa.free(self.del_hash);
+        gpa.free(self.del_post_start);
+        gpa.free(self.del_pos);
+        gpa.free(self.postings);
         gpa.destroy(self);
     }
 
     pub fn isEmpty(self: *const EnglishLexicon) bool {
-        return self.scores.count() == 0;
+        return self.word_score.len == 0;
     }
 
     pub const Match = struct { word: []const u8, score: f64, edits: u8 };
 
     /// Exact word, or words one edit away, best score first.
     pub fn matches(self: *const EnglishLexicon, arena: Allocator, typed: []const u8, fuzzy: bool) ![]Match {
-        if (self.scores.get(typed)) |score| {
+        if (self.scoreOf(typed)) |score| {
             const out = try arena.alloc(Match, 1);
             out[0] = .{ .word = typed, .score = score, .edits = 0 };
             return out;
         }
         if (!fuzzy or typed.len < fuzzy_min_length - 1) return &.{};
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
         var out: std.ArrayList(Match) = .empty;
-        var keys: std.ArrayList([]const u8) = .empty;
-        try keys.append(arena, typed);
-        var variants: std.StringHashMapUnmanaged(void) = .empty;
-        for (0..typed.len) |i| {
-            const variant = try std.mem.concat(arena, u8, &.{ typed[0..i], typed[i + 1 ..] });
-            if ((try variants.getOrPut(arena, variant)).found_existing) continue;
-            try keys.append(arena, variant);
+        for (self.indexedIds(typed)) |wid| {
+            if ((try seen.getOrPut(arena, wid)).found_existing) continue;
+            const word = self.wordText(wid);
+            if (withinOneEdit(typed, word)) {
+                try out.append(arena, .{ .word = word, .score = self.word_score[wid], .edits = 1 });
+            }
         }
-        for (keys.items) |key| {
-            for (self.indexed(key)) |word| {
-                if ((try seen.getOrPut(arena, word)).found_existing) continue;
-                if (withinOneEdit(typed, word)) if (self.scores.get(word)) |score| {
-                    try out.append(arena, .{ .word = word, .score = score, .edits = 1 });
-                };
+        var var_buf: [max_span_length]u8 = undefined;
+        const variant_slice = if (typed.len <= var_buf.len) var_buf[0 .. typed.len - 1] else try arena.alloc(u8, typed.len - 1);
+        for (0..typed.len) |i| {
+            if (i > 0 and typed[i] == typed[i - 1]) continue;
+            @memcpy(variant_slice[0..i], typed[0..i]);
+            @memcpy(variant_slice[i..], typed[i + 1 ..]);
+            for (self.indexedIds(variant_slice)) |wid| {
+                if ((try seen.getOrPut(arena, wid)).found_existing) continue;
+                const word = self.wordText(wid);
+                if (withinOneEdit(typed, word)) {
+                    try out.append(arena, .{ .word = word, .score = self.word_score[wid], .edits = 1 });
+                }
             }
         }
         std.mem.sort(Match, out.items, {}, struct {
@@ -284,7 +467,8 @@ pub fn mixedPass(decoder: *const Lexicon, arena: Allocator, keys: []const Key, e
     }.lt);
     const chosen_spans = spans.items[0..@min(spans.items.len, max_spans)];
 
-    var h: Hypotheses = .{ .decoder = decoder, .arena = arena, .keys = keys, .spans = chosen_spans, .opts = opts };
+    defer _ = decoder.mixed_scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+    var h: Hypotheses = .{ .decoder = decoder, .arena = arena, .scratch = decoder.mixed_scratch, .keys = keys, .spans = chosen_spans, .opts = opts };
     if (chosen_spans.len == 0) {
         return .{ .candidates = if (opts.include_plain) try h.get(&.{}) else &.{}, .plain_score = null };
     }
@@ -300,21 +484,58 @@ pub fn mixedPass(decoder: *const Lexicon, arena: Allocator, keys: []const Key, e
     if (opts.include_plain) try subsets.append(arena, &.{});
     try extendSubsets(arena, &subsets, chosen_spans, survivors.items, &.{}, 0);
 
-    var best: std.StringArrayHashMapUnmanaged(MixedCandidate) = .empty;
+    const Entry = struct { cand: MixedCandidate, subset: []const usize };
+    var best: std.StringArrayHashMapUnmanaged(Entry) = .empty;
     for (subsets.items) |subset| {
         for (try h.get(subset)) |c| {
             const slot = try best.getOrPut(arena, c.sentence.text);
-            if (slot.found_existing and slot.value_ptr.score >= c.score) continue;
-            slot.value_ptr.* = c;
+            if (slot.found_existing and slot.value_ptr.cand.score >= c.score) continue;
+            slot.value_ptr.* = .{ .cand = c, .subset = subset };
         }
     }
-    const out = try arena.dupe(MixedCandidate, best.values());
-    std.mem.sort(MixedCandidate, out, {}, struct {
-        fn lt(_: void, a: MixedCandidate, b: MixedCandidate) bool {
-            return if (a.score == b.score) unicode.lessThan(a.sentence.text, b.sentence.text) else a.score > b.score;
+    const entries = try arena.dupe(Entry, best.values());
+    std.mem.sort(Entry, entries, {}, struct {
+        fn lt(_: void, a: Entry, b: Entry) bool {
+            return if (a.cand.score == b.cand.score) unicode.lessThan(a.cand.sentence.text, b.cand.sentence.text) else a.cand.score > b.cand.score;
         }
     }.lt);
-    return .{ .candidates = out[0..@min(out.len, 16)], .plain_score = plain_score };
+
+    // Since neural reranking is score-preserving on the top candidate, all split
+    // probes ran with `.rerank_neural = false` without affecting split selection.
+    // Rerank only the surviving winning subset(s).
+    const need_rerank = entries.len > 0 and
+        (opts.include_plain or entries[0].cand.score >= plain_score - suggest_window) and
+        decoder.neural_model != null and decoder.neural_weight > 0;
+    if (need_rerank) {
+        var rr_best: std.StringArrayHashMapUnmanaged(MixedCandidate) = .empty;
+        var seen_subs: [4][]const usize = undefined;
+        var seen_n: usize = 0;
+        const lim = @min(entries.len, 4);
+        for (entries[0..lim]) |e| {
+            if (seen_n > 0 and !opts.include_plain and entries[0].cand.score - e.cand.score >= suggest_window) break;
+            const dup_sub = for (seen_subs[0..seen_n]) |s| {
+                if (std.mem.eql(usize, s, e.subset)) break true;
+            } else false;
+            if (dup_sub) continue;
+            seen_subs[seen_n] = e.subset;
+            seen_n += 1;
+            for (try h.compute(e.subset, true)) |c| {
+                const slot = try rr_best.getOrPut(arena, c.sentence.text);
+                if (slot.found_existing and slot.value_ptr.score >= c.score) continue;
+                slot.value_ptr.* = c;
+            }
+        }
+        const rr_out = try arena.dupe(MixedCandidate, rr_best.values());
+        std.mem.sort(MixedCandidate, rr_out, {}, struct {
+            fn lt(_: void, a: MixedCandidate, b: MixedCandidate) bool {
+                return if (a.score == b.score) unicode.lessThan(a.sentence.text, b.sentence.text) else a.score > b.score;
+            }
+        }.lt);
+        return .{ .candidates = rr_out[0..@min(rr_out.len, 16)], .plain_score = plain_score };
+    }
+    const out = try arena.alloc(MixedCandidate, @min(entries.len, 16));
+    for (entries[0..out.len], out) |e, *o| o.* = e.cand;
+    return .{ .candidates = out, .plain_score = plain_score };
 }
 
 fn extendSubsets(arena: Allocator, subsets: *std.ArrayList([]const usize), spans: []const SpanWord, survivors: []const usize, chosen: []const usize, from: usize) !void {
@@ -336,6 +557,7 @@ fn extendSubsets(arena: Allocator, subsets: *std.ArrayList([]const usize), spans
 const Hypotheses = struct {
     decoder: *const Lexicon,
     arena: Allocator,
+    scratch: *std.heap.ArenaAllocator,
     keys: []const Key,
     spans: []const SpanWord,
     opts: PassOptions,
@@ -343,14 +565,15 @@ const Hypotheses = struct {
 
     fn get(h: *Hypotheses, subset: []const usize) ![]MixedCandidate {
         for (h.memo.items) |m| if (std.mem.eql(usize, m.subset, subset)) return m.result;
-        const result = try h.compute(subset);
+        const result = try h.compute(subset, false);
         try h.memo.append(h.arena, .{ .subset = try h.arena.dupe(usize, subset), .result = result });
         return result;
     }
 
-    fn compute(h: *Hypotheses, subset: []const usize) ![]MixedCandidate {
-        const arena = h.arena;
-        const chosen = try arena.alloc(SpanWord, subset.len);
+    fn compute(h: *Hypotheses, subset: []const usize, rerank: bool) ![]MixedCandidate {
+        const sa = h.scratch.allocator();
+        defer _ = h.scratch.reset(.{ .retain_with_limit = 256 * 1024 });
+        const chosen = try sa.alloc(SpanWord, subset.len);
         for (subset, chosen) |i, *c| c.* = h.spans[i];
         std.mem.sort(SpanWord, chosen, {}, struct {
             fn lt(_: void, a: SpanWord, b: SpanWord) bool {
@@ -365,44 +588,45 @@ const Hypotheses = struct {
             if (span) |s| {
                 // A typo'd span renders the corrected word, once, at its start.
                 if (index == s.range.start) {
-                    for (s.word) |ch| _ = try c.appendLatin(arena, &.{ch});
+                    for (s.word) |ch| _ = try c.appendLatin(sa, &.{ch});
                 }
             } else switch (key) {
-                .latin => |ch| _ = try c.appendLatin(arena, &.{ch}),
-                .literal => |l| _ = try c.appendLiteral(arena, @import("punctuation.zig").literals[l]),
+                .latin => |ch| _ = try c.appendLatin(sa, &.{ch}),
+                .literal => |l| _ = try c.appendLiteral(sa, @import("punctuation.zig").literals[l]),
                 .key => |k| {
                     if (k == ' ') {
-                        _ = try c.appendSpace(arena);
+                        _ = try c.appendSpace(sa);
                     } else {
-                        _ = try c.append(arena, k);
+                        _ = try c.append(sa, k);
                     }
                 },
             }
         }
-        const pending = (try c.parsed(arena)).pending;
-        const cut = if (h.opts.live_tail) try h.decoder.livePendingCut(arena, pending, false, h.opts.tone_tolerance) else pending.len;
+        const pending = (try c.parsed(sa)).pending;
+        const cut = if (h.opts.live_tail) try h.decoder.livePendingCut(sa, pending, false, h.opts.tone_tolerance) else pending.len;
         var tail: std.ArrayList(u8) = .empty;
-        for (pending[cut..]) |k| try tail.appendSlice(arena, keyboard.symbol(k).?);
+        for (pending[cut..]) |k| try tail.appendSlice(sa, keyboard.symbol(k).?);
         const tail_count: f64 = @floatFromInt(pending.len - cut);
-        const decoded = try h.decoder.decodeSegments(arena, try c.segments(arena), pending[0..cut], .{
+        const decoded = try h.decoder.decodeSegments(sa, try c.segments(sa), pending[0..cut], .{
             .fuzzy = h.opts.fuzzy,
             .tone_tolerance = h.opts.tone_tolerance,
             .user_lexicon = h.opts.user_lexicon,
             .recover = false,
+            .rerank_neural = rerank,
         });
         var extra: f64 = 0;
         for (chosen) |s| extra = extra + s.score - h.opts.switch_penalty;
         extra = extra - raw_key_cost * tail_count;
         const n = @min(decoded.len, 2);
-        const out = try arena.alloc(MixedCandidate, n);
-        const english_spans = try arena.alloc(@import("candidate.zig").EnglishSpan, chosen.len);
+        const out = try h.arena.alloc(MixedCandidate, n);
+        const english_spans = try h.arena.alloc(@import("candidate.zig").EnglishSpan, chosen.len);
         for (chosen, english_spans) |s, *span| span.* = .{ .keys = s.range, .exact = s.exact };
         for (decoded[0..n], out) |sentence, *o| {
-            var shown = sentence;
+            var shown = try sentence.deepCopy(h.arena);
             shown.english_spans = english_spans;
             if (tail.items.len > 0) {
-                shown.text = try std.mem.concat(arena, u8, &.{ sentence.text, tail.items });
-                shown.utf16_len = sentence.utf16_len + unicode.utf16Len(tail.items);
+                shown.text = try std.mem.concat(h.arena, u8, &.{ shown.text, tail.items });
+                shown.utf16_len = shown.utf16_len + unicode.utf16Len(tail.items);
             }
             o.* = .{ .sentence = shown, .score = sentence.score + extra };
         }
@@ -496,18 +720,15 @@ test "English deletion keys survive builder scratch reuse without duplicate post
     const english = try EnglishLexicon.create(std.testing.allocator, source);
     defer english.destroy();
     @memset(source, 0); // Neither dictionary nor index borrows the input.
-    const shared = english.indexed("etter");
+    const shared = english.indexedIds("etter");
     try std.testing.expectEqual(@as(usize, 3), shared.len);
-    for (shared, [_][]const u8{ "letter", "better", "setter" }) |got, want|
-        try std.testing.expectEqualStrings(want, got);
-    const repeated = english.indexed("leter");
+    for (shared, [_][]const u8{ "letter", "better", "setter" }) |wid, want|
+        try std.testing.expectEqualStrings(want, english.wordText(wid));
+    const repeated = english.indexedIds("leter");
     try std.testing.expectEqual(@as(usize, 1), repeated.len);
-    try std.testing.expectEqualStrings("letter", repeated[0]);
+    try std.testing.expectEqualStrings("letter", english.wordText(repeated[0]));
     // Every posting slot is used exactly once: no growth slack.
-    var used: usize = 0;
-    var runs = english.delete_index.valueIterator();
-    while (runs.next()) |run| used += run.len;
-    try std.testing.expectEqual(english.postings.len, used);
+    try std.testing.expectEqual(english.postings.len, english.del_post_start[english.deleteKeyCount()]);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const matches = try english.matches(arena.allocator(), "leter", true);

@@ -42,6 +42,39 @@ pub fn unmap(bytes: Mapped) void {
     if (can_map) std.posix.munmap(bytes);
 }
 
+/// Read-only UTF-8 text resource: file-backed mapping where the host allows
+/// it (zero heap allocation / dirty footprint), falling back to a heap read.
+pub const TextFile = union(enum) {
+    mapped: Mapped,
+    heap: []u8,
+
+    pub fn open(io: Io, gpa: Allocator, path: []const u8) ?TextFile {
+        if (mapBytes(io, path)) |m| {
+            if (!std.unicode.utf8ValidateSlice(m)) {
+                unmap(m);
+                return null;
+            }
+            return .{ .mapped = m };
+        }
+        const data = read(io, gpa, path) orelse return null;
+        return .{ .heap = data };
+    }
+
+    pub fn slice(self: TextFile) []const u8 {
+        return switch (self) {
+            .mapped => |m| m,
+            .heap => |b| b,
+        };
+    }
+
+    pub fn release(self: TextFile, gpa: Allocator) void {
+        switch (self) {
+            .mapped => |m| unmap(m),
+            .heap => |b| gpa.free(b),
+        }
+    }
+};
+
 /// Whole file as raw bytes (binary resources; `read` only accepts UTF-8).
 pub fn readBytes(io: Io, gpa: Allocator, path: []const u8) ?[]u8 {
     return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch null;

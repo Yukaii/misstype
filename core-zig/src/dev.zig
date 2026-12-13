@@ -58,10 +58,10 @@ const Cli = struct {
         return core.storage.read(self.io, self.gpa, path);
     }
 
-    fn resourceFile(self: Cli, dir: []const u8, name: []const u8) !?[]u8 {
+    fn resourceText(self: Cli, dir: []const u8, name: []const u8) !?core.storage.TextFile {
         const path = try std.fs.path.join(self.gpa, &.{ dir, name });
         defer self.gpa.free(path);
-        return self.read(path);
+        return core.storage.TextFile.open(self.io, self.gpa, path);
     }
 
     fn resourceDir(self: Cli) []const u8 {
@@ -73,33 +73,42 @@ const Cli = struct {
     /// The shipping decoder, as LexiconLoader builds it.
     fn loadDecoder(self: Cli) !*core.Lexicon {
         const dir = self.resourceDir();
-        const lexicon_tsv = (try self.resourceFile(dir, "lexicon.tsv")) orelse {
+        const lexicon_tsv = (try self.resourceText(dir, "lexicon.tsv")) orelse {
             std.debug.print("misstype-dev: no lexicon.tsv in {s} (set --resources or MISSTYPE_RESOURCES)\n", .{dir});
             std.process.exit(1);
         };
-        defer self.gpa.free(lexicon_tsv);
-        const supplement = (try self.resourceFile(dir, "local_phrases.tsv")) orelse try self.gpa.dupe(u8, "");
-        defer self.gpa.free(supplement);
-        const toneless = (try self.resourceFile(dir, "toneless.tsv")) orelse try self.gpa.dupe(u8, "");
-        defer self.gpa.free(toneless);
+        defer lexicon_tsv.release(self.gpa);
+        const supplement = try self.resourceText(dir, "local_phrases.tsv");
+        defer if (supplement) |s| s.release(self.gpa);
+        const toneless = try self.resourceText(dir, "toneless.tsv");
+        defer if (toneless) |t| t.release(self.gpa);
         // place_names.tsv rides with a word model, as in the C ABI loader.
-        const places = (if (std.c.getenv("MISSTYPE_WORD_LM") != null) try self.resourceFile(dir, "place_names.tsv") else null) orelse try self.gpa.dupe(u8, "");
-        defer self.gpa.free(places);
-        const lexicon = try core.Lexicon.create(self.gpa, &.{ lexicon_tsv, supplement, places }, toneless);
-        // Optional homophone word-bigram table (binary).
-        const homophone_path = try std.fs.path.join(self.gpa, &.{ dir, "homophone.bin" });
-        defer self.gpa.free(homophone_path);
-        if (core.storage.readBytes(self.io, self.gpa, homophone_path)) |bytes| {
-            defer self.gpa.free(bytes);
-            if (std.c.getenv("MISSTYPE_NO_HOMOPHONE") == null) lexicon.setHomophoneTable(bytes) catch {
-                std.debug.print("misstype-dev: ignoring malformed homophone.bin\n", .{});
-            };
-            if (std.c.getenv("MISSTYPE_HOMOPHONE_WEIGHT")) |w|
-                lexicon.homophone_weight = std.fmt.parseFloat(f64, std.mem.span(w)) catch lexicon.homophone_weight;
-            if (std.c.getenv("MISSTYPE_TONELESS_SEGMENT_WEIGHT")) |w|
-                lexicon.toneless_segment_weight = std.fmt.parseFloat(f64, std.mem.span(w)) catch lexicon.toneless_segment_weight;
-            if (std.c.getenv("MISSTYPE_TONELESS_HOMOPHONE_WEIGHT")) |w|
-                lexicon.toneless_homophone_weight = std.fmt.parseFloat(f64, std.mem.span(w)) catch lexicon.toneless_homophone_weight;
+        const places = if (std.c.getenv("MISSTYPE_WORD_LM") != null) try self.resourceText(dir, "place_names.tsv") else null;
+        defer if (places) |p| p.release(self.gpa);
+        const lexicon = try core.Lexicon.create(self.gpa, &.{
+            lexicon_tsv.slice(),
+            if (supplement) |s| s.slice() else "",
+            if (places) |p| p.slice() else "",
+        }, if (toneless) |t| t.slice() else "");
+        // Optional homophone word-bigram table (binary): skipped when a word
+        // model replaces it (unless homophone-in-search is explicitly active).
+        const want_homophone = std.c.getenv("MISSTYPE_NO_HOMOPHONE") == null and
+            (std.c.getenv("MISSTYPE_WORD_LM") == null or std.c.getenv("MISSTYPE_HOMOPHONE_IN_SEARCH") != null);
+        if (want_homophone) {
+            const homophone_path = try std.fs.path.join(self.gpa, &.{ dir, "homophone.bin" });
+            defer self.gpa.free(homophone_path);
+            if (core.storage.readBytes(self.io, self.gpa, homophone_path)) |bytes| {
+                defer self.gpa.free(bytes);
+                lexicon.setHomophoneTable(bytes) catch {
+                    std.debug.print("misstype-dev: ignoring malformed homophone.bin\n", .{});
+                };
+                if (std.c.getenv("MISSTYPE_HOMOPHONE_WEIGHT")) |w|
+                    lexicon.homophone_weight = std.fmt.parseFloat(f64, std.mem.span(w)) catch lexicon.homophone_weight;
+                if (std.c.getenv("MISSTYPE_TONELESS_SEGMENT_WEIGHT")) |w|
+                    lexicon.toneless_segment_weight = std.fmt.parseFloat(f64, std.mem.span(w)) catch lexicon.toneless_segment_weight;
+                if (std.c.getenv("MISSTYPE_TONELESS_HOMOPHONE_WEIGHT")) |w|
+                    lexicon.toneless_homophone_weight = std.fmt.parseFloat(f64, std.mem.span(w)) catch lexicon.toneless_homophone_weight;
+            }
         }
         if (std.c.getenv("MISSTYPE_HOMOPHONE_IN_SEARCH")) |w|
             lexicon.homophone_in_search = try std.fmt.parseFloat(f64, std.mem.span(w));
@@ -136,7 +145,7 @@ const Cli = struct {
             }
             const weight = if (std.c.getenv("MISSTYPE_WORD_LM_WEIGHT")) |w| try std.fmt.parseFloat(f64, std.mem.span(w)) else 0;
             if (!std.math.isFinite(weight) or weight < 0 or weight > 1) return error.BadWordModelWeight;
-            lexicon.word_model_weight = weight;
+            lexicon.applyDefaultModelWeights(weight);
         }
         if (std.c.getenv("MISSTYPE_RERANK_LM")) |path| {
             if (core.storage.mapBytes(self.io, std.mem.span(path))) |mapped| {
@@ -158,6 +167,49 @@ const Cli = struct {
             const weight = try std.fmt.parseFloat(f64, std.mem.span(w));
             if (!std.math.isFinite(weight)) return error.BadRerankEosWeight;
             lexicon.rerank_eos_weight = weight;
+        }
+        if (std.c.getenv("MISSTYPE_RERANK_TRIGRAM_WEIGHT")) |w| {
+            const weight = try std.fmt.parseFloat(f64, std.mem.span(w));
+            if (!std.math.isFinite(weight) or weight < 0) return error.BadWordModelWeight;
+            lexicon.rerank_trigram_weight = weight;
+        }
+        if (std.c.getenv("MISSTYPE_NEURAL_LM")) |path| {
+            if (core.storage.mapBytes(self.io, std.mem.span(path))) |mapped| {
+                const table = core.neural_lm.Table.parse(mapped) catch |err| {
+                    core.storage.unmap(mapped);
+                    return err;
+                };
+                try lexicon.adoptMappedNeuralModel(table, mapped);
+            } else {
+                const bytes = core.storage.readBytes(self.io, self.gpa, std.mem.span(path)) orelse return error.MissingNeuralModel;
+                const table = core.neural_lm.Table.parse(bytes) catch |err| {
+                    self.gpa.free(bytes);
+                    return err;
+                };
+                try lexicon.adoptNeuralModel(table, bytes);
+            }
+        }
+        if (lexicon.neural_model != null) {
+            if (std.c.getenv("MISSTYPE_NEURAL_WEIGHT")) |w| {
+                lexicon.neural_weight = try std.fmt.parseFloat(f64, std.mem.span(w));
+            } else if (std.c.getenv("MISSTYPE_NEURAL_LM") != null) {
+                lexicon.neural_weight = 0.5;
+            }
+            if (std.c.getenv("MISSTYPE_NEURAL_EOS_WEIGHT")) |w| {
+                lexicon.neural_eos_weight = try std.fmt.parseFloat(f64, std.mem.span(w));
+            }
+            if (std.c.getenv("MISSTYPE_NEURAL_MARGIN")) |m| {
+                lexicon.neural_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
+            }
+            if (std.c.getenv("MISSTYPE_NEURAL_MAX_CANDS")) |n| {
+                lexicon.neural_max_cands = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+            }
+        }
+        if (std.c.getenv("MISSTYPE_RECOVER_PROMOTE_MARGIN")) |m| {
+            lexicon.recover_promote_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_CAP")) |n| {
+            lexicon.decode_clean_toneless_cap = try std.fmt.parseInt(usize, std.mem.span(n), 10);
         }
         return lexicon;
     }
@@ -276,6 +328,54 @@ fn decode(cli: Cli, keys: []const u8) !void {
         }
     }
     if (cli.value("--replay")) |expected| try replay(cli, a, lexicon, composition, expected, if (user_lexicon) |*u| u else null);
+}
+
+/// `--decode-batch FILE` (`-` = stdin): one KEYS string per line, lexicon
+/// loaded once. Prints each `--decode [--align]` block separated by an empty
+/// line (like `--touch-batch`).
+fn decodeBatch(cli: Cli, path: []const u8) !void {
+    const data = if (std.mem.eql(u8, path, "-"))
+        try readStdin(cli)
+    else
+        cli.read(path) orelse return usageError("cannot read", path);
+    defer cli.gpa.free(data);
+    const lexicon = try cli.loadDecoder();
+    defer lexicon.destroy();
+    const want_align = cli.flag("--align");
+    const ms = struct {
+        fn of(from: Io.Timestamp, to: Io.Timestamp) f64 {
+            return @as(f64, @floatFromInt(from.durationTo(to).nanoseconds)) / 1e6;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(cli.gpa);
+    defer arena.deinit();
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw_line| {
+        const keys = std.mem.trimEnd(u8, raw_line, "\r");
+        if (keys.len == 0) continue;
+        _ = arena.reset(.{ .retain_with_limit = 256 * 1024 });
+        const a = arena.allocator();
+        const started = Io.Timestamp.now(cli.io, .awake);
+        const composition = try compose(a, keys);
+        const parsed = try composition.parsed(a);
+        const segments = try composition.segments(a);
+        const results = try lexicon.decodeSegments(a, segments, parsed.pending, .{});
+        const done = Io.Timestamp.now(cli.io, .awake);
+        try cli.print("entries={d} user=0 load_ms=0 decode_ms={d}\n", .{ lexicon.entry_count, ms.of(started, done) });
+        for (results) |candidate| {
+            try cli.print("{s}\t", .{candidate.text});
+            try writeDouble(cli, a, candidate.score);
+            try cli.print("\trepairs={d} unresolved={d}", .{ candidate.repairs, candidate.unresolved });
+            if (want_align) {
+                try cli.print("\talign=", .{});
+                for (candidate.alignment, 0..) |span, i| {
+                    try cli.print("{s}{d}-{d}:{d}-{d}", .{ if (i == 0) "" else ",", span.syllables.start, span.syllables.end, span.chars.start, span.chars.end });
+                }
+            }
+            try cli.print("\n", .{});
+        }
+        try cli.print("\n", .{});
+    }
 }
 
 // MARK: - Cursor replay (tools/cursor_replay.py)
@@ -916,6 +1016,8 @@ pub fn main(init: std.process.Init) !void {
         try cli.print("{t}\n", .{@import("builtin").mode});
     } else if (cli.value("--decode")) |keys| {
         try decode(cli, keys);
+    } else if (cli.value("--decode-batch")) |path| {
+        try decodeBatch(cli, path);
     } else if (cli.value("--session-trace")) |keys| {
         try trace(cli, keys);
     } else if (cli.value("--session-batch")) |path| {

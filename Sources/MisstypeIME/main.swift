@@ -234,16 +234,16 @@ final class MisstypeInputController: IMKInputController {
         let view = session.view
         guard view != rendered else { return }
         if view.showsCandidates {
-            candidatePanel.update(candidates: view.candidates,
-                                  selected: view.selected,
-                                  keyLabels: view.selectionKeys,
-                                  keysActive: view.keysActive,
-                                  pageSize: view.pageSize,
-                                  style: MisstypePrefs.panelStyle,
-                                  anchor: caretAnchor(client, length: view.preedit.utf16.count),
-                                  mark: view.mark)
+            candidatePanel().update(candidates: view.candidates,
+                                    selected: view.selected,
+                                    keyLabels: view.selectionKeys,
+                                    keysActive: view.keysActive,
+                                    pageSize: view.pageSize,
+                                    style: MisstypePrefs.panelStyle,
+                                    anchor: caretAnchor(client, length: view.preedit.utf16.count),
+                                    mark: view.mark)
         } else {
-            candidatePanel.hidePanel()
+            candidatePanelStorage?.hidePanel()
         }
         if view.preedit != rendered.preedit || view.caret != rendered.caret || view.mark != rendered.mark
             || view.segments != rendered.segments || view.focus != rendered.focus {
@@ -445,9 +445,17 @@ guard NSClassFromString("MisstypeInputController") != nil,
 }
 /// Active controller for panel click routing (controllers are per-client).
 weak var activeController: MisstypeInputController?
-var candidatePanel = CandidatesPanel(onPick: { index in
-    activeController?.pickCandidate(at: index)
-})
+/// Created lazily on first candidate display so an idle IME (or default
+/// auto-show-off typing) pays no AppKit/CoreAnimation memory for the panel.
+var candidatePanelStorage: CandidatesPanel?
+func candidatePanel() -> CandidatesPanel {
+    if let existing = candidatePanelStorage { return existing }
+    let created = CandidatesPanel(onPick: { index in
+        activeController?.pickCandidate(at: index)
+    })
+    candidatePanelStorage = created
+    return created
+}
 extension NSApplication {
     @objc func openPreferences(_ sender: Any?) {
         Runtime.debugLog("[ime] NSApp openPreferences called")
@@ -474,4 +482,4 @@ prefsObserver = DistributedNotificationCenter.default().addObserver(
 if CommandLine.arguments.contains("--preferences") {
     SettingsWindow.shared.show()
 }
-withExtendedLifetime((server, candidatePanel)) { app.run() }
+withExtendedLifetime(server) { app.run() }

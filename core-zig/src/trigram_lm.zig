@@ -1,9 +1,9 @@
-//! MSTL v1: compact or float32 Kneser-Ney word trigram model (tools/trigram_lm.py).
+//! MSTL v1 / v2: compact or float32 Kneser-Ney word trigram model (tools/trigram_lm.py).
 //!
 //! Layout (all little-endian, no padding):
 //!   Header (44 bytes):
 //!     [0..4]   "MSTL"
-//!     [4..8]   ver_flags: u32   (version = low 16 bits == 1; flags = high 16 bits, bit 0 = float32)
+//!     [4..8]   ver_flags: u32   (version = low 16 bits == 1 or 2; flags = high 16 bits, bit 0 = float32 [v1 only])
 //!     [8..12]  n_vocab: u32     (3 <= n <= 2^18)
 //!     [12..16] m_bi: u32        (0 = side-table using external bigram; >0 = embedded bigrams)
 //!     [16..20] n_ctx: u32       (number of trigram contexts (w1, w2))
@@ -16,17 +16,21 @@
 //!     bi_entries:
 //!       quantized: m_bi * 4 bytes u32 ((w2 << 14) | q), direct = exp(-q / 512)
 //!       float32:   m_bi * 8 bytes (w2: u32, direct: f32)
-//!   Trigram contexts (n_ctx records, sorted by ctx_key = (w1 << 18) | w2):
-//!     ctx_keys (n_ctx * 8 bytes): u64
-//!     ctx_bo:
-//!       quantized: n_ctx * 2 bytes u16 (q_bo), bo3 = exp(-q_bo / 512)
-//!       float32:   n_ctx * 4 bytes f32 (bo3)
-//!     ctx_offsets ((n_ctx + 1) * 4 bytes): u32
+//!   Trigram contexts:
+//!     v1 (n_ctx records, sorted by ctx_key = (w1 << 18) | w2):
+//!       ctx_keys (n_ctx * 8 bytes): u64
+//!       ctx_bo (quantized: n_ctx * 2 bytes u16; float32: n_ctx * 4 bytes f32)
+//!       ctx_offsets ((n_ctx + 1) * 4 bytes): u32
+//!     v2 (2-level CSR by w1, quantized only; saves 6 bytes/context and avoids wide binary search):
+//!       tri_w1_offsets ((n_vocab + 1) * 4 bytes): u32
+//!       ctx_w2_bo (n_ctx * 4 bytes): u32 ((w2 << 14) | q_bo14), sorted by w2 per w1
+//!       ctx_offsets ((n_ctx + 1) * 4 bytes): u32
 //!   Trigram entries:
 //!     quantized: m_tri * 4 bytes u32 ((w3 << 14) | q), direct3 = exp(-q / 512)
 //!     float32:   m_tri * 8 bytes (w3: u32, direct3: f32)
 const std = @import("std");
 const full = @import("word_lm.zig");
+const neural_lm = @import("neural_lm.zig");
 
 const header_len: usize = 44;
 const id_bits: u5 = 18;
@@ -41,8 +45,11 @@ pub const Table = struct {
     bi_entries: []const u8,
     ctx_keys: []const u8,
     ctx_bo: []const u8,
+    tri_w1_offsets: []const u8 = &.{},
+    ctx_w2_bo: []const u8 = &.{},
     ctx_offsets: []const u8,
     tri_entries: []const u8,
+    neural_bytes: []const u8 = &.{},
     vocabulary: usize,
     m_bi: usize,
     n_ctx: usize,
@@ -50,6 +57,7 @@ pub const Table = struct {
     bos: usize = 0,
     eos: usize = 0,
     unknown: usize = 0,
+    version: u16 = 1,
     float32: bool = false,
 
     fn u16at(b: []const u8, offset: usize) u16 {
@@ -64,8 +72,24 @@ pub const Table = struct {
     fn f32at(b: []const u8, offset: usize) f64 {
         return @as(f32, @bitCast(u32at(b, offset)));
     }
-    fn expQ(q: u32) f64 {
-        return @exp(-@as(f64, @floatFromInt(q)) * q_step);
+    // Split LUT: exp(-q/512) = exp_hi[q>>8] * exp_lo[q&255] for q < 2^14.
+    // 320 f64s (2.5 KB): stays L1-resident and adds negligible binary size.
+    const exp_lo: [256]f64 = blk: {
+        var t: [256]f64 = undefined;
+        for (&t, 0..) |*v, i| v.* = @exp(-@as(f64, @floatFromInt(i)) * q_step);
+        break :blk t;
+    };
+    const exp_hi: [64]f64 = blk: {
+        var t: [64]f64 = undefined;
+        for (&t, 0..) |*v, i| v.* = @exp(-@as(f64, @floatFromInt(i * 256)) * q_step);
+        break :blk t;
+    };
+
+    inline fn expQ(q: u32) f64 {
+        return if (q < (@as(u32, 1) << q_bits))
+            exp_hi[q >> 8] * exp_lo[q & 255]
+        else
+            @exp(-@as(f64, @floatFromInt(q)) * q_step);
     }
     fn word(self: Table, id: usize) []const u8 {
         return self.words[id * 16 ..][0..16];
@@ -114,8 +138,15 @@ pub const Table = struct {
         const ver_flags = u32at(b, 4);
         const version = ver_flags & 0xFFFF;
         const flags = ver_flags >> 16;
-        if (version != 1 or (flags & ~@as(u32, 1)) != 0) return error.BadTrigramModel;
+        if (version == 1) {
+            if ((flags & ~@as(u32, 1)) != 0) return error.BadTrigramModel;
+        } else if (version == 2) {
+            if ((flags & ~@as(u32, 2)) != 0) return error.BadTrigramModel;
+        } else {
+            return error.BadTrigramModel;
+        }
         const is_f32 = (flags & 1) != 0;
+        const has_neural = (flags & 2) != 0;
         const n: usize = u32at(b, 8);
         const m_bi: usize = u32at(b, 12);
         const n_ctx: usize = u32at(b, 16);
@@ -136,28 +167,60 @@ pub const Table = struct {
             bi_ent_start = @intCast(expected);
             expected += @as(u64, m_bi) * entry_bytes;
         }
-        const ctx_keys_start: usize = @intCast(expected);
-        expected += @as(u64, n_ctx) * 8;
-        const ctx_bo_start: usize = @intCast(expected);
-        expected += @as(u64, n_ctx) * bo_bytes;
+        const ctx_sec_start: usize = @intCast(expected);
+        var ctx_keys_slice: []const u8 = &.{};
+        var ctx_bo_slice: []const u8 = &.{};
+        var tri_w1_off_slice: []const u8 = &.{};
+        var ctx_w2_bo_slice: []const u8 = &.{};
+        if (version == 1) {
+            const ctx_keys_start: usize = @intCast(expected);
+            expected += @as(u64, n_ctx) * 8;
+            const ctx_bo_start: usize = @intCast(expected);
+            expected += @as(u64, n_ctx) * bo_bytes;
+            const ctx_end: usize = @intCast(expected);
+            if (ctx_end > b.len) return error.BadTrigramModel;
+            ctx_keys_slice = b[ctx_keys_start..ctx_bo_start];
+            ctx_bo_slice = b[ctx_bo_start..ctx_end];
+        } else {
+            const w1_start: usize = @intCast(expected);
+            expected += (@as(u64, n) + 1) * 4;
+            const w2_start: usize = @intCast(expected);
+            expected += @as(u64, n_ctx) * 4;
+            const w2_end: usize = @intCast(expected);
+            if (w2_end > b.len) return error.BadTrigramModel;
+            tri_w1_off_slice = b[w1_start..w2_start];
+            ctx_w2_bo_slice = b[w2_start..w2_end];
+        }
         const ctx_off_start: usize = @intCast(expected);
         expected += (@as(u64, n_ctx) + 1) * 4;
         const tri_ent_start: usize = @intCast(expected);
         expected += @as(u64, m_tri) * entry_bytes;
-        if (expected != b.len) return error.BadTrigramModel;
+        const tri_ent_end: usize = @intCast(expected);
+        var neural_slice: []const u8 = &.{};
+        if (has_neural) {
+            if (tri_ent_end >= b.len) return error.BadTrigramModel;
+            neural_slice = b[tri_ent_end..];
+            _ = neural_lm.Table.parse(neural_slice) catch return error.BadTrigramModel;
+        } else {
+            if (expected != b.len) return error.BadTrigramModel;
+        }
 
         var table: Table = .{
             .words = b[header_len..bi_off_start],
             .bi_offsets = if (m_bi > 0) b[bi_off_start..bi_ent_start] else &.{},
-            .bi_entries = if (m_bi > 0) b[bi_ent_start..ctx_keys_start] else &.{},
-            .ctx_keys = b[ctx_keys_start..ctx_bo_start],
-            .ctx_bo = b[ctx_bo_start..ctx_off_start],
+            .bi_entries = if (m_bi > 0) b[bi_ent_start..ctx_sec_start] else &.{},
+            .ctx_keys = ctx_keys_slice,
+            .ctx_bo = ctx_bo_slice,
+            .tri_w1_offsets = tri_w1_off_slice,
+            .ctx_w2_bo = ctx_w2_bo_slice,
             .ctx_offsets = b[ctx_off_start..tri_ent_start],
-            .tri_entries = b[tri_ent_start..],
+            .tri_entries = b[tri_ent_start..tri_ent_end],
+            .neural_bytes = neural_slice,
             .vocabulary = n,
             .m_bi = m_bi,
             .n_ctx = n_ctx,
             .m_tri = m_tri,
+            .version = @intCast(version),
             .float32 = is_f32,
         };
         table.bos = table.lookup(full.key("<s>")) orelse return error.BadTrigramModel;
@@ -167,12 +230,7 @@ pub const Table = struct {
         if (m_bi > 0 and (table.biRowStart(0) != 0 or table.biRowStart(n) != m_bi)) return error.BadTrigramModel;
         if (table.ctxRowStart(0) != 0 or table.ctxRowStart(n_ctx) != m_tri) return error.BadTrigramModel;
 
-        // Precompute exp(-q/512) LUT once during validation so 12M entries pay no per-entry @exp.
-        const lut = if (!is_f32) std.heap.page_allocator.alloc(f64, @as(usize, 1) << q_bits) catch null else null;
-        defer if (lut) |d| std.heap.page_allocator.free(d);
-        if (lut) |d| for (d, 0..) |*v, q| {
-            v.* = expQ(@intCast(q));
-        };
+        // `exp_lut` is precomputed at comptime so validation and lookups pay no @exp.
 
         var unigram: f64 = 0;
         var previous_hash: u64 = 0;
@@ -203,7 +261,7 @@ pub const Table = struct {
                         const packed_val = u32at(table.bi_entries, i * 4);
                         target = packed_val >> q_bits;
                         const q = packed_val & q_mask;
-                        direct = if (lut) |d| d[q] else expQ(q);
+                        direct = expQ(q);
                     }
                     if (target >= n or target == table.bos) return error.BadTrigramModel;
                     if (prev_target) |last| if (target <= last) return error.BadTrigramModel;
@@ -215,48 +273,71 @@ pub const Table = struct {
         }
         if (@abs(unigram - 1) > 1e-4) return error.BadTrigramModel;
 
-        var prev_ctx: u64 = 0;
         const tri_tol: f64 = if (is_f32) 1e-4 else 1e-2;
-        for (0..n_ctx) |ctx| {
-            const ck = u64at(table.ctx_keys, ctx * 8);
-            if (ctx > 0 and ck <= prev_ctx) return error.BadTrigramModel;
-            prev_ctx = ck;
-            const w1 = ck >> id_bits;
-            const w2 = ck & id_mask;
-            if (w1 >= n or w2 >= n) return error.BadTrigramModel;
-            const bo3: f64 = if (is_f32)
-                f32at(table.ctx_bo, ctx * 4)
-            else blk: {
-                const q_bo = u16at(table.ctx_bo, ctx * 2);
-                break :blk if (lut != null and q_bo < lut.?.len) lut.?[q_bo] else expQ(q_bo);
-            };
-            if (!std.math.isFinite(bo3) or bo3 <= 0 or bo3 > 1) return error.BadTrigramModel;
-            const lo = table.ctxRowStart(ctx);
-            const hi = table.ctxRowStart(ctx + 1);
-            if (hi < lo or hi > m_tri) return error.BadTrigramModel;
-            var mass = bo3;
-            var prev_w3: ?u32 = null;
-            for (lo..hi) |i| {
-                var w3: u32 = undefined;
-                var direct: f64 = undefined;
-                if (is_f32) {
-                    w3 = u32at(table.tri_entries, i * 8);
-                    direct = f32at(table.tri_entries, i * 8 + 4);
-                    if (!std.math.isFinite(direct) or direct <= 0 or direct > 1) return error.BadTrigramModel;
-                } else {
-                    const packed_val = u32at(table.tri_entries, i * 4);
-                    w3 = packed_val >> q_bits;
-                    const q = packed_val & q_mask;
-                    direct = if (lut) |d| d[q] else expQ(q);
-                }
-                if (w3 >= n or w3 == table.bos) return error.BadTrigramModel;
-                if (prev_w3) |last| if (w3 <= last) return error.BadTrigramModel;
-                prev_w3 = w3;
-                mass += direct;
+        if (version == 1) {
+            var prev_ctx: u64 = 0;
+            for (0..n_ctx) |ctx| {
+                const ck = u64at(table.ctx_keys, ctx * 8);
+                if (ctx > 0 and ck <= prev_ctx) return error.BadTrigramModel;
+                prev_ctx = ck;
+                const w1 = ck >> id_bits;
+                const w2 = ck & id_mask;
+                if (w1 >= n or w2 >= n) return error.BadTrigramModel;
+                const bo3: f64 = if (is_f32)
+                    f32at(table.ctx_bo, ctx * 4)
+                else
+                    expQ(u16at(table.ctx_bo, ctx * 2));
+                if (!std.math.isFinite(bo3) or bo3 <= 0 or bo3 > 1) return error.BadTrigramModel;
+                try table.validateCtxRow(ctx, bo3, n, m_tri, is_f32, tri_tol);
             }
-            if (@abs(mass - 1) > tri_tol) return error.BadTrigramModel;
+        } else {
+            if (u32at(table.tri_w1_offsets, 0) != 0 or u32at(table.tri_w1_offsets, n * 4) != n_ctx)
+                return error.BadTrigramModel;
+            for (0..n) |w1| {
+                const c_lo: usize = u32at(table.tri_w1_offsets, w1 * 4);
+                const c_hi: usize = u32at(table.tri_w1_offsets, (w1 + 1) * 4);
+                if (c_hi < c_lo or c_hi > n_ctx) return error.BadTrigramModel;
+                var prev_w2: ?u32 = null;
+                for (c_lo..c_hi) |ctx| {
+                    const val = u32at(table.ctx_w2_bo, ctx * 4);
+                    const w2 = val >> q_bits;
+                    if (w2 >= n) return error.BadTrigramModel;
+                    if (prev_w2) |last| if (w2 <= last) return error.BadTrigramModel;
+                    prev_w2 = w2;
+                    const bo3 = expQ(val & q_mask);
+                    if (!std.math.isFinite(bo3) or bo3 <= 0 or bo3 > 1) return error.BadTrigramModel;
+                    try table.validateCtxRow(ctx, bo3, n, m_tri, false, tri_tol);
+                }
+            }
         }
         return table;
+    }
+
+    fn validateCtxRow(table: Table, ctx: usize, bo3: f64, n: usize, m_tri: usize, is_f32: bool, tri_tol: f64) !void {
+        const lo = table.ctxRowStart(ctx);
+        const hi = table.ctxRowStart(ctx + 1);
+        if (hi < lo or hi > m_tri) return error.BadTrigramModel;
+        var mass = bo3;
+        var prev_w3: ?u32 = null;
+        for (lo..hi) |i| {
+            var w3: u32 = undefined;
+            var direct: f64 = undefined;
+            if (is_f32) {
+                w3 = u32at(table.tri_entries, i * 8);
+                direct = f32at(table.tri_entries, i * 8 + 4);
+                if (!std.math.isFinite(direct) or direct <= 0 or direct > 1) return error.BadTrigramModel;
+            } else {
+                const packed_val = u32at(table.tri_entries, i * 4);
+                w3 = packed_val >> q_bits;
+                const q = packed_val & q_mask;
+                direct = expQ(q);
+            }
+            if (w3 >= n or w3 == table.bos) return error.BadTrigramModel;
+            if (prev_w3) |last| if (w3 <= last) return error.BadTrigramModel;
+            prev_w3 = w3;
+            mass += direct;
+        }
+        if (@abs(mass - 1) > tri_tol) return error.BadTrigramModel;
     }
 
     pub fn rebase(self: Table, old: []const u8, new: []const u8) Table {
@@ -274,8 +355,11 @@ pub const Table = struct {
         moved.bi_entries = move(self.bi_entries, old, new);
         moved.ctx_keys = move(self.ctx_keys, old, new);
         moved.ctx_bo = move(self.ctx_bo, old, new);
+        moved.tri_w1_offsets = move(self.tri_w1_offsets, old, new);
+        moved.ctx_w2_bo = move(self.ctx_w2_bo, old, new);
         moved.ctx_offsets = move(self.ctx_offsets, old, new);
         moved.tri_entries = move(self.tri_entries, old, new);
+        moved.neural_bytes = move(self.neural_bytes, old, new);
         return moved;
     }
 
@@ -297,28 +381,36 @@ pub const Table = struct {
     pub fn biConditional(self: Table, h: u32, w: u32) f64 {
         const bo = f32at(self.word(h), 12) * f32at(self.word(w), 8);
         if (self.m_bi == 0) return bo;
-        var lo = self.biRowStart(h);
-        var hi = self.biRowStart(@as(usize, h) + 1);
+        const lo = self.biRowStart(h);
+        const hi = self.biRowStart(@as(usize, h) + 1);
+        if (lo == hi) return bo;
         if (self.float32) {
-            while (lo < hi) {
-                const mid = lo + (hi - lo) / 2;
-                const have = u32at(self.bi_entries, mid * 8);
-                if (have == w) return f32at(self.bi_entries, mid * 8 + 4) + bo;
-                if (have < w) lo = mid + 1 else hi = mid;
+            var base = lo;
+            var len = hi - lo;
+            while (len > 1) {
+                const half = len >> 1;
+                if (u32at(self.bi_entries, (base + half) * 8) <= w) base += half;
+                len -= half;
             }
+            if (u32at(self.bi_entries, base * 8) == w) return f32at(self.bi_entries, base * 8 + 4) + bo;
             return bo;
         }
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const val = u32at(self.bi_entries, mid * 4);
-            const have = val >> q_bits;
-            if (have == w) return expQ(val & q_mask) + bo;
-            if (have < w) lo = mid + 1 else hi = mid;
+        var base = lo;
+        var len = hi - lo;
+        while (len > 1) {
+            const half = len >> 1;
+            const val = u32at(self.bi_entries, (base + half) * 4);
+            if ((val >> q_bits) <= w) base += half;
+            len -= half;
         }
+        const val = u32at(self.bi_entries, base * 4);
+        if ((val >> q_bits) == w) return expQ(val & q_mask) + bo;
         return bo;
     }
 
-    fn findCtx(self: Table, ctx_key: u64) ?usize {
+    const CtxHit = struct { idx: usize, bo: f64 };
+
+    fn findCtxV1(self: Table, ctx_key: u64) ?usize {
         var lo: usize = 0;
         var hi = self.n_ctx;
         while (lo < hi) {
@@ -330,31 +422,57 @@ pub const Table = struct {
         return null;
     }
 
-    /// Trigram conditional P_tri(w3 | w1, w2) backing off to `p_bi`.
-    pub fn triConditionalWithBi(self: Table, w1: u32, w2: u32, w3: u32, p_bi: f64) f64 {
-        const ctx = self.findCtx((@as(u64, w1) << id_bits) | w2) orelse return p_bi;
+    fn findCtx(self: Table, w1: u32, w2: u32) ?CtxHit {
+        if (self.version == 2) {
+            const lo: usize = u32at(self.tri_w1_offsets, @as(usize, w1) * 4);
+            const hi: usize = u32at(self.tri_w1_offsets, (@as(usize, w1) + 1) * 4);
+            if (lo == hi) return null;
+            var base = lo;
+            var len = hi - lo;
+            while (len > 1) {
+                const half = len >> 1;
+                if ((u32at(self.ctx_w2_bo, (base + half) * 4) >> q_bits) <= w2) base += half;
+                len -= half;
+            }
+            const val = u32at(self.ctx_w2_bo, base * 4);
+            if ((val >> q_bits) == w2) return .{ .idx = base, .bo = expQ(val & q_mask) };
+            return null;
+        }
+        const ctx = self.findCtxV1((@as(u64, w1) << id_bits) | w2) orelse return null;
         const bo3: f64 = if (self.float32)
             f32at(self.ctx_bo, ctx * 4)
         else
             expQ(u16at(self.ctx_bo, ctx * 2));
-        var lo = self.ctxRowStart(ctx);
-        var hi = self.ctxRowStart(ctx + 1);
+        return .{ .idx = ctx, .bo = bo3 };
+    }
+
+    /// Trigram conditional P_tri(w3 | w1, w2) backing off to `p_bi`.
+    pub fn triConditionalWithBi(self: Table, w1: u32, w2: u32, w3: u32, p_bi: f64) f64 {
+        const hit = self.findCtx(w1, w2) orelse return p_bi;
+        const bo3 = hit.bo;
+        const lo = self.ctxRowStart(hit.idx);
+        const hi = self.ctxRowStart(hit.idx + 1);
+        if (lo == hi) return bo3 * p_bi;
         if (self.float32) {
-            while (lo < hi) {
-                const mid = lo + (hi - lo) / 2;
-                const have = u32at(self.tri_entries, mid * 8);
-                if (have == w3) return f32at(self.tri_entries, mid * 8 + 4) + bo3 * p_bi;
-                if (have < w3) lo = mid + 1 else hi = mid;
+            var base = lo;
+            var len = hi - lo;
+            while (len > 1) {
+                const half = len >> 1;
+                if (u32at(self.tri_entries, (base + half) * 8) <= w3) base += half;
+                len -= half;
             }
+            if (u32at(self.tri_entries, base * 8) == w3) return f32at(self.tri_entries, base * 8 + 4) + bo3 * p_bi;
             return bo3 * p_bi;
         }
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const val = u32at(self.tri_entries, mid * 4);
-            const have = val >> q_bits;
-            if (have == w3) return expQ(val & q_mask) + bo3 * p_bi;
-            if (have < w3) lo = mid + 1 else hi = mid;
+        var base = lo;
+        var len = hi - lo;
+        while (len > 1) {
+            const half = len >> 1;
+            if ((u32at(self.tri_entries, (base + half) * 4) >> q_bits) <= w3) base += half;
+            len -= half;
         }
+        const val = u32at(self.tri_entries, base * 4);
+        if ((val >> q_bits) == w3) return expQ(val & q_mask) + bo3 * p_bi;
         return bo3 * p_bi;
     }
 
@@ -568,4 +686,104 @@ test "MSTL v1 quantized and float32 parse, normalize, and reject malformed input
         bad[0] = 'X';
         try std.testing.expectError(error.BadTrigramModel, Table.parse(bad));
     }
+}
+
+test "MSTL v2 2-level CSR matches v1 scores and rejects malformed input" {
+    const vocab = &[_][]const u8{ "<s>", "</s>", "<unk>", "我", "去", "打", "答" };
+    const bigrams = &[_]TestBigram{
+        .{ .h = "去", .w = "答", .direct = 0.6 },
+        .{ .h = "去", .w = "打", .direct = 0.2 },
+    };
+    const trigrams = &[_]TestTrigram{
+        .{ .w1 = "我", .w2 = "去", .w3 = "打", .direct = 0.85 },
+    };
+    const v1_bytes = try buildTestFixture(std.testing.allocator, vocab, bigrams, trigrams, false);
+    defer std.testing.allocator.free(v1_bytes);
+    const t1 = try Table.parse(v1_bytes);
+
+    // Convert v1 fixture to v2 layout in memory.
+    var v2: std.ArrayList(u8) = .empty;
+    defer v2.deinit(std.testing.allocator);
+    try v2.appendSlice(std.testing.allocator, v1_bytes[0..header_len]);
+    std.mem.writeInt(u32, v2.items[4..8], 2, .little);
+    try v2.appendSlice(std.testing.allocator, t1.words);
+    try v2.appendSlice(std.testing.allocator, t1.bi_offsets);
+    try v2.appendSlice(std.testing.allocator, t1.bi_entries);
+    const w1_counts = try std.testing.allocator.alloc(u32, t1.vocabulary + 1);
+    defer std.testing.allocator.free(w1_counts);
+    @memset(w1_counts, 0);
+    for (0..t1.n_ctx) |ctx| {
+        const w1: usize = @intCast(Table.u64at(t1.ctx_keys, ctx * 8) >> id_bits);
+        w1_counts[w1 + 1] += 1;
+    }
+    for (1..w1_counts.len) |i| w1_counts[i] += w1_counts[i - 1];
+    for (w1_counts) |o| {
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, o, .little);
+        try v2.appendSlice(std.testing.allocator, &b4);
+    }
+    for (0..t1.n_ctx) |ctx| {
+        const w2: u32 = @intCast(Table.u64at(t1.ctx_keys, ctx * 8) & id_mask);
+        const q_bo: u32 = @min(@as(u32, Table.u16at(t1.ctx_bo, ctx * 2)), q_mask);
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, (w2 << q_bits) | q_bo, .little);
+        try v2.appendSlice(std.testing.allocator, &b4);
+    }
+    try v2.appendSlice(std.testing.allocator, t1.ctx_offsets);
+    try v2.appendSlice(std.testing.allocator, t1.tri_entries);
+
+    const t2 = try Table.parse(v2.items);
+    try std.testing.expectEqual(@as(u16, 2), t2.version);
+    for (vocab) |w1| for (vocab) |w2| for (vocab) |w3| {
+        if (std.mem.eql(u8, w3, "<s>")) continue;
+        try std.testing.expectApproxEqAbs(
+            t1.triConditional(t1.targetId(w1), t1.targetId(w2), t1.targetId(w3)),
+            t2.triConditional(t2.targetId(w1), t2.targetId(w2), t2.targetId(w3)),
+            1e-12,
+        );
+    };
+    const copy = try std.testing.allocator.dupe(u8, v2.items);
+    defer std.testing.allocator.free(copy);
+    const moved = t2.rebase(v2.items, copy);
+    try std.testing.expectEqual(
+        t2.triConditional(t2.targetId("我"), t2.targetId("去"), t2.targetId("打")),
+        moved.triConditional(moved.targetId("我"), moved.targetId("去"), moved.targetId("打")),
+    );
+    try std.testing.expectError(error.BadTrigramModel, Table.parse(v2.items[0 .. v2.items.len - 1]));
+
+    // Test flags |= 2 (embedded MSNM v1 payload): reject garbage, accept valid MSNM v1, rebase cleanly.
+    var bad_nn = try std.testing.allocator.dupe(u8, v2.items);
+    defer std.testing.allocator.free(bad_nn);
+    std.mem.writeInt(u32, bad_nn[4..8], 2 | (2 << 16), .little);
+    try std.testing.expectError(error.BadTrigramModel, Table.parse(bad_nn));
+
+    var unified: std.ArrayList(u8) = .empty;
+    defer unified.deinit(std.testing.allocator);
+    try unified.appendSlice(std.testing.allocator, v2.items);
+    std.mem.writeInt(u32, unified.items[4..8], 2 | (2 << 16), .little);
+    // Append a minimal valid MSNM v1 (V=16, head=8, clusters=2, d=16, L=1, H=2, ff=32)
+    try unified.appendSlice(std.testing.allocator, "MSNM");
+    for ([_]u32{ 1, 16, 8, 2, 16, 1, 2, 32 }) |v| {
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, v, .little);
+        try unified.appendSlice(std.testing.allocator, &b4);
+    }
+    for (0..12) |i| {
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, @intCast(0x4E00 + i), .little);
+        try unified.appendSlice(std.testing.allocator, &b4);
+    }
+    // Payload: E(16*16 + 16*4) + cls(2*16 + 2*4) + b_tok(16*4) + b_cls(2*4) + g_final(16*4)
+    // + L0: g_attn(16*4) + qkv(48*16+48*4) + o(16*16+16*4) + g_ffn(16*4) + f1(32*16+32*4) + f2(16*32+16*4)
+    const zero_bytes: usize = (16 * 16 + 16 * 4) + (2 * 16 + 2 * 4) + (16 * 4) + (2 * 4) + (16 * 4) +
+        (16 * 4) + (48 * 16 + 48 * 4) + (16 * 16 + 16 * 4) + (16 * 4) + (32 * 16 + 32 * 4) + (16 * 32 + 16 * 4);
+    try unified.appendNTimes(std.testing.allocator, 0, zero_bytes);
+    const tu = try Table.parse(unified.items);
+    try std.testing.expect(tu.neural_bytes.len > 36);
+    _ = try neural_lm.Table.parse(tu.neural_bytes);
+    const ucopy = try std.testing.allocator.dupe(u8, unified.items);
+    defer std.testing.allocator.free(ucopy);
+    const umoved = tu.rebase(unified.items, ucopy);
+    try std.testing.expect(@intFromPtr(umoved.neural_bytes.ptr) >= @intFromPtr(ucopy.ptr) and
+        @intFromPtr(umoved.neural_bytes.ptr) + umoved.neural_bytes.len == @intFromPtr(ucopy.ptr) + ucopy.len);
 }

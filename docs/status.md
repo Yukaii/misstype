@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-12 (latest release v0.6.4, 2026-12-02).
+Last reviewed: 2026-12-13 (latest release v0.6.4, 2026-12-02).
 
 ## Platforms
 
@@ -65,14 +65,33 @@ Last reviewed: 2026-12-12 (latest release v0.6.4, 2026-12-02).
   (MSLM v2, 22 MB, evaluation sentences excluded from training) lifts that
   to 82.2 % / 64.5 % and halves dev/holdout picks, at +1 ms per-key p95.
   It ships in `Resources/word_model.bin` (2026-11-21; rebuilt 2026-12-08 as
-  MSLM v3 with Kneser-Ney backoff; upgraded 2026-12-12 to a single 64.0 MB
-  MSTL v1 bigram+trigram file — 10M MKN bigrams in the lattice + 2M MKN
-  trigrams in top-16 N-best reranking at `w_lm = 0.5`, `w_eos = 0`,
-  recovery-lane repair guard, same `before` context, mapped read-only, old
-  MSLM v1–v3 still supported: `cv-legacy` 82.55 -> 84.15 % toned, 65.40 ->
-  67.65 % toneless; `typing_eval` `zh` dev 81.8 -> 83.6 % exact and 1.70 ->
-  1.35 picks/100, holdout 80.7 -> 81.1 % and 2.01 -> 1.96, 172 fewer / 65
-  more picks; per-key p95 slightly faster, +1.4 MB peak footprint) with
+  MSLM v3; upgraded 2026-12-12 to 64.0 MB MSTL v1; rebuilt 2026-12-13 as a
+  single 58.66 MB MSTL v2 + embedded MSNM v1 file — 8M MKN bigrams + 2.5M MKN
+  trigrams in 2-level CSR counted over 422M pure Tier-0 native Taiwan tokens
+  from 32 pinned 2022 HPLT shards plus a 3.65 MB per-row int8 4-layer causal
+  character Transformer reranker, mapped read-only, old MSLM v1–v3 and MSTL v1
+  still supported; together with a compact CSR `EnglishLexicon`, bounded
+  session arenas, clean toned single-char recall `cap=12`, score-preserving
+  right-boundary reranking, and 1,559 modern Taiwan phrases rescued into
+  `local_phrases.tsv`: `first_choice_eval` ALL 86.1 -> 90.7 % toned and
+  71.3 -> 78.3 % toneless, `cv-legacy` 84.2 -> 89.6 % toned and 67.7 -> 75.8 %
+  toneless; `typing_eval` `zh` holdout 81.1 -> 82.9 % exact and 1.96 -> 1.64
+  picks/100, `mixed-dev` 60.8 -> 62.3 % and 0.91 -> 0.74 picks/100,
+  `mixed-holdout` 55.7 -> 56.7 % and 1.47 -> 1.26 picks/100, 370 fewer / 235
+  more picks with word model and 0 regressions without it; per-key p95
+  1.346 -> 1.34 ms mixed off / 1.956 -> 1.86 ms mixed on; peak footprint
+  57.9 -> 45.1 MB mixed off, 144.1 -> 77.4 MB mixed on, C ABI `replay`
+  61.6 -> 28.1 MB; disk -5.35 MB; followed on 2026-12-13 by mmap'd TSV loads,
+  bounded decode scratch arenas, lazy macOS candidate-panel construction,
+  contrastive homophone fine-tuning of `MSNM v1` (`tools/train_contrastive_lm.py`,
+  same 58.66 MB file), LM-backed single-typo recovery promotion, toneless
+  recall `cap=6`, and lattice speedups: `first_choice_eval` ALL 90.7 -> 91.0 %
+  toned / 78.3 -> 79.4 % toneless (`corpus:dev` 97.3 / 93.8 %, `corpus:holdout`
+  96.2 / 88.6 %), `typing_eval` `zh` dev 83.6 -> 86.8 % (picks 1.36 -> 0.91)
+  and holdout 82.9 -> 85.2 % (picks 1.64 -> 1.33, `average` 83.2 -> 89.2 %,
+  259 fewer / 9 more picks, mixed steady at 62.4 / 56.8 %), peak footprint
+  26.6 MB mixed off / 27.6 MB mixed on (`MisstypeIME --session-trace`
+  19.6–19.8 MB, C ABI `replay` 22.6 MB), and interleaved A/B p95 -4 to -5 %) with
   `place_names.tsv` (33,802 Taiwan road, village and district names, Open
   Government Data License v1), which the core loads only together with the
   model; macOS and Linux bundle both, the web demo does not.

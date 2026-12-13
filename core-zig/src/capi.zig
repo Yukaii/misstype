@@ -138,16 +138,16 @@ fn joinPath(dir: []const u8, name: []const u8) ![]u8 {
 fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     const lexicon_path = try joinPath(dir, "lexicon.tsv");
     defer gpa.free(lexicon_path);
-    const tsv = storage.read(io(), gpa, lexicon_path) orelse return null;
-    defer gpa.free(tsv);
+    const tsv = storage.TextFile.open(io(), gpa, lexicon_path) orelse return null;
+    defer tsv.release(gpa);
     const supplement_path = try joinPath(dir, "local_phrases.tsv");
     defer gpa.free(supplement_path);
-    const supplement = storage.read(io(), gpa, supplement_path);
-    defer if (supplement) |s| gpa.free(s);
+    const supplement = storage.TextFile.open(io(), gpa, supplement_path);
+    defer if (supplement) |s| s.release(gpa);
     const toneless_path = try joinPath(dir, "toneless.tsv");
     defer gpa.free(toneless_path);
-    const toneless = storage.read(io(), gpa, toneless_path);
-    defer if (toneless) |t| gpa.free(t);
+    const toneless = storage.TextFile.open(io(), gpa, toneless_path);
+    defer if (toneless) |t| t.release(gpa);
     // Optional word-pair model and the place names it was trained with
     // (place_names.tsv): the names load only with a usable model, since
     // without its counts obscure place stems outrank everyday words
@@ -161,21 +161,19 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     const model_table: ?core.word_model.Table = if (model) |m| acceptableWordModel(m.bytes()) else null;
     const places_path = try joinPath(dir, "place_names.tsv");
     defer gpa.free(places_path);
-    const places: ?[]u8 = if (model_table != null) storage.read(io(), gpa, places_path) else null;
-    defer if (places) |p| gpa.free(p);
-    const decoder = try core.Lexicon.create(gpa, &.{ tsv, supplement orelse "", places orelse "" }, toneless orelse "");
+    const places: ?storage.TextFile = if (model_table != null) storage.TextFile.open(io(), gpa, places_path) else null;
+    defer if (places) |p| p.release(gpa);
+    const decoder = try core.Lexicon.create(gpa, &.{
+        tsv.slice(),
+        if (supplement) |s| s.slice() else "",
+        if (places) |p| p.slice() else "",
+    }, if (toneless) |t| t.slice() else "");
     decoder.word_penalty = 0.5;
     if (std.c.getenv("MISSTYPE_WORD_PENALTY")) |value| {
         decoder.word_penalty = std.fmt.parseFloat(f64, std.mem.span(value)) catch 0.5;
     }
-    // Optional homophone word-bigram table; absent or malformed = decode as before.
-    const homophone_path = try joinPath(dir, "homophone.bin");
-    defer gpa.free(homophone_path);
-    if (storage.readBytes(io(), gpa, homophone_path)) |bytes| {
-        defer gpa.free(bytes);
-        decoder.setHomophoneTable(bytes) catch {};
-    }
-    // The model replaces the homophone rerank. Absent or malformed = decode as before.
+    // The word model replaces the homophone rerank; skip loading homophone.bin
+    // (2.4 MB heap) when a usable word model is installed.
     if (model_table) |table| {
         const bytes = model.?;
         model = null; // the decoder owns it now, even if adopting fails
@@ -184,8 +182,16 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
             .mapped => |m| decoder.adoptMappedWordModel(table, m),
         };
         if (adopted) |_| {
-            decoder.word_model_weight = default_word_model_weight;
+            decoder.applyDefaultModelWeights(core.Lexicon.default_word_model_weight);
         } else |_| {}
+    }
+    if (decoder.word_model == null) {
+        const homophone_path = try joinPath(dir, "homophone.bin");
+        defer gpa.free(homophone_path);
+        if (storage.readBytes(io(), gpa, homophone_path)) |bytes| {
+            defer gpa.free(bytes);
+            decoder.setHomophoneTable(bytes) catch {};
+        }
     }
     return decoder;
 }
@@ -861,11 +867,8 @@ export fn misstype_engine_load_word_model(engine_: ?*Engine, data: ?[*]const u8,
     return @intFromBool(loadWordModel(engine.decoder, bytesOf(data, len), weight));
 }
 
-/// 5M pairs in MSLM v3 are 23 MB; 10M bigrams + 2M trigrams in MSTL v1 are 64 MB.
+/// 5M pairs in MSLM v3 are 23 MB; MSTL v2 + embedded MSNM v1 is ~59 MB.
 const max_word_model_bytes = 96 * 1024 * 1024;
-/// The weight `word_model.bin` in a resource directory is loaded at
-/// (best on cv-legacy and typing_eval, 2026-11-21).
-const default_word_model_weight = 0.5;
 
 /// An `MSLM` or `MSTL` model within the size limit, parsed (one validation pass).
 fn acceptableWordModel(model: []const u8) ?core.word_model.Table {
@@ -882,7 +885,7 @@ fn loadWordModel(decoder: *core.Lexicon, model: []const u8, weight: f64) bool {
     if (decoder.word_model != null or !wordModelShape(model) or !std.math.isFinite(weight) or weight < 0 or weight > 1) return false;
     // `setWordModel` validates (once) and leaves the decoder as it was on failure.
     decoder.setWordModel(model) catch return false;
-    decoder.word_model_weight = weight;
+    decoder.applyDefaultModelWeights(weight);
     return true;
 }
 

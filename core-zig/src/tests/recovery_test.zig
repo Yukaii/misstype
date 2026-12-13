@@ -145,3 +145,77 @@ test "Shift after a run that repair converted still reads the keys as English" {
     _ = try s.tapShift(10);
     try s.expectPreedit("eibp");
 }
+
+test "tone-mismatch repair does not block neighbor edit on an invalid syllable" {
+    // ㄊㄥˊ exists, so ㄊㄥˋ (w/4) gets a tone-mismatch option (cost 5), yet
+    // ㄊㄥˋ itself has no exact reading; neighbor 2 (ㄉ) -> ㄉㄥˋ must still
+    // be explored so ㄉㄥˋ-ㄓㄨㄛ (凳桌) rescues the typo.
+    const d = try Dec.init(h.tsv(
+        \\ㄊㄥˊ|疼|-6
+        \\ㄉㄥˋ|凳|-6
+        \\ㄓㄨㄛ|桌|-6
+        \\ㄉㄥˋ-ㄓㄨㄛ|凳桌|-2
+        \\
+    ));
+    defer d.deinit();
+    const res = try d.decodeParsed(try d.comp("w/45ji "), .{});
+    try t.expectEqualStrings("凳桌", res[0].text);
+    try t.expectEqual(@as(i32, 1), res[0].repairs);
+}
+
+test "atomic invalid syllable repairs alongside a clean split without shortening partial tones" {
+    // u-6 (ㄧㄦˊ) can split into ㄧ + ㄦˊ, yet keeping atomic u-6 lets neighbor
+    // repair (`-` -> `0`) recover 延伸. Conversely, partial-tone gu83 (ㄕ + ㄧㄚˇ)
+    // must keep both syllables (是亞) rather than deleting ㄕ to yield 亞.
+    const d = try Dec.init(h.tsv(
+        \\ㄧ|一|-4
+        \\ㄦˊ|而|-5
+        \\ㄧㄢˊ|延|-6
+        \\ㄕㄣ|伸|-6
+        \\ㄧㄢˊ-ㄕㄣ|延伸|-1
+        \\ㄕˋ|是|-3
+        \\ㄧㄚˇ|亞|-5
+        \\ㄕˋ-ㄧㄚˇ|是亞|-7
+        \\
+    ));
+    defer d.deinit();
+    const typo = try d.decodeParsed(try d.comp("u-6gp "), .{});
+    try t.expectEqualStrings("延伸", typo[0].text);
+    const partial = try d.decodeParsed(try d.comp("gu83"), .{});
+    try t.expectEqualStrings("是亞", partial[0].text);
+}
+
+test "calibrated recovery promotion requires a word model, >=3 syllables, and margin" {
+    const rows = h.tsv(
+        \\ㄅㄧˋ|必|-12
+        \\ㄉㄧˋ|地|-12
+        \\ㄈㄤ|方|-12
+        \\ㄏㄠˇ|好|-4
+        \\ㄅㄧˋ-ㄈㄤ|必方|-14
+        \\ㄉㄧˋ-ㄈㄤ|地方|-1
+        \\ㄉㄧˋ-ㄈㄤ-ㄏㄠˇ|地方好|-1
+        \\
+    );
+    const d = try Dec.init(rows);
+    defer d.deinit();
+    // Without a word model, 3-syllable valid-reading typo stays below exact clean reading.
+    const no_lm = try d.decodeParsed(try d.comp("1u4z; cl3"), .{});
+    try t.expectEqualStrings("必方好", no_lm[0].text);
+    try t.expectEqual(@as(?usize, 1), indexOf(no_lm, "地方好"));
+
+    try d.lex.setWordModel(&@import("../word_lm.zig").fixture);
+    d.lex.word_model_weight = 0.5;
+    // 2-syllable input stays guarded even with a word model.
+    const short = try d.decodeParsed(try d.comp("1u4z; "), .{});
+    try t.expectEqualStrings("必方", short[0].text);
+    try t.expectEqual(@as(?usize, 1), indexOf(short, "地方"));
+
+    // 3-syllable input promotes when clearing recover_promote_margin, and stays #2 above it.
+    const promoted = try d.decodeParsed(try d.comp("1u4z; cl3"), .{});
+    try t.expectEqualStrings("地方好", promoted[0].text);
+    try t.expectEqual(@as(i32, 1), promoted[0].repairs);
+    d.lex.recover_promote_margin = std.math.inf(f64);
+    const guarded = try d.decodeParsed(try d.comp("1u4z; cl3"), .{});
+    try t.expectEqualStrings("必方好", guarded[0].text);
+    try t.expectEqual(@as(?usize, 1), indexOf(guarded, "地方好"));
+}

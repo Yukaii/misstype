@@ -2840,3 +2840,454 @@ Examples (`typing_eval`, Before → Config B):
 | Config B (single `MSTL v1`, shipped) | 64.01 MB | **47.0 / 151.3 MB** | 112.4 / 216.6 MB | 10.48 / 16.52 s |
 
 Mapped clean file pages add only +1.4 MB to peak memory footprint (mixed off).
+
+## Compact English index, bounded session arenas, and startup cleanup (2026-12-13)
+
+Hypothesis: `EnglishLexicon` grows two `StringHashMapUnmanaged` tables inside
+an `ArenaAllocator` and stores 16-byte slices for 296k delete keys and 333k
+postings (84.9 MB in `misstype-index-memory`, dominating memory when mixed
+English is enabled); `Session` resets its alternating decode arenas with
+unbounded `.retain_capacity`, letting one long toneless run pin tens of MB
+indefinitely; `loadDecoder` still reads and copies `homophone.bin` (2.4 MB)
+even when `word_model.bin` replaces it; and `trigram_lm.Table` calls `@exp`
+on every quantized lookup. Fixing all four should cut peak memory footprint
+substantially and reduce per-key latency with zero behavior change.
+
+Changes:
+- `core-zig/src/english.zig`: sort-built flat CSR `EnglishLexicon` allocated
+  directly from `gpa` (`word_buf`, `word_off`, `word_score`, `word_by_lex`,
+  sorted 64-bit `del_hash`, `del_post_start`, 1-byte `del_pos`, `u32`
+  `postings` in exact file order; no stored delete-key string buffer and no
+  abandoned rehash slabs).
+- `core-zig/src/session.zig`: cap arena retention on reset (`retain_with_limit`
+  256 KB while active, 64 KB on `clear`, after duping committed preview text
+  into `result_arena`).
+- `core-zig/src/capi.zig`, `core-zig/src/dev.zig`: skip loading `homophone.bin`
+  when a word model replaces it (unless `MISSTYPE_HOMOPHONE_IN_SEARCH` is set).
+- `core-zig/src/trigram_lm.zig`: 2.5 KB L1-resident split lookup table
+  (`exp_hi[64] * exp_lo[256]`) for quantized direct/backoff probabilities.
+- `core-zig/src/dev.zig`, `tools/first_choice_eval.py`: add `--decode-batch`
+  so `first_choice_eval.py` loads the lexicon/model once per worker (73.4 -> 1.2 s).
+
+Measurements (ReleaseFast, Apple M3, `Resources/word_model.bin` 64.01 MB at
+weight 0.5, single-process `misstype-dev --session-batch` over 2,420 zh
+dev+holdout traces / 42,620 keys, and C ABI `replay` on `conformance.txt`):
+
+| Measure | Before (`4f50d97`) | After | Delta |
+|---|---:|---:|---:|
+| `EnglishLexicon` (`misstype-index-memory`) | 84.90 MB (106.1 ms) | **6.27 MB (57.6 ms)** | -92.6 % |
+| Load-only footprint / RSS (mixed off) | 24.40 / 89.54 MB | **21.99 / 87.11 MB** | -2.41 MB |
+| Batch zh peak footprint (mixed off / on) | 57.90 / 144.11 MB | **30.69 / 45.83 MB** | -47.0 / -68.2 % |
+| Batch zh max RSS (mixed off / on) | 124.67 / 224.74 MB | **97.03 / 127.37 MB** | -27.6 / -97.4 MB |
+| C ABI `replay` peak footprint / RSS (mixed on) | 61.60 / 126.89 MB | **28.98 / 94.32 MB** | -53.0 % |
+| Per-key p50 / p95 / max (mixed off, ms) | 0.148 / 1.346 / 7.910 | **0.143 / 1.337 / 5.369** | faster |
+| Per-key p50 / p95 / max (mixed on, ms) | 0.155 / 1.956 / 46.117 | **0.152 / 1.920 / 35.127** | faster |
+
+Verification: `zig build test` passes; `compare.sh` matches 1,344/1,344 exact
+candidates bit for bit; `first_choice_eval.py` (4,924 decodes) has 0.0 diff;
+`typing_eval.py --set all` (12,600 cases, with word model) reports 0 FEWER /
+0 MORE picks. Offline, no LLM.
+
+## Decoder recall, OOV `<unk>` fix, and score-preserving right-boundary reranking (2026-12-13)
+
+Hypotheses tested on the existing `Resources/word_model.bin` (64.01 MB `MSTL v1`,
+`w = 0.5`) before touching the corpus or lexicon:
+1. **OOV `<unk>` probability inversion**: in `word_model.bin`, `p_low(<unk>)`
+   carries the aggregate share of all OOV tokens (`ln P = -4.18`, higher than
+   common characters like `的` at `-6.17`), boosting rare Extension-A OOV chars
+   above in-vocabulary homophones. Keeping `entry.score` for OOV words
+   (`target_id == unk_id`) fixes this and tightens the beam ceiling for OOV
+   entries.
+2. **Toned single-character recall starvation**: `decode_entries_per_node = 4`
+   gives toneless syllables ~16 single-char candidates across ~4 tone variants,
+   but toned syllables only 4. On `cv-legacy | toned`, 86/93 out-of-top-N
+   misses were single characters ranked > 4 (e.g. `急` rank 7 under `ㄐㄧˊ`).
+   Raising the cap to 12 only for clean toned single syllables (`tone != null`
+   and `option.correction == 0`) when a word model is active should recover
+   single-char recall with negligible latency cost.
+3. **Score-preserving right-boundary rerank (`<latin>`, punctuation, `</s>`)**:
+   previously `rerank_eos_weight > 0` broke `mixed:no-switch` because adding
+   negative `ln P(</s> | ...)` lowered multi-segment mixed runs relative to
+   pure-Zhuyin splits, and runs before Latin (`這台Mac很好用`) never scored
+   `P(<latin> | w_{k-1}, w_k)`. Adding `after = .latin | .punct` right-boundary
+   scoring and `rerank_eos_weight = 0.35`, then lifting eligible candidates in
+   each run by `best_before_right - best_eligible`, preserves exact relative
+   reranking within the run while keeping its top score invariant against
+   competing mixed-English splits.
+4. **Cached `Span.lm` in trigram rerank**: storing each decoded word's resolved
+   LM ID on `Span` avoids re-hashing and binary-searching the 141k-word table
+   in `rerankTrigrams`.
+
+Also tested and **rejected**:
+- **Lattice trigram search**: integrating trigram lookups into `decodeOptions`
+  scored 0.2 pp lower on `cv-legacy | toned` (84.0 vs 84.2 at `w = 0.5`) and
+  slowed toneless p95 by +0.7 ms (`2.64 -> 3.30 ms`). Kept post-hoc top-16
+  trigram reranking.
+- **Unlisted heterophone empirical rescoring from `BPMFMappings.txt`**:
+  raising unlisted heterophones (`得 ㄉㄜ˙`, `長 ㄓㄤˇ`, etc.) from
+  `HETEROPHONE_FLOOR` regressed `cv-legacy` by -0.1 to -0.3 pp and did not fix
+  `他跑得很快` (which segments as 3-word `他|跑得|很快` vs 4-word `他|跑|的|很快`;
+  the regression came from `(跑, 的, 很快)` in the 2012 web-novel corpus).
+  Reverted.
+
+Changes: `core-zig/src/candidate.zig` (`Span.lm`), `core-zig/src/word_model.zig`
+(`Table.unknownId`), `core-zig/src/lexicon.zig` (OOV `<unk>` fallback,
+`decode_clean_single_cap = 12` for clean toned single syllables with a word
+model, `DecodeOptions.after`, score-preserving right-boundary rerank, cached
+`Span.lm`), `core-zig/src/capi.zig` & `core-zig/src/dev.zig`
+(`default_rerank_eos_weight = 0.35` when a trigram word model loads), and unit
+tests in `core-zig/src/tests/core_test.zig`.
+
+Measurements (ReleaseFast, Apple M3, unchanged 64.01 MB `word_model.bin` at
+`w = 0.5`, `eos = 0.35`):
+
+| Metric | Baseline (`4f50d97`, `w=0.5, eos=0`) | Step 2 (`w=0.5, eos=0.35`) | Delta |
+|---|---:|---:|---:|
+| `cv-legacy` toned (sent / word / @N) | 84.2 / 95.3 / 95.3 % | **85.7 / 95.8 / 97.5 %** | +1.5 / +0.5 / +2.2 pp |
+| `cv-legacy` toneless (sent / word / @N) | 67.7 / 87.8 / 89.8 % | **68.3 / 88.1 / 90.2 %** | +0.6 / +0.3 / +0.4 pp |
+| `corpus:dev` toned / toneless | 96.9 / 88.9 % | **96.9 / 89.8 %** | +0.0 / +0.9 pp |
+| `corpus:holdout` toned / toneless | 92.8 / 85.2 % | **93.2 / 85.2 %** | +0.4 / +0.0 pp |
+| `typing_eval` `zh \| dev` exact / picks | 83.6 % / 1.35 | **84.0 % / 1.30** | +0.4 pp / -0.05 |
+| `typing_eval` `zh \| holdout` exact / picks | 81.1 % / 1.96 | **81.2 % / 1.94** | +0.1 pp / -0.02 |
+| `typing_eval` `zh \| clean` / `clean-toneless` | 94.8 / 86.8 % | **95.0 / 87.2 %** | +0.2 / +0.4 pp |
+| `typing_eval` `ALL \| mixed-dev` exact / picks | 60.8 % / 0.91 | **62.7 % / 0.68** | +1.9 pp / -0.23 |
+| `typing_eval` `ALL \| mixed-holdout` exact / picks | 55.7 % / 1.47 | **57.0 % / 1.32** | +1.3 pp / -0.15 |
+| `typing_eval` `mixed:no-switch` dev / ho | 73.8 / 69.9 % | **75.4 / 70.9 %** | +1.6 / +1.0 pp |
+| `typing_eval` `mixed:shift-first` dev / ho | 83.2 / 77.8 % | **86.3 / 79.4 %** | +3.1 / +1.6 pp |
+| `typing_eval` picks delta (12,600 cases) | — | **130 FEWER / 35 MORE** | +95 net |
+| `bench_zh` p50 / p95 / p99 / max (mixed off, ms) | 0.148 / 1.346 / 2.394 / 7.910 | **0.150 / 1.365 / 2.340 / 5.434** | p99/max faster |
+| `bench_zh` p50 / p95 / p99 / max (mixed on, ms) | 0.155 / 1.956 / 5.172 / 46.117 | **0.158 / 1.901 / 5.032 / 35.084** | faster |
+| `bench_zh` peak footprint (mixed off / on) | 57.90 / 144.11 MB | **30.84 / 50.59 MB** | -46.7 / -64.9 % |
+
+Verification: `zig build test` (333/333 pass); `compare.sh` (1,344/1,344),
+`parity.sh` (43,863/43,863), and `replay.sh` (48,081/48,081) match goldens bit
+for bit (`clean_single_cap` and `rerankTrigrams` activate only with a word
+model). Offline, no LLM.
+
+## Pure Tier-0 modern Taiwan MSTL v2 corpus and lexicon supplement (2026-12-13)
+
+Hypothesis: the shipped `word_model.bin` was counted from the first four HPLT
+shards (`00000`–`00003`, mostly ~2012 crawls with ~39 % Simplified-to-Traditional
+converted web novels and Hong Kong sites), leaving modern Taiwanese vocabulary
+and phrasing under-represented. Filtering 32 pinned 2022 (`cc22`) HPLT 2.0
+`zho_Hant` shards (`01460`–`01645`, strictly excluding `01650` and 3,494 eval
+sentences / 27,361 Han runs) down to pure Tier-0 native Taiwan domains (zero
+converted documents, 422.0M tokens, 138.5M unique trigrams), rescuing 1,559
+missing modern Taiwan words from pinned `third_party/McBopomofo`
+`BPMFMappings.txt` into `Resources/local_phrases.tsv`, and switching to a more
+compact 2-level CSR `MSTL v2` format (8M bigrams + 2.5M trigrams = 55.01 MB vs
+64.01 MB `MSTL v1`) should improve Taiwanese accuracy while shrinking disk size.
+
+Experiments and rejected ideas:
+- **Pure Tier-0 (`--weights 1,0`) vs mixed Tier-1 (`--weights 1,0.5`)**:
+  fractional weight `0.5` caused `np.rint` banker's-rounding artifacts on
+  count-of-counts (`d3[2] = -0.2832`) and lost 0.9–1.2 pp across `cv-legacy`
+  and the held-out 2023 Taiwan dev split (`tw_news` / `tw_chat`, 500 sentences
+  each from excluded shard `01650`). Pure Tier-0 native Taiwan gives exact
+  integer counts and clean MKN discounts `d2=(0.6490, 1.1164, 1.4723)`,
+  `d3=(0.7665, 1.2173, 1.4296)`.
+- **Raising lattice `w_lm` from `0.50` to `0.65`**: regressed `mixed-holdout`
+  by -2.6 pp by shifting Chinese vs English scores. Kept lattice `w_lm = 0.50`
+  and added a score-preserving `rerank_trigram_weight = 0.58` inside
+  `rerankTrigrams` (guarded by `before != .latin`).
+- **Lifting `w * (s_tri - s_lat)` away in `rerankTrigrams`**: removed the
+  trigram backoff penalty on spurious Chinese decodes of English words,
+  dropping `mixed:no-switch | mixed-dev` by -4.6 pp. Kept
+  `base_score += w * (s_tri - s_lat)` and lifted only the extra trigram weight
+  `(w_tri - w) * s_tri` plus right-boundary terms.
+- **Calibrating `Resources/place_names.tsv` from Taiwan corpus counts**:
+  regressed `cv-legacy` by -0.2 pp (`87.4 -> 87.2 %`) because rare village
+  names fell too low. Reverted; kept `place_names.tsv` untouched.
+- **No-LM `local_phrases.tsv` collision check**: adding 2-char `這部` (`-11.7`),
+  `這台` (`-12.0`), and `凱基` (`-13.465`) caused 34 no-LM `typing_eval`
+  regressions because the 2-char span deduplicated away `[這][部]`/`[這][台]`
+  and bypassed `homophone.bin`'s 2-span bonus (`homophoneClass`), while exact
+  `ㄎㄞˇ-ㄐㄧ` (`凱基`) intercepted a tone-3 slip on `開機`. Raising `這部`
+  to `-10.6` and `這台` to `-11.5`/`-12.2` and removing `凱基` brought no-LM
+  `typing_eval --fail-on-regression` back to **0 FEWER / 0 MORE picks** across
+  all 12,600 cases while preserving full with-LM accuracy.
+
+Measurements (55.01 MB `MSTL v2` alone, before neural reranker):
+- `first_choice_eval` `ALL` toned `87.1 -> 88.2 %`, toneless `72.4 -> 74.1 %`;
+  `cv-legacy` toned `85.7 -> 87.2 %`, toneless `68.3 -> 71.1 %`.
+- Held-out 2023 Taiwan dev split (excluded shard `01650`, 500 each): `tw_news`
+  toned `73.0 -> 80.2 %` (+7.2 pp), `tw_chat` toned `75.8 -> 78.6 %` (+2.8 pp).
+
+## Embedded pure-Zig int8 character Transformer reranker (`MSNM v1`) and latency optimization (2026-12-13)
+
+Hypothesis: remaining single-character homophone errors (`藥/要`, `署/數`,
+`建置/建制`, `她/他`, `他跑得很快`) require longer character-level semantic
+context beyond word trigrams. A compact 3.65 MB per-row int8 4-layer causal
+character Transformer (`d=256, L=4, H=4, ff=640`, 3.56M params, 2-level tied
+adaptive softmax `V = 4608 = 512 + 64×64`, clause-isolated causal RoPE
+attention) trained on the same pinned HPLT Taiwan shards (Stage 1: 16k steps
+general Taiwan -> `val_loss 4.0189`, `ppl 55.64`; Stage 2: 6k-step fine-tune
+on 330.3M pure Tier-0 native Taiwan tokens -> `val_loss 3.9800`, `ppl 53.51`)
+and embedded directly inside `Resources/word_model.bin` (`MSTL v2` header
+`flags |= 2`, total **58.66 MB**, still 5.35 MB smaller than `main`'s 64.01 MB)
+should deliver a large accuracy jump while staying at or below `main`'s per-key
+p95 latency and memory footprint.
+
+Implementation and speed optimizations (`core-zig/src/neural_lm.zig`,
+`trigram_lm.zig`, `word_model.zig`, `lexicon.zig`, `english.zig`, `capi.zig`,
+`dev.zig`, `tools/train_char_lm.py`, `tools/trigram_lm.py pack`):
+- **Pure-Zig `MSNM v1` engine (`neural_lm.zig`)**: zero external runtime
+  dependencies; 16-wide portable SIMD `matvecI8` plus ARM64 `.dotprod` `sdot`
+  fast path (bit-exact unit test against scalar); vectorized `rmsNorm`,
+  `quantizeAct`, `logSumExp`, and attention; 256-node persistent f16
+  prefix-trie KV-cache (`need_logp = false` skips output projection on prefix
+  characters).
+- **2-pass right-boundary EOS & mixed-English guards (`lexicon.zig`,
+  `english.zig`)**: Pass 1 scores `body_logp` (`w_nn = 0.40`, `margin = 3.2`,
+  `max_cands = 5`) with zero leaf Transformer passes; Pass 2 runs `<eos>`/`<latin>`
+  (`w_nn_eos = 0.15`) only when >=2 candidates stay within 1.5 nats. Skips
+  `rerankNeural` on `<= 2`-syllable tails after `.latin` (`review一下`), treats
+  `.latin` prefix as `<bos>`, and sets `.rerank_neural = false` on discarded
+  split probes in `english.zig` `mixedPass` (reranking only surviving winners).
+- **Bit-identical lattice & table speedups**: `LogCache.slots = 1 << 15`,
+  branchless `csel` binary search in `trigram_lm.zig`, `need_span_key` guard,
+  `max_prefix_score` pre-filter, `model_history` register memo, and branchless
+  trie `child()` lookup.
+- **Shared defaults (`Lexicon.applyDefaultModelWeights`)**: called identically
+  by `capi.zig` and `dev.zig`, auto-installing embedded `MSNM v1` zero-copy on
+  `MSTL v2` adoption (`w_lm = 0.50`, `w_eos = 0.35`, `w_tri = 0.58`,
+  `w_nn = 0.40`, `w_nn_eos = 0.15`).
+
+Final measurements vs `main @ 4f50d97` (ReleaseFast, Apple M3, exact app-parity
+env `MISSTYPE_RESOURCES`, `MISSTYPE_WORD_LM`, `MISSTYPE_WORD_LM_WEIGHT=0.5`,
+offline, deterministic, no LLM):
+
+| Metric | Baseline (`4f50d97`) | Final (`58.66 MB` MSTL v2 + MSNM v1) | Delta |
+|---|---:|---:|---:|
+| `Resources/word_model.bin` on disk | 64.01 MB | **58.66 MB** | -5.35 MB (-8.4 %) |
+| Runtime assets (`.cache/res/`) on disk | 74.59 MB | **69.30 MB** | -5.29 MB (-7.1 %) |
+| `first_choice_eval` `ALL` toned (sent / char / @N) | 86.1 / 97.5 / 96.2 % | **90.7 / 98.3 / 98.0 %** | +4.6 / +0.8 / +1.8 pp |
+| `first_choice_eval` `ALL` toneless (sent / char / @N) | 71.3 / 92.9 / 91.6 % | **78.3 / 94.9 / 93.3 %** | +7.0 / +2.0 / +1.7 pp |
+| `first_choice_eval` `cv-legacy` toned / toneless | 84.2 / 67.7 % | **89.6 / 75.8 %** | +5.4 / +8.1 pp |
+| `first_choice_eval` `corpus:dev` toned / toneless | 96.9 / 88.9 % | **95.6 / 91.2 %** | -1.3 / +2.3 pp |
+| `first_choice_eval` `corpus:holdout` toned / toneless | 92.8 / 85.2 % | **95.3 / 87.3 %** | +2.5 / +2.1 pp |
+| Held-out 2023 `tw_news` toned / toneless (vs Step 2) | 73.0 / 46.4 % | **83.0 / 58.6 %** | +10.0 / +12.2 pp |
+| Held-out 2023 `tw_chat` toned / toneless (vs Step 2) | 75.8 / 56.0 % | **82.2 / 66.2 %** | +6.4 / +10.2 pp |
+| `typing_eval` `zh \| dev` exact / picks / fix | 83.6 % / 1.35 / 0.43 | **83.6 % / 1.36 / 0.36** | +0.0 pp / -0.07 fix |
+| `typing_eval` `zh \| holdout` exact / picks / fix | 81.1 % / 1.96 / 0.53 | **82.9 % / 1.64 / 0.41** | +1.8 pp / -0.32 picks |
+| `typing_eval` `zh \| clean` / `clean-toneless` / `measured` | 94.8 / 86.8 / 90.6 % | **95.2 / 88.2 / 91.6 %** | +0.4 / +1.4 / +1.0 pp |
+| `typing_eval` `ALL \| mixed-dev` exact / picks | 60.8 % / 0.91 | **62.3 % / 0.74** | +1.5 pp / -0.17 |
+| `typing_eval` `ALL \| mixed-holdout` exact / picks | 55.7 % / 1.47 | **56.7 % / 1.26** | +1.0 pp / -0.21 |
+| `typing_eval` `mixed:no-switch` dev / ho | 73.8 / 69.9 % | **74.3 / 70.6 %** | +0.5 / +0.7 pp |
+| `typing_eval` `mixed:shift-first` dev / ho | 83.2 / 77.8 % | **86.3 / 78.8 %** | +3.1 / +1.0 pp |
+| `typing_eval` picks delta (12,600 cases, with LM) | — | **370 FEWER / 235 MORE** | +135 net |
+| `typing_eval` picks delta (12,600 cases, no LM) | — | **0 FEWER / 0 MORE** | 0 regressions |
+| `bench_zh` p50 / p95 / p99 / max (mixed off, ms) | 0.148 / 1.346 / 2.394 / 7.910 | **0.157 / 1.336–1.344 / 2.361 / 5.675** | faster p95/p99/max |
+| `bench_zh` p50 / p95 / p99 / max (mixed on, ms) | 0.155 / 1.956 / 5.172 / 46.117 | **0.168 / 1.860 / 4.868 / 37.311** | -4.9 % p95 |
+| `bench_zh` peak footprint (mixed off / on) | 57.90 / 144.11 MB | **45.14 / 77.41 MB** | -22.0 / -46.3 % |
+| `bench_zh` max RSS (mixed off / on) | 124.67 / 224.74 MB | **91.17 / 128.50 MB** | -26.9 / -42.8 % |
+| C ABI `replay` peak footprint / RSS (`conformance.txt`) | 61.60 / 126.89 MB | **28.11 / 84.50 MB** | -54.4 / -33.4 % |
+
+All six golden files (`decode.tsv`, `parity.tsv.gz`, `replay_{100,400}_{1,487}.txt.gz`)
+were regenerated and reviewed (40 lines changed in `decode.tsv`, mainly `這份`
+from the Taiwan phrase supplement). Offline, deterministic, no LLM.
+
+## Installed IME memory audit and decode scratch-arena bounds (2026-12-13)
+
+Hypothesis: profiling the live installed `MisstypeIME` process (`6309a4a`) via
+`proc_pid_rusage`, `footprint`, `vmmap`, and `heap -s` showed 34.5 MB steady /
+54.8 MB peak physical footprint (`DefaultMallocZone` 26 MB dirty+swapped with
+30 % fragmentation, plus 2.66 MB of CoreAnimation backing surfaces for 42 layers
+from `CandidatesPanel`'s eager 4×10 button grid), while scripted `MisstypeIME
+--session-trace` peaked at 27.14 MB (short trace) and 37.03 MB (40-key toneless
+trace) and `bench_zh` peaked at 45.09 MB mixed off / 74.14 MB mixed on. Four
+root causes explain the gap above the ~9.3 MB steady-state Zig tables:
+1. `capi.zig`, `dev.zig`, and `Engine.englishLexicon` heap-read 8.2 MB of TSVs
+   (`lexicon.tsv`, `place_names.tsv`, `local_phrases.tsv`, `toneless.tsv`,
+   `english.tsv`) via `storage.read`, overlapping with `Lexicon.buildCompact`'s
+   5.6 MB `RawRow` buffer and final compact arrays and fragmenting the malloc
+   zone at launch.
+2. `Lexicon.adoptMappedWordModel` allocated `word_model.LogCache` (512 KB)
+   inside `Lexicon.arena` (already 422 KB), triggering a 1,104 KB arena slab
+   with ~580 KB of unused slack.
+3. `Merger.merge` (`decodeComposition` / `recover`, up to 18+ splits) and
+   `english.zig`'s `Hypotheses.compute` (`mixedPass`) allocated every temporary
+   lattice beam and discarded `extend()` string directly into the session's
+   decode arena without resetting between splits/probes, causing +17 to +40 MB
+   spikes on long toneless runs.
+4. `Session.clear` left idle arenas at 64–256 KB per client controller, and
+   `main.swift` eagerly constructed `CandidatesPanel` with all 4 grid columns
+   (40 `NSButton`s and ~400 constraints) at launch even when `autoShowCandidates`
+   and grid layout are off.
+
+Changes (zero decode behavior change):
+- `core-zig/src/storage.zig`, `capi.zig`, `dev.zig`, `session.zig`: add
+  `storage.TextFile.open` (read-only `mmap` with UTF-8 validation and heap
+  fallback) and use it for the shipping TSVs (`lexicon.tsv`, `local_phrases.tsv`,
+  `toneless.tsv`, `place_names.tsv`, `english.tsv`).
+- `core-zig/src/lexicon.zig`, `neural_lm.zig`: allocate `word_model.LogCache`
+  directly from `gpa`; size `Evaluator`'s `h_final_buf` and RoPE tables to the
+  loaded model dimensions (`d`, `head_dim / 2`); add reusable `decode_scratch`
+  and `mixed_scratch` arenas reset between splits/probes (`retain_with_limit`
+  1 MB / 256 KB) and copy only surviving candidates into the caller's arena
+  with beam-cutoff pruning in `Merger.insert`.
+- `core-zig/src/english.zig`: run `Hypotheses.compute` in `decoder.mixed_scratch`
+  and copy only the `<= 2` kept candidates per subset into `h.arena`.
+- `core-zig/src/session.zig`: lower `arena_idle_limit` to 16 KB and release
+  `pick_arena` and the inactive decode arena on `Session.clear`.
+- `Sources/MisstypeIME/main.swift`, `CandidatesPanel.swift`: create
+  `CandidatesPanel` lazily on first candidate display, and construct grid
+  columns 1–3 only when grid layout is enabled.
+
+Measurements (ReleaseFast, Apple M3, `Resources/word_model.bin` 58.66 MB at
+`w = 0.5`; live GUI automation not run, installed app measured idle/live and
+via headless `--session-trace`):
+
+| Metric | Baseline (`6309a4a`) | After Step 1 | Delta |
+|---|---:|---:|---:|
+| Live installed `MisstypeIME` steady / peak footprint | 34.52 / 54.8 MB | *(not reinstalled)* | — |
+| `MisstypeIME --session-trace` short 28-key fp / RSS | 27.14 / 90.94 MB | **19.66 / 83.44 MB** | -7.48 MB (-27.6 %) |
+| `MisstypeIME --session-trace` 40-key toneless fp / RSS | 37.03 / 100.83 MB | **17.97 / 83.34 MB** | -19.06 MB (-51.5 %) |
+| `misstype-dev` 1-trace load fp / RSS (mixed off) | 23.23 / 79.50 MB | **15.92 / 74.39 MB** | -7.31 MB (-31.5 %) |
+| `bench_zh` peak footprint (mixed off / on) | 45.09 / 74.14 MB | **27.98 / 32.25 MB** | -37.9 / -56.5 % |
+| `bench_zh` max RSS (mixed off / on) | 102.47 / 131.56 MB | **85.34 / 89.67 MB** | -17.1 / -41.9 MB |
+| `bench_zh` p50 / p95 (mixed off, ms) | 0.156 / 1.326 | **0.158 / 1.359** | +0.03 ms |
+| `bench_zh` p50 / p95 (mixed on, ms) | 0.165 / 1.839 | **0.167 / 1.829** | faster |
+| C ABI `replay` (`conformance.txt`) peak fp / RSS | 28.11 / 84.50 MB | **22.81 / 79.17 MB** | -5.30 MB (-18.9 %) |
+
+Verification: `zig build test` passes; `swift test` 9/9 pass; `first_choice_eval`
+(4,924 decodes) 0.0 diff; `typing_eval --set all` (12,600 cases) 0 FEWER /
+0 MORE picks vs `6309a4a`. Offline, deterministic, no LLM.
+
+## Contrastive homophone fine-tuning for `MSNM v1` (2026-12-13)
+
+Hypothesis: `MSNM v1` was trained solely with causal next-character
+cross-entropy (`tools/train_char_lm.py`), so it never observes the actual
+same-reading alternatives proposed by the lattice or how its log-probabilities
+combine with `MSTL v2`. Fine-tuning the exact same 3.65 MB per-row int8 4-layer
+causal character Transformer (`d=256, L=4, H=4, ff=640`, 0 bytes growth on disk
+or in memory) with a fused listwise contrastive objective over lattice-proposed
+alternatives on pure Tier-0 Taiwan text (toned, partial-tone, and toneless)
+should sharpen single-character homophone disambiguation and toneless accuracy
+at zero runtime cost.
+
+Method (`tools/train_contrastive_lm.py`):
+- Generated 350,100 natural-distribution contrastive training tuples strictly
+  from our own pinned Tier-0 Taiwan HPLT shards (35 % toned, 25 % partial-tone,
+  40 % toneless; eval/dev/holdout sentences and shard `01650` excluded). Each
+  row contains the reference sentence and up to 12 lattice-proposed
+  alternatives with their `MSTL v2` base scores.
+- Fused listwise objective:
+  `L = L_fused + lambda_lm * L_lm + alpha_pure * L_pure`, where `L_fused`
+  trains the combined score `s_base + w_nn * s_nn` (`w_nn = 0.40`, label
+  smoothing `0.04`), `L_pure` trains standalone neural ranking (`alpha_pure =
+  0.15`), and `L_lm` anchors causal next-character log-likelihood on the true
+  sentence (`lambda_lm = 0.25`).
+- 1,000 steps, batch size 64, AdamW cosine LR `1.5e-4 -> 5e-6`, exported to
+  per-row int8 `MSNM v1` and repacked into `Resources/word_model.bin`
+  (`58,657,484` bytes, +0 B vs `6309a4a`).
+
+Rejected ablations:
+- **Training-time distillation from an open 7B causal LLM (Apache-2.0)**: lifted
+  formal news (`tw_news` toned `83.0 -> 83.6 %`, `corpus:dev` `95.6 -> 97.8 %`)
+  but pulled down colloquial Taiwan text (`tw_chat` `82.2 -> 81.4 %`) and
+  `cv-legacy` toneless (`77.2 -> 76.4 %`) due to Mainland-heavy pretraining
+  priors and perplexity drift (`50.9 -> 57.6`). Rejected; zero third-party
+  teacher weights or outputs are used in the shipped model.
+- **Hard-negative oversampling (pure Tier-0, no teacher)**: oversampling hard
+  toned misses also skewed posterior calibration on colloquial text (`tw_chat`
+  `82.2 -> 81.4 %`). Rejected in favor of the natural corpus distribution.
+- **Stronger LM anchor (`lambda_lm = 0.50`, `lr = 8e-5`)**: the causal LM term
+  (`~1.98`) swamped the fused contrastive loss (`~0.55`), under-training
+  toneless discrimination (`first_choice_eval` `ALL` toneless `78.8 %` vs
+  `79.4 %`). Rejected.
+- **Weight-space model soups** (averaging contrastive, strong-anchor, and base
+  checkpoints): slightly trailed the single natural-distribution checkpoint.
+  Rejected.
+
+## Forgiving input (wrong-key recovery, partial-tone, toneless) and lattice speedups (2026-12-13)
+
+Hypothesis: under sloppy input (single-key typos, partial tones, toneless),
+four core bottlenecks limited first-choice accuracy:
+1. `repairs` checked `scored.list.items.len == 0` instead of whether a
+   zero-correction option existed, so a wrong-tone fallback (`correction = 1`)
+   suppressed key-edit repairs on invalid syllables, while deleting `index == 0`
+   of a tone-terminated run could eat a standalone syllable at the start of a
+   partial-tone split.
+2. `repairComplete` collapsed invalid 2–3 key typos that split into two valid
+   1-key syllables, dropping atomic single-syllable repairs (`u-6` -> `延`,
+   `sum3` -> `你`).
+3. `recover()` candidates were never rescored by `rerankTrigrams` or
+   `rerankNeural` and were always clamped below `best_clean - 1e-3`, so a
+   one-key typo that accidentally spelled valid nonsense syllables could never
+   reach top-1 even when the language models overwhelmingly favored the
+   repaired sentence (`25.9 %` top-1 on single-key substitution on our
+   1,500-sentence public dev set).
+4. Clean toneless recall was capped at 4 options per syllable, and single-char
+   runs before `.latin` (`先backup`) could be flipped by digit-dominated
+   `<latin>` training prefixes (`限100`) inside `rerankNeural`.
+
+Changes (`core-zig/src/{lexicon.zig,candidate.zig,dev.zig}`,
+`core-zig/src/tests/recovery_test.zig`):
+- **3A (`repairs`)**: gate edit repairs on `clean_empty` (no zero-correction
+  option) while keeping `no_base` for brute-force insertion and
+  `slotCompletions`; when `!no_base and clean_empty`, price edits above
+  wrong-tone (`neighbor_cost = 6.5`, `swap_cost = 6.0` vs tone `5.0`) so
+  wrong-tone remains preferred unless edit context wins; raise `del_cost = 8`
+  when deleting `index == 0` of a tone-terminated run whose leading key is a
+  valid syllable.
+- **3B (`repairComplete`)**: keep atomic single-syllable repairs alongside
+  multi-syllable splits for `keys.len <= 3`.
+- **3C (Calibrated LM-backed recovery promotion)**: add `Candidate.promotable`
+  (padding bit, 0 extra bytes) and `Lexicon.recover_promote_margin = 5.0`
+  (`MISSTYPE_RECOVER_PROMOTE_MARGIN`). With a word model and `split.len >= 3`,
+  same-length 1-repair recovery candidates are rescored through both
+  `rerankTrigrams` and `rerankNeural` (`promo_min_score = top_score - 2.0`),
+  then `finalizeRecovered()` promotes a candidate only if `score - margin >
+  best_clean` (`margin = 5.0` toned, `9.0` when any syllable is toneless), else
+  clamps it below `best_clean - 1e-3`.
+- **3D (Toneless recall + mixed `<latin>` guard)**: raise
+  `decode_clean_toneless_cap` from `4` to `6` (kept at `4` inside `recover()`,
+  configurable via `MISSTYPE_TONELESS_CAP`), and guard 1-syllable runs in
+  `rerankNeural` when `before != .word and after != .punct`.
+- **Bit-identical lattice speedups**: `PinLookup` fast flags (`has_plain_keys`,
+  `has_non_positional_at`, `max_at_offset`, `any_active`) for `span_no_boost`
+  pruning and unsettled-tail fast skips; monotonic entry upper-bound `break`;
+  hoisted `entry_ceiling` with descending-prefix `break`; `hasChildren` skip in
+  `decodeOptions`; `O(1)` `!fuzzy` fast path in `segmentations()`.
+
+Rejected ideas:
+- Per-`Merger` `alt_cache` in `lexicon.zig`: added +1.7 MB footprint and
+  +0.09 ms p95 from arena duping/hashing; reverted.
+- Extending the `del_cost = 8` guard to 2+1 partial-tone splits: broke
+  punctuation-dismissal recovery (`jit4` -> `握到了。`); reverted.
+
+Combined Step 1 + 2 + 3 measurements vs `6309a4a` (ReleaseFast, Apple M3,
+`MISSTYPE_RESOURCES`, `MISSTYPE_WORD_LM`, `MISSTYPE_WORD_LM_WEIGHT=0.5`,
+offline, deterministic, no LLM):
+
+| Metric | Baseline (`6309a4a`) | Final (`exp/climb-ranking-2`) | Delta |
+|---|---:|---:|---:|
+| `Resources/word_model.bin` on disk | 58.66 MB | **58.66 MB** | +0 B |
+| `first_choice_eval` `ALL` toned / toneless | 90.7 / 78.3 % | **91.0 / 79.4 %** | +0.3 / +1.1 pp |
+| `first_choice_eval` `corpus:dev` toned / toneless | 95.6 / 91.2 % | **97.3 / 93.8 %** | +1.7 / +2.6 pp |
+| `first_choice_eval` `corpus:holdout` toned / toneless | 95.3 / 87.3 % | **96.2 / 88.6 %** | +0.9 / +1.3 pp |
+| `first_choice_eval` `cv-legacy` toned / toneless | 89.6 / 75.8 % | **89.7 / 76.8 %** | +0.1 / +1.0 pp |
+| Public forgiving dev (1,500 sents) `toned` | 85.7 % | **85.9 %** | +0.2 pp |
+| Public forgiving dev `partial_25` (25 % tones dropped) | 72.4 % | **74.0 %** | +1.6 pp |
+| Public forgiving dev `toneless` | 68.2 % | **69.9 %** | +1.7 pp |
+| Public forgiving dev `typo_sub1` (1 wrong key, sent / char) | 25.9 / 79.6 % | **73.4 / 95.9 %** | +47.5 / +16.3 pp |
+| Public forgiving dev `typo_mixed1` (1 mixed typo, sent / char) | 50.3 / 86.3 % | **74.4 / 95.5 %** | +24.1 / +9.2 pp |
+| Public forgiving dev `typo_tone1` (1 wrong tone, @1 / @5) | 77.3 / 89.4 % | **77.1 / 89.7 %** | -0.2 / +0.3 pp |
+| `typing_eval` `zh \| dev` exact / picks / fix / unreach | 83.6 % / 1.36 / 0.36 / 7.8 % | **86.8 % / 0.91 / 0.25 / 7.3 %** | +3.2 pp / -0.45 picks |
+| `typing_eval` `zh \| holdout` exact / picks / fix / unreach | 82.9 % / 1.64 / 0.41 / 7.2 % | **85.2 % / 1.33 / 0.33 / 6.6 %** | +2.3 pp / -0.31 picks |
+| `typing_eval` `zh \| clean` / `clean-partial` / `clean-toneless` | 95.2 / 92.4 / 88.2 % | **96.7 / 93.9 / 90.5 %** | +1.5 / +1.5 / +2.3 pp |
+| `typing_eval` `zh \| average` / `partial-tones` / `toneless` / `sloppy` | 83.2 / 78.5 / 76.7 / 50.2 % | **89.2 / 82.1 / 79.8 / 53.5 %** | +6.0 / +3.6 / +3.1 / +3.3 pp |
+| `typing_eval` `ALL \| mixed-dev` / `mixed-holdout` | 62.3 / 56.7 % | **62.4 / 56.8 %** | +0.1 / +0.1 pp |
+| `typing_eval` picks delta (12,600 cases, with LM) | — | **259 FEWER / 9 MORE** | 28.8:1 ratio |
+| `typing_eval` picks delta (12,600 cases, no LM) | — | **44 FEWER / 13 MORE** | `zh \| average` +2.1 pp |
+| Interleaved A/B `bench_zh` p95 (mixed off / on, ms) | 1.458 / 1.463 | **1.381 / 1.402** | -5.3 / -4.2 % |
+| Interleaved A/B `bench_zh` peak fp (mixed off / on) | 48.00 / 49.16 MB | **26.73 / 26.27 MB** | -44.3 / -46.6 % |
+| Standalone idle `bench_zh` peak fp (mixed off / on) | 45.09 / 74.14 MB | **26.58 / 27.56 MB** | -41.1 / -62.8 % |
+| `MisstypeIME --session-trace` 28-key / 40-key toneless fp | 27.14 / 37.03 MB | **19.55 / 19.75 MB** | -28.0 / -46.7 % |
+| C ABI `replay` (`conformance.txt`) peak fp | 28.11 MB | **22.58 MB** | -19.7 % |
+
+Golden files (`parity.tsv.gz`, `replay_{100,400}_{1,487}.txt.gz`; `decode.tsv`
+unchanged) and `tools/baseline/typing_eval.json` were regenerated and reviewed;
+`recovery_test.zig` adds regression coverage for all three forgiving-input
+repairs (338/338 `zig build test` pass). Offline, deterministic, no LLM.

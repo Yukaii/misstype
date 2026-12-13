@@ -62,9 +62,22 @@ final class CandidatesPanel: NSPanel {
         grid.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(grid)
         grid.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        // One row per slot of the largest page, one column per grid page;
-        // `update` hides the rest.
-        for _ in 0..<Self.gridColumns {
+        // Create only column 0 initially (list mode); grid columns 1..3 are
+        // added lazily only when grid mode is enabled, saving 30 unused
+        // NSButtons, ~300 Auto Layout constraints and their CALayers.
+        ensureColumns(1)
+        footer.font = .systemFont(ofSize: 11)
+        footer.textColor = .tertiaryLabelColor
+        footer.alignment = .right
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        footer.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        stack.addArrangedSubview(footer)
+    }
+
+    /// Lazily constructs grid columns up to `count` (1..gridColumns).
+    private func ensureColumns(_ count: Int) {
+        let target = min(max(count, 1), Self.gridColumns)
+        while cells.count < target {
             let column = NSStackView()
             column.orientation = .vertical
             column.alignment = .leading
@@ -95,12 +108,6 @@ final class CandidatesPanel: NSPanel {
             cells.append(rows)
             grid.addArrangedSubview(column)
         }
-        footer.font = .systemFont(ofSize: 11)
-        footer.textColor = .tertiaryLabelColor
-        footer.alignment = .right
-        footer.translatesAutoresizingMaskIntoConstraints = false
-        footer.heightAnchor.constraint(equalToConstant: 16).isActive = true
-        stack.addArrangedSubview(footer)
     }
 
     /// Each visible row's tag is its index in the full list.
@@ -228,10 +235,11 @@ final class CandidatesPanel: NSPanel {
         // Up/Down walk the whole list across columns and Tab turns pages;
         // Left/Right stay the syllable cursor, so no key moves sideways.
         let columnCount = style.grid ? min(pages, Self.gridColumns) : 1
+        ensureColumns(columnCount)
         let firstPage = style.grid ? page / Self.gridColumns * Self.gridColumns : page
         var fitted: [CGFloat] = []
         var tallest = 0
-        for column in 0..<Self.gridColumns {
+        for column in 0..<cells.count {
             let pageIndex = firstPage + column
             let shown = column < columnCount && pageIndex < pages
                 ? Array(total.dropFirst(pageIndex * size).prefix(size)) : []
