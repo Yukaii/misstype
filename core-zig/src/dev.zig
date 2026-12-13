@@ -141,10 +141,7 @@ const Cli = struct {
             }
             const weight = if (std.c.getenv("MISSTYPE_WORD_LM_WEIGHT")) |w| try std.fmt.parseFloat(f64, std.mem.span(w)) else 0;
             if (!std.math.isFinite(weight) or weight < 0 or weight > 1) return error.BadWordModelWeight;
-            lexicon.word_model_weight = weight;
-            if (weight > 0 and lexicon.word_model != null and lexicon.word_model.?.trigramTable() != null) {
-                lexicon.rerank_eos_weight = 0.35;
-            }
+            lexicon.applyDefaultModelWeights(weight);
         }
         if (std.c.getenv("MISSTYPE_RERANK_LM")) |path| {
             if (core.storage.mapBytes(self.io, std.mem.span(path))) |mapped| {
@@ -166,6 +163,43 @@ const Cli = struct {
             const weight = try std.fmt.parseFloat(f64, std.mem.span(w));
             if (!std.math.isFinite(weight)) return error.BadRerankEosWeight;
             lexicon.rerank_eos_weight = weight;
+        }
+        if (std.c.getenv("MISSTYPE_RERANK_TRIGRAM_WEIGHT")) |w| {
+            const weight = try std.fmt.parseFloat(f64, std.mem.span(w));
+            if (!std.math.isFinite(weight) or weight < 0) return error.BadWordModelWeight;
+            lexicon.rerank_trigram_weight = weight;
+        }
+        if (std.c.getenv("MISSTYPE_NEURAL_LM")) |path| {
+            if (core.storage.mapBytes(self.io, std.mem.span(path))) |mapped| {
+                const table = core.neural_lm.Table.parse(mapped) catch |err| {
+                    core.storage.unmap(mapped);
+                    return err;
+                };
+                try lexicon.adoptMappedNeuralModel(table, mapped);
+            } else {
+                const bytes = core.storage.readBytes(self.io, self.gpa, std.mem.span(path)) orelse return error.MissingNeuralModel;
+                const table = core.neural_lm.Table.parse(bytes) catch |err| {
+                    self.gpa.free(bytes);
+                    return err;
+                };
+                try lexicon.adoptNeuralModel(table, bytes);
+            }
+        }
+        if (lexicon.neural_model != null) {
+            if (std.c.getenv("MISSTYPE_NEURAL_WEIGHT")) |w| {
+                lexicon.neural_weight = try std.fmt.parseFloat(f64, std.mem.span(w));
+            } else if (std.c.getenv("MISSTYPE_NEURAL_LM") != null) {
+                lexicon.neural_weight = 0.5;
+            }
+            if (std.c.getenv("MISSTYPE_NEURAL_EOS_WEIGHT")) |w| {
+                lexicon.neural_eos_weight = try std.fmt.parseFloat(f64, std.mem.span(w));
+            }
+            if (std.c.getenv("MISSTYPE_NEURAL_MARGIN")) |m| {
+                lexicon.neural_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
+            }
+            if (std.c.getenv("MISSTYPE_NEURAL_MAX_CANDS")) |n| {
+                lexicon.neural_max_cands = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+            }
         }
         return lexicon;
     }

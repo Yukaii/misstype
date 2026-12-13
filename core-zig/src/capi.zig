@@ -178,8 +178,7 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
             .mapped => |m| decoder.adoptMappedWordModel(table, m),
         };
         if (adopted) |_| {
-            decoder.word_model_weight = default_word_model_weight;
-            if (table.trigramTable() != null) decoder.rerank_eos_weight = default_rerank_eos_weight;
+            decoder.applyDefaultModelWeights(core.Lexicon.default_word_model_weight);
         } else |_| {}
     }
     if (decoder.word_model == null) {
@@ -864,14 +863,8 @@ export fn misstype_engine_load_word_model(engine_: ?*Engine, data: ?[*]const u8,
     return @intFromBool(loadWordModel(engine.decoder, bytesOf(data, len), weight));
 }
 
-/// 5M pairs in MSLM v3 are 23 MB; 10M bigrams + 2M trigrams in MSTL v1 are 64 MB.
+/// 5M pairs in MSLM v3 are 23 MB; MSTL v2 + embedded MSNM v1 is ~59 MB.
 const max_word_model_bytes = 96 * 1024 * 1024;
-/// The weight `word_model.bin` in a resource directory is loaded at
-/// (best on cv-legacy and typing_eval, 2026-11-21).
-const default_word_model_weight = 0.5;
-/// Right-boundary `ln P(</s> | w_{k-1}, w_k)` weight for trigram rerank
-/// (score-preserving within a run so mixed English stays invariant).
-const default_rerank_eos_weight = 0.35;
 
 /// An `MSLM` or `MSTL` model within the size limit, parsed (one validation pass).
 fn acceptableWordModel(model: []const u8) ?core.word_model.Table {
@@ -888,7 +881,7 @@ fn loadWordModel(decoder: *core.Lexicon, model: []const u8, weight: f64) bool {
     if (decoder.word_model != null or !wordModelShape(model) or !std.math.isFinite(weight) or weight < 0 or weight > 1) return false;
     // `setWordModel` validates (once) and leaves the decoder as it was on failure.
     decoder.setWordModel(model) catch return false;
-    decoder.word_model_weight = weight;
+    decoder.applyDefaultModelWeights(weight);
     return true;
 }
 

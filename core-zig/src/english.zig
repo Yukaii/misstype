@@ -483,21 +483,58 @@ pub fn mixedPass(decoder: *const Lexicon, arena: Allocator, keys: []const Key, e
     if (opts.include_plain) try subsets.append(arena, &.{});
     try extendSubsets(arena, &subsets, chosen_spans, survivors.items, &.{}, 0);
 
-    var best: std.StringArrayHashMapUnmanaged(MixedCandidate) = .empty;
+    const Entry = struct { cand: MixedCandidate, subset: []const usize };
+    var best: std.StringArrayHashMapUnmanaged(Entry) = .empty;
     for (subsets.items) |subset| {
         for (try h.get(subset)) |c| {
             const slot = try best.getOrPut(arena, c.sentence.text);
-            if (slot.found_existing and slot.value_ptr.score >= c.score) continue;
-            slot.value_ptr.* = c;
+            if (slot.found_existing and slot.value_ptr.cand.score >= c.score) continue;
+            slot.value_ptr.* = .{ .cand = c, .subset = subset };
         }
     }
-    const out = try arena.dupe(MixedCandidate, best.values());
-    std.mem.sort(MixedCandidate, out, {}, struct {
-        fn lt(_: void, a: MixedCandidate, b: MixedCandidate) bool {
-            return if (a.score == b.score) unicode.lessThan(a.sentence.text, b.sentence.text) else a.score > b.score;
+    const entries = try arena.dupe(Entry, best.values());
+    std.mem.sort(Entry, entries, {}, struct {
+        fn lt(_: void, a: Entry, b: Entry) bool {
+            return if (a.cand.score == b.cand.score) unicode.lessThan(a.cand.sentence.text, b.cand.sentence.text) else a.cand.score > b.cand.score;
         }
     }.lt);
-    return .{ .candidates = out[0..@min(out.len, 16)], .plain_score = plain_score };
+
+    // Since neural reranking is score-preserving on the top candidate, all split
+    // probes ran with `.rerank_neural = false` without affecting split selection.
+    // Rerank only the surviving winning subset(s).
+    const need_rerank = entries.len > 0 and
+        (opts.include_plain or entries[0].cand.score >= plain_score - suggest_window) and
+        decoder.neural_model != null and decoder.neural_weight > 0;
+    if (need_rerank) {
+        var rr_best: std.StringArrayHashMapUnmanaged(MixedCandidate) = .empty;
+        var seen_subs: [4][]const usize = undefined;
+        var seen_n: usize = 0;
+        const lim = @min(entries.len, 4);
+        for (entries[0..lim]) |e| {
+            if (seen_n > 0 and !opts.include_plain and entries[0].cand.score - e.cand.score >= suggest_window) break;
+            const dup_sub = for (seen_subs[0..seen_n]) |s| {
+                if (std.mem.eql(usize, s, e.subset)) break true;
+            } else false;
+            if (dup_sub) continue;
+            seen_subs[seen_n] = e.subset;
+            seen_n += 1;
+            for (try h.compute(e.subset, true)) |c| {
+                const slot = try rr_best.getOrPut(arena, c.sentence.text);
+                if (slot.found_existing and slot.value_ptr.score >= c.score) continue;
+                slot.value_ptr.* = c;
+            }
+        }
+        const rr_out = try arena.dupe(MixedCandidate, rr_best.values());
+        std.mem.sort(MixedCandidate, rr_out, {}, struct {
+            fn lt(_: void, a: MixedCandidate, b: MixedCandidate) bool {
+                return if (a.score == b.score) unicode.lessThan(a.sentence.text, b.sentence.text) else a.score > b.score;
+            }
+        }.lt);
+        return .{ .candidates = rr_out[0..@min(rr_out.len, 16)], .plain_score = plain_score };
+    }
+    const out = try arena.alloc(MixedCandidate, @min(entries.len, 16));
+    for (entries[0..out.len], out) |e, *o| o.* = e.cand;
+    return .{ .candidates = out, .plain_score = plain_score };
 }
 
 fn extendSubsets(arena: Allocator, subsets: *std.ArrayList([]const usize), spans: []const SpanWord, survivors: []const usize, chosen: []const usize, from: usize) !void {
@@ -526,12 +563,12 @@ const Hypotheses = struct {
 
     fn get(h: *Hypotheses, subset: []const usize) ![]MixedCandidate {
         for (h.memo.items) |m| if (std.mem.eql(usize, m.subset, subset)) return m.result;
-        const result = try h.compute(subset);
+        const result = try h.compute(subset, false);
         try h.memo.append(h.arena, .{ .subset = try h.arena.dupe(usize, subset), .result = result });
         return result;
     }
 
-    fn compute(h: *Hypotheses, subset: []const usize) ![]MixedCandidate {
+    fn compute(h: *Hypotheses, subset: []const usize, rerank: bool) ![]MixedCandidate {
         const arena = h.arena;
         const chosen = try arena.alloc(SpanWord, subset.len);
         for (subset, chosen) |i, *c| c.* = h.spans[i];
@@ -572,6 +609,7 @@ const Hypotheses = struct {
             .tone_tolerance = h.opts.tone_tolerance,
             .user_lexicon = h.opts.user_lexicon,
             .recover = false,
+            .rerank_neural = rerank,
         });
         var extra: f64 = 0;
         for (chosen) |s| extra = extra + s.score - h.opts.switch_penalty;

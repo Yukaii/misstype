@@ -33,12 +33,14 @@ import array
 import hashlib
 import json
 import math
+import re
 import struct
 import sys
 import time
 from collections import Counter
 from multiprocessing import Pool
 from pathlib import Path
+from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from homophone_bigram import HAN, Lex  # noqa: E402
@@ -87,8 +89,51 @@ def _init_worker(seglex_path: str, word_to_id: dict[str, int], excluded: frozens
     _LATIN_ID = word_to_id[LATIN]
 
 
-def _count_batch(texts: list[str]):
-    """Tokenize documents and return bucketed packed uint64 trigrams + BOS bigrams + stats."""
+CANTONESE_RE = re.compile(r"[咗喺啲佢嘅唔咁冇乜嘢]")
+CN_LEX_RE = re.compile(
+    r"軟件|視頻|博客|服務器|程序員|這周|上周|下周|家里|鼠標|硬盤|內存|優盤|快遞|打印機|人工智能|激光|公交車|信息技術|互聯網"
+)
+TW_DOMAINS = (
+    "udn.com", "chinatimes.com", "ettoday.net", "setn.com", "storm.mg",
+    "nownews.com", "techbang.com", "cnyes.com", "pixnet.net", "xuite.net",
+    "mobile01.com", "ptt.cc", "disp.cc", "yam.com", "womany.net", "peopo.org",
+    "mirrormedia.mg", "thenewslens.com", "upmedia.mg", "pansci.asia",
+    "cool3c.com", "popdaily.com.tw", "beauty321.com", "niusnews.com",
+    "twreporter.org", "vocus.cc", "tw.news.yahoo.com", "tw.stock.yahoo.com",
+    "tw.sports.yahoo.com", "tw.buy.yahoo.com", "tw.lifestyle.yahoo.com",
+    "tw.tv.yahoo.com", "tw.movies.yahoo.com", "tw.autos.yahoo.com",
+)
+DROP_DOMAINS = (
+    "hk01.com", "hket.com", "mingpao.com", "stheadline.com", "on.cc",
+    "bastillepost.com", "secretchina.com", "aboluowang.com", "epochhk.com",
+    "wenweipo.com", "takungpao.com", "sina.com", "sohu.com", "163.com",
+    "qq.com", "ifeng.com", "china.com", "people.com", "xinhuanet.com",
+    "rfa.org", "voachinese.com", "bbc.com",
+)
+
+
+def classify_taiwan_doc(url: str, doc_scores, text: str) -> int:
+    """Return 0 for Tier-1 native Taiwan, 1 for Tier-2 clean neutral Traditional, -1 to drop."""
+    if not text or not doc_scores or doc_scores[0] < 5.5:
+        return -1
+    host = urlparse(url or "").netloc.lower()
+    if host.endswith((".cn", ".hk", ".mo")) or host.startswith("big5.") or any(d in host for d in DROP_DOMAINS):
+        return -1
+    if len(CANTONESE_RE.findall(text)) >= 2:
+        return -1
+    if CONVERTED.search(text):
+        return -1
+    if len(CN_LEX_RE.findall(text)) >= 2:
+        return -1
+    if host.endswith(".tw") or any(d in host for d in TW_DOMAINS):
+        return 0
+    if doc_scores[0] >= 7.0 and not CANTONESE_RE.search(text) and not CN_LEX_RE.search(text):
+        return 1
+    return -1
+
+
+def _count_batch(items):
+    """Tokenize documents (either str or (tier, str)) and return bucketed uint64 trigrams + stats."""
     lex = _LEX
     seg = lex.segment
     lex_score = lex.score
@@ -104,8 +149,12 @@ def _count_batch(texts: list[str]):
     excluded_runs = 0
     converted_docs = 0
 
-    for text in texts:
-        conv = 1 if CONVERTED.search(text) else 0
+    for item in items:
+        if isinstance(item, tuple):
+            conv, text = item
+        else:
+            text = item
+            conv = 1 if CONVERTED.search(text) else 0
         if conv:
             converted_docs += 1
         conv_bits = conv << CONV_SHIFT
@@ -184,8 +233,13 @@ def cmd_count(args: argparse.Namespace) -> int:
     root = Path(__file__).resolve().parent.parent
     sources = json.loads((root / "third_party/HPLT/sources.json").read_text())
     lex_hash = hashlib.sha256(args.lexicon.read_bytes()).hexdigest()
-    if lex_hash != sources["segmentation_lexicon"]["sha256"]:
+    if not args.allow_lexicon_diff and lex_hash != sources["segmentation_lexicon"]["sha256"]:
         raise ValueError("segmentation lexicon differs from pinned HPLT build")
+
+    if args.shard_files:
+        shard_specs = [(p.name, None, p) for p in args.shard_files]
+    else:
+        shard_specs = [(name, expected, args.shards / Path(name).name) for name, expected in sources["files"].items()]
 
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -227,17 +281,27 @@ def cmd_count(args: argparse.Namespace) -> int:
             initializer=_init_worker,
             initargs=(str(seglex), word_to_id, frozenset(excluded)),
         ) as pool:
-            for name, expected in sources["files"].items():
-                path = args.shards / Path(name).name
+            for name, expected, path in shard_specs:
                 digest = hashlib.file_digest(path.open("rb"), "sha256").hexdigest()
-                if digest != expected:
+                if expected is not None and digest != expected:
                     raise ValueError(f"shard hash mismatch: {path}")
-                texts = []
-                for batch in pq.ParquetFile(path).iter_batches(batch_size=1024, columns=["text"]):
-                    texts.extend(batch.column(0).to_pylist()[: (limit or 1 << 62) - len(texts)])
-                    if limit and len(texts) == limit:
-                        break
-                chunks = [texts[i : i + 100] for i in range(0, len(texts), 100)]
+                items = []
+                if args.taiwan_filter:
+                    for batch in pq.ParquetFile(path).iter_batches(batch_size=2048, columns=["u", "doc_scores", "text"]):
+                        for u, ds, t in zip(batch.column(0).to_pylist(), batch.column(1).to_pylist(), batch.column(2).to_pylist()):
+                            tier = classify_taiwan_doc(u, ds, t)
+                            if tier == 0 or (tier > 0 and not args.tier0_only):
+                                items.append((tier, t))
+                                if limit and len(items) == limit:
+                                    break
+                        if limit and len(items) == limit:
+                            break
+                else:
+                    for batch in pq.ParquetFile(path).iter_batches(batch_size=1024, columns=["text"]):
+                        items.extend(batch.column(0).to_pylist()[: (limit or 1 << 62) - len(items)])
+                        if limit and len(items) == limit:
+                            break
+                chunks = [items[i : i + 100] for i in range(0, len(items), 100)]
                 for b_bytes, bn, bc, un, uc, ex_n, cd_n in pool.imap(_count_batch, chunks):
                     total_excluded += ex_n
                     total_converted += cd_n
@@ -253,10 +317,10 @@ def cmd_count(args: argparse.Namespace) -> int:
                         bufs[b].extend(b_bytes[b])
                         if len(bufs[b]) >= flush_bytes:
                             _flush_bucket(bufs[b], raw_fhs[b])
-                provenance.append({"file": name, "sha256": digest, "documents": len(texts)})
+                provenance.append({"file": name, "sha256": digest, "documents": len(items)})
                 print(
-                    f"{name}: {len(texts)} docs, tokens native={int(uni_native.sum()):,} "
-                    f"conv={int(uni_conv.sum()):,} ({time.time() - t0:.1f}s)",
+                    f"{name}: {len(items)} docs, tokens tier0={int(uni_native.sum()):,} "
+                    f"tier1={int(uni_conv.sum()):,} ({time.time() - t0:.1f}s)",
                     flush=True,
                 )
         for b in range(NUM_BUCKETS):
@@ -761,7 +825,10 @@ def cmd_export(args: argparse.Namespace) -> int:
     words_bytes = words_rec.tobytes()
     bi_prefix_bytes = (bi_offsets.tobytes() + bi_entries_bytes) if m_bi > 0 else b""
     flags = 1 if args.float32 else 0
-    ver_flags = (flags << 16) | 1
+    fmt_ver = 2 if args.format == "v2" else 1
+    if fmt_ver == 2 and args.float32:
+        raise ValueError("MSTL v2 does not support --float32")
+    ver_flags = (flags << 16) | fmt_ver
     entry_bytes = 8 if args.float32 else 4
 
     # Export full unpruned model (budget == 0) via 32-way merge of bucket files.
@@ -897,8 +964,19 @@ def cmd_export(args: argparse.Namespace) -> int:
                 out_fh.write(header)
                 out_fh.write(words_bytes)
                 out_fh.write(bi_prefix_bytes)
-                out_fh.write(uniq_ck.astype("<u8").tobytes())
-                out_fh.write(bo_arr.tobytes())
+                if fmt_ver == 2:
+                    c_w1 = (uniq_ck >> np.uint64(ID_BITS)).astype(np.uint32)
+                    c_w2 = (uniq_ck & np.uint64(ID_MASK)).astype(np.uint32)
+                    w1_counts = np.bincount(c_w1, minlength=n_vocab)
+                    w1_offsets = np.zeros(n_vocab + 1, dtype="<u4")
+                    np.cumsum(w1_counts, out=w1_offsets[1:])
+                    q_bo14 = np.minimum(bo_arr.astype(np.uint32), np.uint32((1 << 14) - 1))
+                    ctx_w2_bo = ((c_w2 << np.uint32(14)) | q_bo14).astype("<u4")
+                    out_fh.write(w1_offsets.tobytes())
+                    out_fh.write(ctx_w2_bo.tobytes())
+                else:
+                    out_fh.write(uniq_ck.astype("<u8").tobytes())
+                    out_fh.write(bo_arr.tobytes())
                 out_fh.write(ctx_offsets.tobytes())
                 out_fh.write(entries_bytes)
             size = out_path.stat().st_size
@@ -925,12 +1003,47 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pack(args: argparse.Namespace) -> int:
+    """Embed an MSNM v1 neural reranker inside an MSTL v2 word model (flags |= 2)."""
+    mstl = bytearray(args.mstl.read_bytes())
+    neural = args.neural.read_bytes()
+    if len(mstl) < 44 or mstl[:4] != b"MSTL":
+        raise ValueError(f"{args.mstl} is not an MSTL file")
+    ver_flags = struct.unpack_from("<I", mstl, 4)[0]
+    ver = ver_flags & 0xFFFF
+    flags = ver_flags >> 16
+    if ver != 2 or (flags & 1) != 0:
+        raise ValueError(f"pack requires MSTL v2 quantized input (got v{ver} flags={flags})")
+    if (flags & 2) != 0:
+        raise ValueError(f"{args.mstl} already has an embedded MSNM payload")
+    if len(mstl) % 4 != 0:
+        raise ValueError(f"MSTL v2 length {len(mstl)} is not 4-byte aligned")
+    if len(neural) < 36 or neural[:4] != b"MSNM":
+        raise ValueError(f"{args.neural} is not an MSNM file")
+    struct.pack_into("<I", mstl, 4, ver | ((flags | 2) << 16))
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with args.out.open("wb") as fh:
+        fh.write(mstl)
+        fh.write(neural)
+    total = args.out.stat().st_size
+    print(f"Packed MSTL v2 ({len(mstl):,} B) + MSNM v1 ({len(neural):,} B) -> {args.out} ({total:,} B, {total/1e6:.2f} MB)", flush=True)
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("count", help="stream HPLT shards into 32 merged trigram count buckets")
     c.add_argument("--shards", type=Path, default=Path.home() / ".cache/misstype/hplt/shards")
+    c.add_argument("--shard-file", dest="shard_files", type=Path, action="append", default=[],
+                   help="explicit parquet shard paths (overrides third_party/HPLT/sources.json file list)")
+    c.add_argument("--taiwan-filter", action="store_true",
+                   help="filter to clean Taiwan Tier-1 (conv=0) and clean neutral Traditional Tier-2 (conv=1)")
+    c.add_argument("--tier0-only", action="store_true",
+                   help="with --taiwan-filter, keep only native Taiwan Tier-0 documents (conv=0)")
+    c.add_argument("--allow-lexicon-diff", action="store_true",
+                   help="allow lexicon.tsv differing from sources.json segmentation_lexicon sha256")
     c.add_argument("--lexicon", type=Path, default=Path.home() / ".cache/misstype/hplt/seglex/lexicon.tsv")
     c.add_argument("--extra-lexicon", type=Path, action="append", default=[])
     c.add_argument("--exclude", type=Path, action="append", default=[])
@@ -955,11 +1068,17 @@ def main() -> int:
     e.add_argument("--drop-unk-pairs", action="store_true", default=True)
     e.add_argument("--no-drop-unk-pairs", dest="drop_unk_pairs", action="store_false")
     e.add_argument("--float32", action="store_true", help="store float32 probabilities instead of 14-bit quantized")
+    e.add_argument("--format", choices=("v1", "v2"), default="v1", help="MSTL binary format version")
     e.add_argument("--out", type=Path, required=True)
     e.add_argument("--tag", default="tri")
 
+    pk = sub.add_parser("pack", help="embed an MSNM v1 neural model inside an MSTL v2 file")
+    pk.add_argument("--mstl", type=Path, required=True)
+    pk.add_argument("--neural", type=Path, required=True)
+    pk.add_argument("--out", type=Path, required=True)
+
     args = p.parse_args()
-    return {"count": cmd_count, "export": cmd_export}[args.cmd](args)
+    return {"count": cmd_count, "export": cmd_export, "pack": cmd_pack}[args.cmd](args)
 
 
 if __name__ == "__main__":
