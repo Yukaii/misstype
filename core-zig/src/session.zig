@@ -573,6 +573,15 @@ pub const Session = struct {
     result_arena: std.heap.ArenaAllocator,
     /// unpicked_top's copy; reset with the composition.
     pick_arena: std.heap.ArenaAllocator,
+    /// Per-composition memo of decoded Zhuyin runs for `mixedPass`.
+    mixed_run_cache: Lexicon.RunCache,
+    /// Last `livePreview` decode input key + candidates (skips redundant full
+    /// re-decode when an unfinished syllable key leaves `segments` and
+    /// `pending[0..cut]` unchanged).
+    live_cache_key: std.ArrayList(u8) = .empty,
+    live_cache_stamp: Lexicon.RunCache.Stamp = .{},
+    live_cache_cands: []const Candidate = &.{},
+    live_cache_valid: bool = false,
 
     settings: Settings = .{},
     composition: Composition = .{},
@@ -627,6 +636,7 @@ pub const Session = struct {
             .view_arena = .init(gpa),
             .result_arena = .init(gpa),
             .pick_arena = .init(gpa),
+            .mixed_run_cache = .init(gpa),
             .session_pins = .init(gpa),
             .learn_pins = .init(gpa),
             .settled_pins = .init(gpa),
@@ -641,6 +651,8 @@ pub const Session = struct {
         self.view_arena.deinit();
         self.result_arena.deinit();
         self.pick_arena.deinit();
+        self.mixed_run_cache.deinit();
+        self.live_cache_key.deinit(gpa);
         self.composition.deinit(gpa);
         self.session_pins.deinit();
         self.learn_pins.deinit();
@@ -1403,7 +1415,19 @@ pub const Session = struct {
         self.candidates = live.candidates;
         self.complete_texts = &.{};
         if (settings.mixed_english and self.composition.caret == null) if (self.engine.englishLexicon()) |english| {
-            if (try english_mod.applyEnglish(dec, a, live.candidates, self.composition.keys(), english, settings.fuzzyRepair(), settings.tone_tolerance, user_lex)) |mixed| {
+            self.mixed_run_cache.checkStamp(.{
+                .fuzzy = settings.fuzzyRepair(),
+                .tone_tolerance = settings.tone_tolerance,
+                .repair_cost_offset = dec.repair_cost_offset,
+                .repair_valid_readings = dec.repair_valid_readings,
+                .has_channel = dec.channel != null,
+                .learning_revision = self.engine.learning_revision,
+                .user_lex_ptr = if (user_lex) |u| @intFromPtr(u) else 0,
+                .user_lex_count = if (user_lex) |u| u.count() else 0,
+                .user_dict_words = dec.user_word_count,
+            });
+            if (dec.channel != null) self.mixed_run_cache.clear();
+            if (try english_mod.applyEnglishCached(dec, a, live.candidates, self.composition.keys(), english, settings.fuzzyRepair(), settings.tone_tolerance, user_lex, &self.mixed_run_cache)) |mixed| {
                 self.candidates = mixed.candidates;
                 self.complete_texts = mixed.complete_texts;
             }
@@ -1514,12 +1538,36 @@ pub const Session = struct {
                 try copyTexts(&pins, e.key_ptr.*, e.value_ptr);
             }
         }
-        var candidates = try dec.decodeSegments(a, try self.composition.segments(a), pending[0..cut], .{
+        const segments = try self.composition.segments(a);
+        const before_ctx = self.beforeContext();
+        const live_stamp: Lexicon.RunCache.Stamp = .{
+            .fuzzy = settings.fuzzyRepair(),
+            .tone_tolerance = settings.tone_tolerance,
+            .repair_cost_offset = dec.repair_cost_offset,
+            .repair_valid_readings = dec.repair_valid_readings,
+            .has_channel = dec.channel != null,
+            .learning_revision = self.engine.learning_revision,
+            .user_lex_ptr = if (user_lex) |u| @intFromPtr(u) else 0,
+            .user_lex_count = if (user_lex) |u| u.count() else 0,
+            .user_dict_words = dec.user_word_count,
+        };
+        var live_key: std.ArrayList(u8) = .empty;
+        const can_live_cache = dec.channel == null;
+        if (can_live_cache) {
+            try appendLiveCacheKey(&live_key, a, segments, pending[0..cut], before_ctx, &pins);
+            if (self.live_cache_valid and std.meta.eql(self.live_cache_stamp, live_stamp) and std.mem.eql(u8, self.live_cache_key.items, live_key.items)) {
+                const copy = try a.alloc(Candidate, self.live_cache_cands.len);
+                for (self.live_cache_cands, copy) |c, *dst| dst.* = try c.deepCopy(a);
+                self.live_cache_cands = copy;
+                return .{ .candidates = copy, .raw_tail = try a.dupe(u8, pending[cut..]), .unread_tail = pending.len - clean_cut };
+            }
+        }
+        var candidates = try dec.decodeSegments(a, segments, pending[0..cut], .{
             .fuzzy = settings.fuzzyRepair(),
             .tone_tolerance = settings.tone_tolerance,
             .user_lexicon = user_lex,
             .locked = if (pins.isEmpty()) null else &pins,
-            .before = self.beforeContext(),
+            .before = before_ctx,
         });
         if (!pins.isEmpty() and candidates.len > 0) {
             const floor = candidates[0].score - user_lexicon.pin_bonus / 2;
@@ -1527,7 +1575,70 @@ pub const Session = struct {
             for (candidates) |c| if (c.score > floor) try kept.append(a, c);
             candidates = kept.items;
         }
+        if (can_live_cache and candidates.len <= 24) {
+            self.live_cache_key.clearRetainingCapacity();
+            self.live_cache_key.appendSlice(self.gpa, live_key.items) catch {
+                self.live_cache_valid = false;
+            };
+            if (self.live_cache_key.items.len == live_key.items.len) {
+                self.live_cache_stamp = live_stamp;
+                self.live_cache_cands = candidates;
+                self.live_cache_valid = true;
+            }
+        } else {
+            self.live_cache_valid = false;
+        }
         return .{ .candidates = candidates, .raw_tail = try a.dupe(u8, pending[cut..]), .unread_tail = pending.len - clean_cut };
+    }
+
+    fn appendLiveCacheKey(buf: *std.ArrayList(u8), a: Allocator, segments: []const @import("composition.zig").Segment, cut_pending: []const u8, before_ctx: Lexicon.Before, pins: *const UserLexicon) !void {
+        switch (before_ctx) {
+            .start => try buf.append(a, 0),
+            .latin => try buf.append(a, 1),
+            .word => |w| {
+                try buf.append(a, 2);
+                try buf.append(a, @intCast(@min(w.len, 255)));
+                try buf.appendSlice(a, w);
+            },
+        }
+        for (segments) |seg| switch (seg) {
+            .syllable => |s| {
+                try buf.append(a, 1);
+                var len_b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len_b, @intCast(s.keys.len), .little);
+                try buf.appendSlice(a, &len_b);
+                try buf.appendSlice(a, s.keys);
+                try buf.append(a, s.tone orelse 0);
+            },
+            .punct => |p| {
+                try buf.append(a, 2);
+                var len_b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len_b, @intCast(p.len), .little);
+                try buf.appendSlice(a, &len_b);
+                try buf.appendSlice(a, p);
+            },
+            .latin => |l| {
+                try buf.append(a, 3);
+                var len_b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len_b, @intCast(l.len), .little);
+                try buf.appendSlice(a, &len_b);
+                try buf.appendSlice(a, l);
+            },
+        };
+        try buf.append(a, 0xFE);
+        try buf.appendSlice(a, cut_pending);
+        try buf.append(a, 0xFF);
+        var it = pins.entries.iterator();
+        while (it.next()) |e| {
+            try buf.appendSlice(a, e.key_ptr.*);
+            try buf.append(a, 0x1F);
+            var tit = e.value_ptr.iterator();
+            while (tit.next()) |t| {
+                try buf.appendSlice(a, t.key_ptr.*);
+                try buf.append(a, 0x1E);
+            }
+            try buf.append(a, 0x1D);
+        }
     }
 
     /// `key.split(separator: "#").first` (empty pieces skipped).
@@ -1658,6 +1769,9 @@ pub const Session = struct {
         self.retypes.clearRetainingCapacity();
         self.unpicked_top = null;
         _ = self.pick_arena.reset(.free_all);
+        self.mixed_run_cache.clear();
+        self.live_cache_valid = false;
+        self.live_cache_cands = &.{};
         _ = self.arenas[1 - self.cur].reset(.free_all);
         _ = self.arenas[self.cur].reset(.{ .retain_with_limit = arena_idle_limit });
         _ = self.view_arena.reset(.{ .retain_with_limit = arena_idle_limit });

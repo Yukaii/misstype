@@ -106,8 +106,11 @@ pub const Table = union(enum) {
 /// the very value `@log(conditional(h, w))` computed, so decoding is
 /// unchanged. Not thread-safe, like the engine (docs/cross-platform.md).
 pub const LogCache = struct {
-    keys: [slots]u64 = @splat(empty),
-    values: [slots]f64 = undefined,
+    const Entry = struct {
+        key: u64 = empty,
+        value: f64 = undefined,
+    };
+    entries: [slots]Entry = @splat(.{}),
 
     pub const slots = 1 << 15;
     const empty = std.math.maxInt(u64);
@@ -115,10 +118,10 @@ pub const LogCache = struct {
     pub fn logConditional(cache: *LogCache, table: Table, h: u32, w: u32) f64 {
         const key = @as(u64, h) << 32 | w;
         const slot: usize = @intCast((key *% 0x9E3779B97F4A7C15) >> (64 - @ctz(@as(u64, slots))));
-        if (cache.keys[slot] == key) return cache.values[slot];
+        const e = &cache.entries[slot];
+        if (e.key == key) return e.value;
         const value = @log(table.conditional(h, w));
-        cache.keys[slot] = key;
-        cache.values[slot] = value;
+        e.* = .{ .key = key, .value = value };
         return value;
     }
 };

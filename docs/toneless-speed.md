@@ -107,4 +107,77 @@ debugging on `v6`.
 
 ## Profile findings (unoptimized locked `07131cb` vs `e463141`)
 
-*(Pending Step 2.)*
+Instrumented ReleaseFast builds (`tools/probes/toneless-speed/profile_stages.py`
+and `profile_deep.py`) profiled production `e463141` (`base`) vs unoptimized
+locked `cfg3-clean-poly-prod` (`07131cb`) across `bench_zh` (`42,620` keystrokes,
+both `mixed_off` and `mixed_on`) and dev `v1-val` bare sessions (`23,790`
+keystrokes, `mixed_on`).
+
+### Stage breakdown (`p93-97` band around p95, us per keystroke)
+
+| Workload / Stage | Base `e463141` (us) | Locked `07131cb` (us) | Delta (us) | Share of Locked `p93-97` |
+|---|---:|---:|---:|---:|
+| **`bench_zh mixed_off` total (`p95`)** | `1,269.1` (`1,295.5`) | `1,343.7` (`1,344.0`) | `+74.6` (`+48.5`) | `100.0%` |
+| ↳ `s_p1` (primary split) | `129.9` | `162.3` | `+32.3` | `12.1%` |
+| ↳ `s_p2` (second split) | `45.1` | `50.5` | `+5.4` | `3.8%` |
+| ↳ `s_rest` (splits 3–12 + repair) | `383.9` | `354.9` | `-28.9` (`+99.4` top5%) | `26.4%` |
+| ↳ `dec_rec` (recovery lane + joins) | `570.5` | `627.6` | `+57.0` | `46.7%` |
+| ↳ `dec_tri` (`tri_order`) | `14.2` (`0.0`) | `18.2` (`1.4`) | `+4.1` (`+1.4`) | `1.4%` |
+| ↳ `nn_p1` + `nn_p2` (MSNM) | `24.8 + 27.2` | `38.4 + 21.5` | `+13.6 / -5.6` | `4.5%` |
+| **`bench_zh mixed_on` total (`p95`)** | `1,660.7` (`1,589.3`) | `1,764.2` (`1,695.6`) | `+103.5` (`+106.3`) | `100.0%` |
+| ↳ `live` total | `1,168.5` | `1,206.6` | `+38.1` (`+127.1` top5%) | `68.4%` |
+| ↳ ↳ `s_p1` + `s_p2` + `s_rest` | `111.1 + 52.6 + 432.7` | `123.0 + 74.8 + 511.5` | `+11.9 / +22.2 / +78.8` | `40.2%` |
+| ↳ ↳ `dec_rec` | `426.9` | `324.0` | `-102.9` | `18.4%` |
+| ↳ ↳ `dec_tri` (`tri_order`) | `10.9` (`0.0`) | `11.6` (`2.2`) | `+0.7` (`+2.2`) | `0.7%` |
+| ↳ ↳ `nn_p1` + `nn_p2` | `35.9 + 32.6` | `59.5 + 36.4` | `+23.6 / +3.8` | `5.4%` |
+| ↳ `eng` total (`applyEnglish`) | `490.0` | `555.1` | `+65.2` | `31.5%` |
+| ↳ ↳ `eng_plain` (`h.get(&.{})`) | `251.9` | `288.8` | `+36.9` | `16.4%` |
+| ↳ ↳ `eng_sub` (span probes) | `227.2` | `254.1` | `+26.9` | `14.4%` |
+| ↳ ↳ `eng_spans` + `eng_rr` | `3.1 + 7.7` | `3.6 + 8.6` | `+0.5 / +0.9` | `0.7%` |
+| **`v1-val` bare `mixed_on` (`p95`)** | `2,716.2` (`2,670.1`) | `2,908.3` (`2,861.9`) | `+192.1` (`+191.8`) | `100.0%` |
+| ↳ `s_p1` + `s_p2` + `s_rest` | `98.9 + 88.9 + 789.2` | `146.0 + 116.8 + 824.5` | `+47.1 / +27.9 / +35.3` | `37.4%` |
+| ↳ `dec_rec` | `303.9` | `315.4` | `+11.6` | `10.8%` |
+| ↳ `nn_p1` + `nn_p2` | `83.3 + 70.5` | `117.3 + 67.3` | `+34.0 / -3.3` | `6.3%` |
+| ↳ `eng` total | `1,137.0` | `1,175.5` | `+38.5` | `40.4%` |
+
+### Key diagnostic takeaways
+
+1. **Lattice beam search (`decodeOptions`) dominates both modes (`~85–88%` of
+   runtime)**, driven by redundant work across splits, recovery variants, and
+   `mixedPass` hypotheses (`25.1` `decodeRaw` calls per keystroke in `bench_zh
+   mixed_on` `p93-97`, `11.6` in `mixed_off`; `57,167` `(entry, prefix)` inner
+   iterations, `29,534` bigram LM lookups, `8,132` `extend`+`Beam.add` calls,
+   `2,665` trigram pruning lookups).
+2. **Why Part 11 added latency on eligible toneless runs**:
+   - H2 `prune_alpha = 0.90` + primary-split `cap = 10` loosened the
+     `entry_ceiling` upper bound (`0.10 * entry.score` vs `0.50 * entry.score`)
+     and added `logTriWithCtx` lookups on `s_p1`, adding `+30–75 us` in
+     `s_p1`/`s_p2`.
+   - Wider MSNM reach (`k = 10, margin = 6.0` on compressed `best_uni` spreads)
+     increased `nn_step_nodes` by `+59%` (`27,837 -> 44,302` across `bench_zh
+     mixed_on`), adding `+24–34 us` in `nn_p1`.
+   - `tri_order` (`spanEntryScore` + `bestWordScore`) itself is tiny (`1.4–3.2 us`).
+3. **Largest exact optimization opportunities (all provably byte-identical)**:
+   - **`mixedPass` run-level memoization (within-pass + cross-keystroke in
+     `Session`)**: `eng_ns` is `31.5%` of `bench_zh mixed_on` `p93-97` (`555 us`)
+     and `48.3%` of top-5% (`1,565 us`). `eng_plain` (`h.get(&.{})`) re-decodes
+     the exact same Chinese prefix whenever `clean_cut` has not advanced, and
+     `eng_sub` re-decodes identical left/middle/right Zhuyin runs across
+     overlapping spans and consecutive keystrokes.
+   - **Prefix-shared DP beam reuse + `alternatives` memoization across splits**
+     in `decodeComposition` (`s_rest`) and `recover` (`variants`): splits 3–12
+     and recovery join variants share identical `Lexicon` search settings and
+     long leading syllable prefixes, so `paths[0..k]` is mathematically
+     identical.
+   - **Inner-loop optimizations in `decodeOptions` & `Beam`**: avoid allocating
+     `Candidate` (`extend`) before checking whether `Beam` already holds an
+     equal-text candidate with higher score, precompute per-entry `canonicalStable`
+     / avoid redundant `unicode.canonicalStable` scans, tighten `LogCache` /
+     distinct-history lookup, and streamline `PinLookup` / `settled_dense`.
+   - **MSNM `neural_lm` (`nn_step_ns` = `90%` of MSNM time)**: widen batching
+     beyond `B = 4` (e.g. up to `B = 8` or `2x4`), optimize `matmatI8` /
+     `matvecI8` (4-row unrolling on ARM64 `sdot`), and enlarge the persistent
+     prefix-trie cache (`cache_cap = 256 -> 512`, `edge_slots = 1024 -> 2048`,
+     costing only `~1.3 MB` RAM, well inside `+5 MB`) to cut cache-clear
+     thrashing (`nn_clears`: `179` on `bench_zh`, `356` on `v1-val`).
+

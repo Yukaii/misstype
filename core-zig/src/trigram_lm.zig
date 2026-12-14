@@ -468,6 +468,49 @@ pub const Table = struct {
         return .{ .idx = ctx, .bo = bo3 };
     }
 
+    pub const CtxHandle = struct { lo: usize, hi: usize, bo: f64, log_bo: f64 };
+
+    /// Pre-resolve trigram context `(w1, w2)` once per beam prefix so inner
+    /// loops skip repeated 2-level context lookups.
+    pub fn resolveCtx(self: Table, w1: u32, w2: u32) ?CtxHandle {
+        const hit = self.findCtx(w1, w2) orelse return null;
+        return .{
+            .lo = self.ctxRowStart(hit.idx),
+            .hi = self.ctxRowStart(hit.idx + 1),
+            .bo = hit.bo,
+            .log_bo = @log(hit.bo),
+        };
+    }
+
+    /// Log trigram conditional `ln P_tri(w3 | ctx)` given pre-resolved `ctx`
+    /// and `log_bi = ln P_bi(w3 | w2)`. Avoids `@exp`/`@log` on backoff hits.
+    pub fn logTriWithCtx(self: Table, ctx_opt: ?CtxHandle, w3: u32, log_bi: f64) f64 {
+        const ctx = ctx_opt orelse return log_bi;
+        if (ctx.lo == ctx.hi) return ctx.log_bo + log_bi;
+        if (self.float32) {
+            var base = ctx.lo;
+            var len = ctx.hi - ctx.lo;
+            while (len > 1) {
+                const half = len >> 1;
+                if (u32at(self.tri_entries, (base + half) * 8) <= w3) base += half;
+                len -= half;
+            }
+            if (u32at(self.tri_entries, base * 8) == w3)
+                return @log(f32at(self.tri_entries, base * 8 + 4) + ctx.bo * @exp(log_bi));
+            return ctx.log_bo + log_bi;
+        }
+        var base = ctx.lo;
+        var len = ctx.hi - ctx.lo;
+        while (len > 1) {
+            const half = len >> 1;
+            if ((u32at(self.tri_entries, (base + half) * 4) >> q_bits) <= w3) base += half;
+            len -= half;
+        }
+        const val = u32at(self.tri_entries, base * 4);
+        if ((val >> q_bits) == w3) return @log(expQ(val & q_mask) + ctx.bo * @exp(log_bi));
+        return ctx.log_bo + log_bi;
+    }
+
     /// Trigram conditional P_tri(w3 | w1, w2) backing off to `p_bi`.
     pub fn triConditionalWithBi(self: Table, w1: u32, w2: u32, w3: u32, p_bi: f64) f64 {
         const hit = self.findCtx(w1, w2) orelse return p_bi;
@@ -779,6 +822,20 @@ test "MSTL v2 2-level CSR matches v1 scores and rejects malformed input" {
     std.mem.writeInt(u32, copy[off + 4 ..][0..4], 1 << 16, .little);
     const compact = try Table.parse(copy);
     try std.testing.expectEqual(t2.triConditional(t2.targetId("我"), t2.targetId("去"), t2.targetId("打")), compact.triConditional(t2.targetId("我"), t2.targetId("去"), t2.targetId("打")));
+    // Pre-resolved context lookup matches triConditionalWithBi for both exact and backoff targets.
+    {
+        const w1 = compact.targetId("我");
+        const w2 = compact.targetId("去");
+        const ctx = compact.resolveCtx(w1, w2);
+        for ([_][]const u8{ "打", "我", "</s>" }) |w3_text| {
+            const w3 = compact.targetId(w3_text);
+            const bi = compact.biConditional(w2, w3);
+            try std.testing.expectApproxEqAbs(@log(compact.triConditionalWithBi(w1, w2, w3, bi)), compact.logTriWithCtx(ctx, w3, @log(bi)), 1e-12);
+        }
+        const miss_ctx = compact.resolveCtx(compact.targetId("打"), w1);
+        const bi = compact.biConditional(w1, w2);
+        try std.testing.expectEqual(@log(bi), compact.logTriWithCtx(miss_ctx, w2, @log(bi)));
+    }
     try std.testing.expectError(error.BadTrigramModel, Table.parse(copy[0 .. copy.len - 1]));
     for ([_]usize{ off, off + 4, off + 6, 7, 15, 19, 27 }) |at| {
         copy[at] ^= 0xff;

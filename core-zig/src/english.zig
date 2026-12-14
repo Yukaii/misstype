@@ -408,6 +408,7 @@ pub const PassOptions = struct {
     fuzzy: bool = true,
     tone_tolerance: bool = true,
     user_lexicon: ?*const user_lexicon.UserLexicon = null,
+    run_cache: ?*Lexicon.RunCache = null,
 };
 
 /// Every non-overlapping subset of English spans decoded through the
@@ -468,7 +469,14 @@ pub fn mixedPass(decoder: *const Lexicon, arena: Allocator, keys: []const Key, e
     const chosen_spans = spans.items[0..@min(spans.items.len, max_spans)];
 
     defer _ = decoder.mixed_scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-    var h: Hypotheses = .{ .decoder = decoder, .arena = arena, .scratch = decoder.mixed_scratch, .keys = keys, .spans = chosen_spans, .opts = opts };
+    var local_cache: Lexicon.RunCache = undefined;
+    var active_cache: ?*Lexicon.RunCache = opts.run_cache;
+    if (active_cache == null) {
+        local_cache = Lexicon.RunCache.init(arena);
+        active_cache = &local_cache;
+    }
+    defer if (opts.run_cache == null) local_cache.deinit();
+    var h: Hypotheses = .{ .decoder = decoder, .arena = arena, .scratch = decoder.mixed_scratch, .keys = keys, .spans = chosen_spans, .opts = opts, .run_cache = active_cache };
     if (chosen_spans.len == 0) {
         return .{ .candidates = if (opts.include_plain) try h.get(&.{}) else &.{}, .plain_score = null };
     }
@@ -561,6 +569,7 @@ const Hypotheses = struct {
     keys: []const Key,
     spans: []const SpanWord,
     opts: PassOptions,
+    run_cache: ?*Lexicon.RunCache = null,
     memo: std.ArrayList(struct { subset: []const usize, result: []MixedCandidate }) = .empty,
 
     fn get(h: *Hypotheses, subset: []const usize) ![]MixedCandidate {
@@ -613,6 +622,7 @@ const Hypotheses = struct {
             .user_lexicon = h.opts.user_lexicon,
             .recover = false,
             .rerank_neural = rerank,
+            .run_cache = h.run_cache,
         });
         var extra: f64 = 0;
         for (chosen) |s| extra = extra + s.score - h.opts.switch_penalty;
@@ -644,6 +654,10 @@ pub const Application = struct {
 /// Add the English reading to a live preview when the typed keys support
 /// it. Null = leave the preview alone.
 pub fn applyEnglish(decoder: *const Lexicon, arena: Allocator, live: []const Candidate, keys: []const Key, english: *const EnglishLexicon, fuzzy: bool, tone_tolerance: bool, user_lex: ?*const user_lexicon.UserLexicon) !?Application {
+    return applyEnglishCached(decoder, arena, live, keys, english, fuzzy, tone_tolerance, user_lex, null);
+}
+
+pub fn applyEnglishCached(decoder: *const Lexicon, arena: Allocator, live: []const Candidate, keys: []const Key, english: *const EnglishLexicon, fuzzy: bool, tone_tolerance: bool, user_lex: ?*const user_lexicon.UserLexicon, run_cache: ?*Lexicon.RunCache) !?Application {
     const min_word_length = default_min_word_length;
     if (english.isEmpty() or keys.len < min_word_length or keys.len > max_keys or live.len == 0) return null;
     var run: usize = 0;
@@ -672,6 +686,7 @@ pub fn applyEnglish(decoder: *const Lexicon, arena: Allocator, live: []const Can
         .fuzzy = fuzzy,
         .tone_tolerance = tone_tolerance,
         .user_lexicon = user_lex,
+        .run_cache = run_cache,
     });
     if (pass.candidates.len == 0) return null;
     const plain = pass.plain_score orelse return null;
