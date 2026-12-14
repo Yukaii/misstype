@@ -291,3 +291,47 @@ All thresholds below are fixed before any ranking metric is computed on `v3`:
 If the locked configuration fails any primary threshold on `v3`, reject the
 change, preserve the patch and scripts under `tools/probes/toneless-gap/`, and
 revert production code and model to baseline. Do not retune or re-open `v3`.
+
+---
+
+## Step 2: Dev evaluation, pre-v3 refinements, and config lock (v3 still sealed)
+
+Initial dev testing of the `af3ba2e` prototype (`syllables.len >= 2`, no
+`pure_run`/Latin boundary guard, `cap=12` across all 12 splits, `(10, 6.0)`
+neural window) caught three dev-only safety/latency disqualifications before
+any evaluation on `v3`:
+
+1. **`mixed:shift-first` (`2W/23L`)**: all 23 losses were 2-syllable toneless
+   tails immediately following an English word (`before == .latin`, e.g.,
+   `review一下`, `Mac很卡`), where `<latin>` corpus bigrams are digit-skewed.
+2. **`typo_reach` (`stray 2W/8L`, `neighbor 4W/6L`)**: all 14 losses were
+   isolated 2-syllable words (`len == 2`), where there is no multi-word
+   sentence context.
+3. **`tlm-wide` `mixed_on` p95 (`+22.5%`)**: applying `cap = 12` to all 12
+   segmentation splits and widening the neural window to `(10, 6.0)` exceeded
+   the `<= +10%` latency budget on long toneless keystrokes (while `tlm-base`
+   was `+0.68%` off / `+6.56%` on).
+
+Before touching sealed `v3`, both candidate configs were refined with three
+scoped guards (keeping the exact same `<= 2` config structure and `v3`
+thresholds):
+- Require `opts.pure_run`, non-Latin boundaries (`opts.before != .latin`,
+  `opts.after != .latin`), and `syllables.len >= 4`.
+- In the second config (**`tlm-cap12`**), scope `toneless_lm_cap = 12` strictly
+  to the primary segmentation split (`merger.budget == 12`) and keep the
+  default `(5, 3.2)` neural window so latency stays well under `+10%`.
+
+### Refined dev comparison (`v1-val` 640 + `v2` 1,024 = 1,664 docs, `v3` untouched)
+
+| Config | `bare/clean @1` (`v1` / `v2` / total) | `bare/clean @16` | `bare` slips Δ@1 (`nb`/`tr`/`del`/`ins`) | `toned`/`partial` (12 rows) | Dev sessions Δ (`unr`/`picks`/`fix`/`sw`) | `typing_eval` (`zh` / `mixed` W/L) | `typo_reach` | A/B p95 off / on | Peak med off / on |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Off-switch (`=0`) | `+0` / `+0` / `+0` | `+0` | `0/0/0/0` | `0W/0L` | `0/0/0/+0` (byte-identical) | — | — | — | — |
+| `tlm-base` | `+12` / `+28` / **`+40`** (`50W/10L`) | `+36` | `+45/+29/+17/+6` | `0W/0L` | `-40/-127/-827/+0` | `49/20` / `0/0` | `0W/0L` | `+2.92%` / `+5.77%` | `-0.02` / `-0.33 MB` |
+| **`tlm-cap12` (locked)** | **`+16` / `+36` / `+52` (`63W/11L`)** | **`+58`** | **`+44/+36/+19/+7`** | **`0W/0L`** | **`-38/-146/-1411/+0`** | **`49/20` / `0/0`** | **`2W/0L`** | **`+3.38%` / `+6.93%`** | **`+0.00` / `-0.18 MB`** |
+
+Both `tlm-base` and `tlm-cap12` qualify on every dev safety, `typing_eval`,
+`typo_reach`, latency (`<= +10%`), and peak-memory (`<= +2 MB`) gate. Under the
+pre-registered dev selection rule, **`tlm-cap12` locks** (`+52` vs `+40`
+combined dev `bare/clean @1`, `+58` vs `+36` `@16`) for the single sealed `v3`
+confirmation run.
+
