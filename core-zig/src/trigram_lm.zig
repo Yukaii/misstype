@@ -25,6 +25,8 @@
 //!       tri_w1_offsets ((n_vocab + 1) * 4 bytes): u32
 //!       ctx_w2_bo (n_ctx * 4 bytes): u32 ((w2 << 14) | q_bo14), sorted by w2 per w1
 //!       ctx_offsets ((n_ctx + 1) * 4 bytes): u32
+//!       with flag 4 replace ctx_offsets by ceil((n_ctx+1)/256) u32 bases,
+//!       followed by n_ctx+1 u16 deltas from the first offset in each block.
 //!   Trigram entries:
 //!     quantized: m_tri * 4 bytes u32 ((w3 << 14) | q), direct3 = exp(-q / 512)
 //!     float32:   m_tri * 8 bytes (w3: u32, direct3: f32)
@@ -48,6 +50,7 @@ pub const Table = struct {
     tri_w1_offsets: []const u8 = &.{},
     ctx_w2_bo: []const u8 = &.{},
     ctx_offsets: []const u8,
+    delta_start: usize = 0,
     tri_entries: []const u8,
     neural_bytes: []const u8 = &.{},
     vocabulary: usize,
@@ -98,7 +101,9 @@ pub const Table = struct {
         return u32at(self.bi_offsets, id * 4);
     }
     fn ctxRowStart(self: Table, ctx: usize) usize {
-        return u32at(self.ctx_offsets, ctx * 4);
+        if (self.delta_start == 0) return u32at(self.ctx_offsets, ctx * 4);
+        const base: usize = u32at(self.ctx_offsets, (ctx / 256) * 4);
+        return base + u16at(self.ctx_offsets, self.delta_start + ctx * 2);
     }
 
     pub fn lookup(self: Table, want: u64) ?usize {
@@ -141,7 +146,7 @@ pub const Table = struct {
         if (version == 1) {
             if ((flags & ~@as(u32, 1)) != 0) return error.BadTrigramModel;
         } else if (version == 2) {
-            if ((flags & ~@as(u32, 2)) != 0) return error.BadTrigramModel;
+            if ((flags & ~@as(u32, 6)) != 0) return error.BadTrigramModel;
         } else {
             return error.BadTrigramModel;
         }
@@ -167,6 +172,8 @@ pub const Table = struct {
             bi_ent_start = @intCast(expected);
             expected += @as(u64, m_bi) * entry_bytes;
         }
+        // Check untrusted lengths before narrowing into wasm32 slice indices.
+        if (expected > b.len) return error.BadTrigramModel;
         const ctx_sec_start: usize = @intCast(expected);
         var ctx_keys_slice: []const u8 = &.{};
         var ctx_bo_slice: []const u8 = &.{};
@@ -175,26 +182,32 @@ pub const Table = struct {
         if (version == 1) {
             const ctx_keys_start: usize = @intCast(expected);
             expected += @as(u64, n_ctx) * 8;
+            if (expected > b.len) return error.BadTrigramModel;
             const ctx_bo_start: usize = @intCast(expected);
             expected += @as(u64, n_ctx) * bo_bytes;
+            if (expected > b.len) return error.BadTrigramModel;
             const ctx_end: usize = @intCast(expected);
-            if (ctx_end > b.len) return error.BadTrigramModel;
             ctx_keys_slice = b[ctx_keys_start..ctx_bo_start];
             ctx_bo_slice = b[ctx_bo_start..ctx_end];
         } else {
             const w1_start: usize = @intCast(expected);
             expected += (@as(u64, n) + 1) * 4;
+            if (expected > b.len) return error.BadTrigramModel;
             const w2_start: usize = @intCast(expected);
             expected += @as(u64, n_ctx) * 4;
+            if (expected > b.len) return error.BadTrigramModel;
             const w2_end: usize = @intCast(expected);
-            if (w2_end > b.len) return error.BadTrigramModel;
             tri_w1_off_slice = b[w1_start..w2_start];
             ctx_w2_bo_slice = b[w2_start..w2_end];
         }
         const ctx_off_start: usize = @intCast(expected);
-        expected += (@as(u64, n_ctx) + 1) * 4;
+        const count = @as(u64, n_ctx) + 1;
+        const bases = if (flags & 4 != 0) ((count + 255) / 256) * 4 else 0;
+        expected += if (bases != 0) bases + count * 2 else count * 4;
+        if (expected > b.len) return error.BadTrigramModel;
         const tri_ent_start: usize = @intCast(expected);
         expected += @as(u64, m_tri) * entry_bytes;
+        if (expected > b.len) return error.BadTrigramModel;
         const tri_ent_end: usize = @intCast(expected);
         var neural_slice: []const u8 = &.{};
         if (has_neural) {
@@ -214,6 +227,7 @@ pub const Table = struct {
             .tri_w1_offsets = tri_w1_off_slice,
             .ctx_w2_bo = ctx_w2_bo_slice,
             .ctx_offsets = b[ctx_off_start..tri_ent_start],
+            .delta_start = @intCast(bases),
             .tri_entries = b[tri_ent_start..tri_ent_end],
             .neural_bytes = neural_slice,
             .vocabulary = n,
@@ -228,6 +242,14 @@ pub const Table = struct {
         table.unknown = table.lookup(full.key("<unk>")) orelse return error.BadTrigramModel;
 
         if (m_bi > 0 and (table.biRowStart(0) != 0 or table.biRowStart(n) != m_bi)) return error.BadTrigramModel;
+        // On wasm32 the checked file length bounds m_tri by maxInt(usize)/4.
+        // On 64-bit hosts even u32 max + u16 max fits usize. Row validation
+        // below then rejects every decreasing or out-of-range sum.
+        for (0..table.delta_start / 4) |i| {
+            if (u32at(table.ctx_offsets, i * 4) > m_tri or
+                u16at(table.ctx_offsets, table.delta_start + i * 512) != 0)
+                return error.BadTrigramModel;
+        }
         if (table.ctxRowStart(0) != 0 or table.ctxRowStart(n_ctx) != m_tri) return error.BadTrigramModel;
 
         // `exp_lut` is precomputed at comptime so validation and lookups pay no @exp.
@@ -750,6 +772,19 @@ test "MSTL v2 2-level CSR matches v1 scores and rejects malformed input" {
         moved.triConditional(moved.targetId("我"), moved.targetId("去"), moved.targetId("打")),
     );
     try std.testing.expectError(error.BadTrigramModel, Table.parse(v2.items[0 .. v2.items.len - 1]));
+
+    // One context has two offsets (base 0, deltas 0 and 1).
+    const off = v2.items.len - t2.tri_entries.len - t2.ctx_offsets.len;
+    std.mem.writeInt(u32, copy[4..8], 2 | (4 << 16), .little);
+    std.mem.writeInt(u32, copy[off + 4 ..][0..4], 1 << 16, .little);
+    const compact = try Table.parse(copy);
+    try std.testing.expectEqual(t2.triConditional(t2.targetId("我"), t2.targetId("去"), t2.targetId("打")), compact.triConditional(t2.targetId("我"), t2.targetId("去"), t2.targetId("打")));
+    try std.testing.expectError(error.BadTrigramModel, Table.parse(copy[0 .. copy.len - 1]));
+    for ([_]usize{ off, off + 4, off + 6, 7, 15, 19, 27 }) |at| {
+        copy[at] ^= 0xff;
+        try std.testing.expectError(error.BadTrigramModel, Table.parse(copy));
+        copy[at] ^= 0xff;
+    }
 
     // Test flags |= 2 (embedded MSNM v1 payload): reject garbage, accept valid MSNM v1, rebase cleanly.
     var bad_nn = try std.testing.allocator.dupe(u8, v2.items);
