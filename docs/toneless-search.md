@@ -246,3 +246,159 @@ Key diagnostic findings during dev exploration:
 Under the pre-registered dev selection rule, **`h1h2-fast` locks** as the sole
 configuration evaluated once on sealed `v4`.
 
+---
+
+## Once-only sealed v4 confirmation and disposition
+
+**Disposition: REJECT and revert production code (`core-zig/` and
+`Resources/word_model.bin` unchanged from `main` `e463141`).** The replayable
+patch is preserved at `tools/probes/toneless-search/toneless-search.patch`
+alongside all split-building and evaluation scripts under
+`tools/probes/toneless-search/`.
+
+- Pre-registration commit: `148354d45e030885ac61b7b32a2605d2493a9ddd`
+- Pre-v4 dev-lock commit: `ab0e3bd9dfbe6c784fb7d753b651846d8f5e3d0d`
+
+### Primary gate summary (`v4`, `N = 1,024`, locked `h1h2-fast`)
+
+| Gate | Pre-registered threshold | Observed (`h1h2-fast`) | Result |
+|---|---|---|---|
+| **`bare/clean @1`** | **`>= +21` (`>= +2.0%`) and `p < 0.01`** | **`+16` (`+1.56%`, `26W/10L`, `p = 0.01133`)** | **FAIL** |
+| `bare/clean @16` | `>= 0` (no net loss) | **`+32`** (`38W/6L`, `p = 9.43e-7`) | PASS |
+| `bare/neighbor @1` | `>= 0` (no net loss) | **`+12`** (`24W/12L`, `p = 0.06525`) | PASS |
+| `bare/transpose @1` | `>= 0` (no net loss) | **`+7`** (`20W/13L`, `p = 0.2962`) | PASS |
+| `bare/delete @1` | `>= 0` (no net loss) | **`+4`** (`6W/2L`, `p = 0.2891`) | PASS |
+| `bare/insert @1` | `>= 0` (no net loss) | **`+29`** (`38W/9L`, `p = 2.49e-5`) | PASS |
+| `toned/*` and `partial/*` (12 rows) | `>= 0` net and `<= 3` (`0.3%`) lost/row | **`0W/0L`** across all 12 rows | PASS |
+| `typing_eval` per-persona exact | `wins >= losses` per persona | `zh` `51W/12L` (`p = 7.46e-7`), `mixed` `0W/0L`, all 18 personas `>= 0` | PASS |
+| False English switches | `+0` | v4 sessions `13 -> 13` (`+0`); `mixed` `0W/0L` | PASS |
+| Overall `unreachable` | not increased | `typing_eval` `566 -> 562` (`-4`); v4 sessions `388 -> 391` (`+3`) | Mixed (fail on v4 sessions) |
+| `typo_reach` (`2,800` cases) | `0` losses | **`0W/0L`** across all 7 classes | PASS |
+| Model bytes | `<= +1,048,576` B | `56,345,056` B (`+0` B) | PASS |
+| Interleaved A/B p95 (`5` reps) | `<= +10.0%` | `+3.72%` (`+47.8 us`) off / `+7.00%` (`+109.8 us`) on | PASS |
+| Interleaved A/B peak memory (`5` reps) | `<= +2.0 MB` | `-1.80 MB` med (`+1.03 MB` max) off / `+0.34 MB` med (`-0.61 MB` max) on | PASS |
+| Off-switch parity (`MISSTYPE_TONELESS_SEARCH=0`) | byte-identical on dev | `48,384` dev decodes + `5,376` dev sessions byte-identical | PASS |
+
+Under the pre-registered stop rule, failing the primary `bare/clean @1` bar
+(`+16` vs `>= +21`, `p = 0.01133` vs `p < 0.01`; plus `v4` session
+`unreachable` `+3`) rejects shipping despite strong `@4` (`+34`), `@16`
+(`+32`, `p = 9.43e-7`), bare-slip, and `typing_eval` gains.
+
+### Once-only sealed v4 confirmation detail (`1,024` docs, `493` domains, seed `501217`)
+
+Strict `@1 / @4 / @16`; paired `W/L` and exact two-sided McNemar `p` on `@1`
+and `@16`. Guarded by `.cache/ranking-v4/v4.started`.
+
+| Mode | Edit | Base (`@1/@4/@16`) | `h1h2-fast` (`@1/@4/@16`) | W/L `@1` (`p`) | W/L `@16` (`p`) |
+|---|---|---:|---:|---:|---:|
+| Toned | clean | 848 / 949 / 989 | 848 / 949 / 989 | 0/0 (1) | 0/0 (1) |
+| Toned | neighbor | 717 / 859 / 898 | 717 / 859 / 898 | 0/0 (1) | 0/0 (1) |
+| Toned | transpose | 839 / 939 / 981 | 839 / 939 / 981 | 0/0 (1) | 0/0 (1) |
+| Toned | delete | 559 / 704 / 755 | 559 / 704 / 755 | 0/0 (1) | 0/0 (1) |
+| Toned | insert | 596 / 817 / 862 | 596 / 817 / 862 | 0/0 (1) | 0/0 (1) |
+| Toned | wrong | 756 / 900 / 949 | 756 / 900 / 949 | 0/0 (1) | 0/0 (1) |
+| Partial | clean | 731 / 833 / 897 | 731 / 833 / 897 | 0/0 (1) | 0/0 (1) |
+| Partial | neighbor | 263 / 524 / 560 | 263 / 524 / 560 | 0/0 (1) | 0/0 (1) |
+| Partial | transpose | 241 / 470 / 502 | 241 / 470 / 502 | 0/0 (1) | 0/0 (1) |
+| Partial | delete | 117 / 150 / 170 | 117 / 150 / 170 | 0/0 (1) | 0/0 (1) |
+| Partial | insert | 117 / 478 / 517 | 117 / 478 / 517 | 0/0 (1) | 0/0 (1) |
+| Partial | wrong | 606 / 738 / 813 | 606 / 738 / 813 | 0/0 (1) | 0/0 (1) |
+| Bare | clean | 688 / 793 / 866 | **704 / 827 / 898** | **26/10 (0.01133)** | **38/6 (9.43e-07)** |
+| Bare | neighbor | 442 / 581 / 617 | **454 / 581 / 617** | **24/12 (0.06525)** | 10/10 (1) |
+| Bare | transpose | 519 / 611 / 663 | **526 / 628 / 679** | 20/13 (0.2962) | **24/8 (0.007)** |
+| Bare | delete | 71 / 103 / 113 | **75 / 104 / 114** | 6/2 (0.2891) | 1/0 (1) |
+| Bare | insert | 429 / 577 / 609 | **458 / 578 / 608** | **38/9 (2.49e-05)** | 6/7 (1) |
+| Bare | wrong | 600 / 725 / 796 | 600 / 725 / 796 | 0/0 (1) | 0/0 (1) |
+
+v4 sessions (`2,048` mixed-enabled bare clean + neighbor): unreachable
+`388 -> 391` (`+3`), picks `1,137 -> 1,064` (`-73`), fix keys
+`16,843 -> 15,738` (`-1,105`), false English switches `13 -> 13` (`+0`).
+
+### `typing_eval`, `typo_reach`, historical checks, and A/B cost
+
+#### `typing_eval` (`12,600` cases, 2 seeds, compact model on)
+
+| Group | N | Base (`exact, picks/100, fix, unr`) | `h1h2-fast` (`exact, picks/100, fix, unr`) | W/L (`p`) |
+|---|---:|---|---|---:|
+| `mixed` (all 9 personas / 3 methods) | 3,888 | 2307, 1.043, 0.438, 1334 | 2307, 1.043, 0.436, 1334 | 0/0 (1) |
+| `zh` | 8,712 | 7645, 0.914, 0.250, 566 | **7684, 0.859, 0.237, 562** | **51/12 (7.46e-07)** |
+| `zh/average` | 968 | 869, 0.998, 0.430, 43 | 869, 0.998, 0.430, 43 | 0/0 (1) |
+| `zh/careful` | 968 | 919, 0.602, 0.160, 13 | 919, 0.602, 0.160, 13 | 0/0 (1) |
+| `zh/clean` | 968 | 938, 0.444, 0.122, 0 | 938, 0.444, 0.122, 0 | 0/0 (1) |
+| `zh/clean-partial-tones` | 968 | 924, 0.624, 0.160, 2 | 924, 0.624, 0.160, 2 | 0/0 (1) |
+| `zh/clean-toneless` | 968 | 892, 1.044, 0.256, 6 | **902, 0.952, 0.226, 4** | **14/4 (0.03088)** |
+| `zh/measured` | 968 | 913, 0.660, 0.172, 11 | 914, 0.675, 0.184, 10 | 1/0 (1) |
+| `zh/partial-tones` | 968 | 811, 1.060, 0.295, 94 | 811, 1.060, 0.295, 94 | 1/1 (1) |
+| `zh/sloppy` | 968 | 572, 2.028, 0.446, 309 | **588, 1.638, 0.354, 310** | **18/2 (0.0004025)** |
+| `zh/toneless` | 968 | 807, 1.206, 0.286, 88 | **819, 1.055, 0.255, 86** | **17/5 (0.0169)** |
+
+Total reached `zh` picks fell `515 -> 484` (`49` fewer / `12` more on
+both-reached; `6` newly reachable / `2` lost), `mixed` stayed `252 -> 252`.
+`zh` dev exact `88.5 -> 88.8%`, holdout `87.1 -> 87.6%`, `mixed-dev`
+`61.7 -> 61.7%`, `mixed-holdout` `56.7 -> 56.7%`.
+
+#### `typo_reach` (`2,800` cases) and historical checks
+
+- `typo_reach`: `0W/0L` across all 7 classes (`0 / 0 / 0 / 56 / 32 / 112 / 68`
+  unreachable).
+- Historical checks (report-only): `toned` `0W/0L`, `typo_sub1` / `typo_mixed1`
+  / `typo_tone1` `0W/0L`, `partial_25` `3W/2L`, `toneless` `1,987 -> 1,996`
+  (`34W/25L @1`, `38W/10L @16`, `p = 6.17e-5`, `cv-legacy` `@1 +7 / @16 +29`,
+  `corpus:holdout @1 +2 / @16 -1`, `corpus:dev 0/0`), `bare_typo_sub1`
+  `803 -> 834` (`39W/8L`, `p = 5.54e-6`), `bare_typo_mixed1` `773 -> 784`
+  (`18W/7L`, `p = 0.0433`, `@16 +9`).
+
+#### Latency and peak memory (`5` interleaved fresh-process reps, ReleaseFast arm64)
+
+| Config | Mode | Median p95 (ms) | Delta (`us`, `%`) | Paired med (`us`) | Median peak (MB) | Max peak (MB) |
+|---|---|---:|---:|---:|---:|---:|
+| `h1h2-fast` | mixed off | `1.282250 -> 1.330000` | `+47.75` (`+3.72%`) | `+44.92` | `26.788 -> 24.986` (`-1.802`) | `28.492 -> 29.524` (`+1.032`) |
+| `h1h2-fast` | mixed on | `1.568292 -> 1.678125` | `+109.83` (`+7.00%`) | `+111.54` | `34.276 -> 34.620` (`+0.344`) | `35.996 -> 35.390` (`-0.606`) |
+
+### Takeaway for follow-up work
+
+1. **H2 (LM-scored beam pruning with pre-resolved trigrams) is a real, robust
+   recall lever**: across all four disjoint splits (`v1-val`, `v2`, `v3`, `v4`),
+   decoupled LM-scored pruning reliably lifts `bare/clean @16` by `+2.6%` to
+   `+3.2%` (`+87` on dev, `p = 1.63e-19`; `+32` on sealed `v4`, `p = 9.43e-7`)
+   and `bare/clean @4` by `+3.0%` to `+3.3%` (`+80` on dev; `+34` on `v4`) with
+   `0W/0L` on toned/partial/mixed and within the `+10%` p95 budget (`+3.7%` /
+   `+7.0%`).
+2. **Search + wider MSNM reach alone still converts only half of `@16` / `@4`
+   rescue into `@1`**: on `v4`, `+32 @16` and `+34 @4` converted into `+16 @1`
+   (`26W/10L`, `p = 0.01133`), consistently short of `+2.0%` (`>= +21`,
+   `p < 0.01`). Reaching `>= +2.0%` `@1` on unseen toneless text without
+   losing polyphonic reading priors likely requires **distilling/retraining
+   MSNM v1 directly on the H2-pruned top-10 candidate distribution** (matching
+   the wider window and newly-rescued paths) rather than search-time heuristics
+   over the frozen reranker alone.
+
+## Replay
+
+Offline, deterministic, no runtime LLM. Apply
+`tools/probes/toneless-search/toneless-search.patch` to a copy of `core-zig/`,
+build `misstype-dev` with `-Doptimize=ReleaseFast`, and run the scripts under
+`tools/probes/toneless-search/` with
+`MISSTYPE_WORD_LM=$PWD/Resources/word_model.bin`, `MISSTYPE_WORD_LM_WEIGHT=0.5`,
+and `dist/MisstypeIME.app/Contents/Resources`.
+
+```sh
+zig_bin=$(script/zig/bootstrap.sh)
+(cd core-zig && "$zig_bin" build dev -Doptimize=ReleaseFast)
+cp core-zig/zig-out/bin/misstype-dev .cache/base-dev
+mkdir -p .cache/ts-src/core-zig
+cp -R core-zig/build.zig core-zig/build.zig.zon core-zig/src .cache/ts-src/core-zig/
+ln -s "$PWD/third_party" .cache/ts-src/third_party
+patch -d .cache/ts-src/core-zig -p1 < tools/probes/toneless-search/toneless-search.patch
+(cd .cache/ts-src/core-zig && "$zig_bin" build dev -Doptimize=ReleaseFast)
+cp .cache/ts-src/core-zig/zig-out/bin/misstype-dev .cache/ts-dev
+p=tools/probes/toneless-search
+python3 $p/eval_search.py v1-val --bin .cache/ts-dev --base-cache .cache/v1_val_base.json --env MISSTYPE_TONELESS_SEARCH=0 --check-parity
+python3 $p/eval_search.py v2 --bin .cache/ts-dev --base-cache .cache/v2_base.json --env MISSTYPE_TONELESS_SEARCH=0 --check-parity
+python3 $p/eval_search.py v3 --bin .cache/ts-dev --base-cache .cache/v3_base.json --env MISSTYPE_TONELESS_SEARCH=0 --check-parity
+python3 $p/eval_search.py v4 --bin .cache/ts-dev --base-cache .cache/ranking-v4/v4_base.json --label v4-h1h2-fast
+python3 $p/run_regressions.py --label h1h2-fast
+python3 $p/run_ab_bench.py --label h1h2-fast --reps 5
+```
+
+

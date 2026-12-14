@@ -3801,3 +3801,51 @@ docs, `753` domains, unused HPLT shard `01651`, seed `501216`, SHA-256
   `core-zig/` to baseline and preserved patch/scripts under
   `tools/probes/toneless-gap/`.
 
+### Toneless LM-scored beam pruning and batched MSNM rerank reach (2026-12-14, rejected)
+
+See [`docs/toneless-search.md`](toneless-search.md). Tested two hypotheses on
+eligible pure toneless runs (`word_model` active, `pure_run`, `recover`,
+non-Latin boundaries, `len >= 4`, zero explicit tones) without re-running Part
+8's `tlm-cap12` weight shift:
+
+- **H1 (rerank reach)**: bit-identical batched prefix-trie MSNM (`scoreBatch`
+  in `neural_lm.zig`, level-by-level BFS batching up to 4 sibling trie nodes
+  per int8 weight read with exact uncached-node KV cache check) scoring top-10
+  candidates within `6.0` nats (`rm = 2.0`).
+- **H2 (LM-scored pruning)**: decoupled `prune_score` in `decodeOptions` /
+  `Merger` (`prune_lm = 0.90`, `sameText` breaking `prune_score` ties by
+  `score`) on the top-2 splits using pre-resolved MSTL v2 trigrams
+  (`resolveCtx` / `logTriWithCtx` in `trigram_lm.zig`) and `cap = 10` on the
+  primary split and cached bigrams on split 2, while preserving baseline
+  `w = 0.50` / `w_tri = 0.58` final word-LM scoring.
+
+Pre-registered (`148354d`), explored 5 configs on combined spent dev (`v1-val`
++ `v2` + `v3`, `2,688` docs), verified `MISSTYPE_TONELESS_SEARCH=0`
+byte-identical on `48,384` dev decodes and `5,376` sessions, locked `h1h2-fast`
+on dev (`ab0e3bd`: `+50` `bare/clean @1` [`71W/21L`, `p = 1.62e-7`], `+87 @16`
+[`96W/9L`, `p = 1.63e-19`], `+39/+37/+14/+66` bare slips, `0W/0L` toned/partial),
+and evaluated once on a new sealed `v4` split (`1,024` docs, `493` domains,
+unused HPLT shard `01660`, seed `501217`, SHA-256 `07cdb398...`):
+
+- **Sealed `v4` confirmation (`N = 1,024`)**:
+  - `bare/clean @1`: `688 -> 704` (`+16`, `+1.56%`, `26W/10L`, `p = 0.01133`) —
+    **missed** pre-registered `>= +21` (`>= +2.0%`) and `p < 0.01`.
+  - `bare/clean @4 / @16`: `793 -> 827` (`+34`) / `866 -> 898` (`+32`,
+    `38W/6L`, `p = 9.43e-7`).
+  - Bare slips `@1`: `neighbor` `+12` (`24W/12L`), `transpose` `+7` (`20W/13L`,
+    `@16 +16`), `delete` `+4` (`6W/2L`), `insert` `+29` (`38W/9L`, `p = 2.49e-5`).
+  - All 12 `toned/*` and `partial/*` rows: `0W/0L`.
+  - v4 sessions (`2,048`): unreachable `388 -> 391` (`+3`), picks `1,137 -> 1,064`
+    (`-73`), fix keys `16,843 -> 15,738` (`-1,105`), switches `13 -> 13` (`+0`).
+- **`typing_eval` (`12,600`, model on)**: `zh` `7,645 -> 7,684` (`51W/12L`,
+  `p = 7.46e-7`, `picks/100` `0.914 -> 0.859`, unreachable `566 -> 562`),
+  `mixed` `0W/0L`, all 18 personas `wins >= losses`.
+- **`typo_reach` (`2,800`)**: `0W/0L` across all 7 classes.
+- **Interleaved A/B (`bench_zh`, `5` reps, ReleaseFast arm64)**: median p95
+  `+47.75 us` (`+3.72%`) mixed off / `+109.83 us` (`+7.00%`) mixed on; peak
+  med `-1.80 / +0.34 MB`; `+0` model bytes.
+- **Verdict**: **Rejected** under pre-registered stop rules. Reverted
+  `core-zig/` to baseline and preserved patch/scripts under
+  `tools/probes/toneless-search/`.
+
+

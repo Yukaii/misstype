@@ -221,6 +221,29 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   `+0` model bytes). Rejected under pre-registered stop rules; production code
   and model reverted to baseline and replayable patch preserved at
   `tools/probes/toneless-gap/toneless-lm.patch`.
+- **Toneless search and rerank reach trial (2026-12-14, rejected)**.
+  [Toneless-search trial](toneless-search.md) tested H1 (bit-identical batched
+  prefix-trie MSNM `scoreBatch` with wider toneless rerank reach `k=10, m=6.0`)
+  and H2 (decoupled LM-scored beam pruning using pre-resolved MSTL v2 trigrams
+  on the primary split + cached bigrams on split 2, keeping baseline `w = 0.50`
+  / `w_tri = 0.58` final scoring so reading priors stay intact), exploring
+  5 configs on combined spent dev (`v1-val` + `v2` + `v3`, `2,688` docs).
+  Locked `h1h2-fast` on dev (`+50` `bare/clean @1` [`71W/21L`, `p = 1.62e-7`],
+  `+87 @16` [`96W/9L`, `p = 1.63e-19`], `+39/+37/+14/+66` bare slips, `0W/0L`
+  toned/partial, `MISSTYPE_TONELESS_SEARCH=0` byte-identical across `48,384`
+  dev decodes and `5,376` sessions, `typing_eval` `zh` `51W/12L` / `mixed`
+  `0W/0L`, `typo_reach` `0W/0L`, 5-rep A/B p95 `+3.72%` off / `+7.00%` on, peak
+  `-1.80 / +0.34 MB`, `+0` model bytes) and evaluated once on a new sealed `v4`
+  split (`1,024` docs, `493` domains, unused HPLT shard `01660`, seed `501217`):
+  `bare/clean @1` rose `688 -> 704` (`+16`, `+1.56%`, `26W/10L`, McNemar
+  `p = 0.01133`), missing the pre-registered `>= +21` (`>= +2.0%`) and
+  `p < 0.01` primary bar (and `v4` session `unreachable` moved `388 -> 391`,
+  `+3`) despite lifting `bare/clean @4` `+34` (`+3.32%`), `bare/clean @16` `+32`
+  (`38W/6L`, `p = 9.43e-7`), bare slips (`+12/+7/+4/+29`), `v4` session picks
+  `-73` / fix keys `-1,105` / switches `+0`, and `0W/0L` across all 12
+  `toned`/`partial` rows. Rejected under pre-registered stop rules; production
+  code and model reverted to baseline and replayable patch preserved at
+  `tools/probes/toneless-search/toneless-search.patch`.
 - **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
   toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
   paths within the entry caps but failed word beam search. Raising the cap
