@@ -183,6 +183,24 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
         };
         if (adopted) |_| {
             decoder.applyDefaultModelWeights(core.Lexicon.default_word_model_weight);
+            if (std.c.getenv("MISSTYPE_TONELESS_SEARCH")) |v| {
+                if (std.mem.eql(u8, std.mem.span(v), "0")) {
+                    decoder.toneless_prune_lm = 0;
+                    decoder.toneless_prune_trigram = false;
+                    decoder.toneless_prune_cap = 0;
+                    decoder.toneless_neural_max_cands = 0;
+                    decoder.toneless_neural_margin = 0;
+                    decoder.toneless_neural_right_margin = 0;
+                    decoder.toneless_neural_weight = 0;
+                    decoder.toneless_neural_eos_weight = 0;
+                    decoder.toneless_order_enabled = false;
+                }
+            }
+            if (std.c.getenv("MISSTYPE_TONELESS_ORDER")) |v| {
+                if (std.mem.eql(u8, std.mem.span(v), "0")) {
+                    decoder.toneless_order_enabled = false;
+                }
+            }
         } else |_| {}
     }
     if (decoder.word_model == null) {

@@ -215,6 +215,62 @@ Under `h1h2-fast`, `499` references sit at ranks `@2..@4` (Group A), `214` at `@
 
 ---
 
-## Dev exploration (≤ 5 configs)
+## Dev exploration and config lock (spent dev `v1-val` + `v3-dev` + `v4-dev` + `v5`, `N = 4,736`; `v6` still sealed)
 
-*(Pending — will be populated in the next step on dev splits `v1-val`, `v3-dev`, `v4-dev`, `v5`, without locking until the v6 rule is received.)*
+Exactly 5 real Zig configurations were evaluated on the combined spent dev data
+(`v1-val` 640 + `v3-dev` 1,024 + `v4-dev` 1,024 + `v5` 2,048 = `4,736` documents,
+`85,248` decodes across all 18 conditions, `9,472` mixed-enabled sessions). Zero
+metrics have been computed on sealed `v6`.
+
+### All 5 explored dev configurations (`N = 4,736`, baseline `bare/clean = 3,304 / 3,757 / 4,004`)
+
+| # | Config | Description | `bare/clean Δ@1` (`v1`/`v3`/`v4`/`v5`, `W/L`, `p`) | `bare/clean Δ@4 / Δ@16` | `bare` slips Δ@1 (`nb`/`tr`/`del`/`ins`) | `toned`/`partial` (12 rows) | Dev sessions (`9,472`) Δ (`unr`/`picks`/`fix`/`sw`) | A/B p95 off / on | Peak med off / on | Dev gate |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0a | Off-switch (`SEARCH=0`) | `MISSTYPE_TONELESS_SEARCH=0` (disables search + ordering) | `+0` (`+0`/`+0`/`+0`/`+0`, `0/0`) | `+0` / `+0` | `0/0/0/0` | `0W/0L` | `0/0/0/+0` (byte-identical to `e463141`) | — | — | Parity OK |
+| 0b | Off-switch (`ORDER=0`) | `MISSTYPE_TONELESS_ORDER=0` (reverts to Part 9 `h1h2-fast`) | byte-identical to `h1h2-fast` (`v1-val +13`, `16/3`) | `+13` / `+23` (`v1`) | `+8/+8/+5/+9` (`v1`) | `0W/0L` | `-8/-41/-735/+0` (`v1`, byte-identical to `ts-dev`) | — | — | Parity OK |
+| 1 | `cfg1-global-entry` | Global `entry.score` down-weight `u=rp=0.15`, `tri=0.58, nn=0.40, neos=0.15`, `REC=1` (uniform lift) | `+130` (`+16`/`+35`/`+22`/`+57`, `202W/72L`, `1.90e-15`) | `+209` / `+159` | **`-109`**/`+9`/`-4`/`-252` | `0W/0L` | **`+184`**/`-312`/`-2,797`/`+0` | — | — | Disq. (`unr +184`, slips) |
+| 2 | `cfg2-poly-prod` | Polyphone split `u=0.15, rp=0.75`, `tri=0.58, nn=0.40, neos=0.15`, `REC=1` (uniform lift) | `+142` (`+19`/`+35`/`+29`/`+59`, `190W/48L`, `3.56e-21`) | `+198` / `+159` | **`-81`**/`+28`/`+1`/`-195` | `0W/0L` | **`+137`**/`-323`/`-3,575`/`+0` | — | — | Disq. (`unr +137`, slips) |
+| 3 | **`cfg3-clean-poly-prod` (LOCKED)** | **Clean-anchored dual-lift (`REC=0`), polyphone split `u=0.15, rp=0.75`, prod `tri=0.58, nn=0.40, neos=0.15`** | **`+137` (`+19`/`+32`/`+29`/`+57`, `185W/48L`, `3.69e-20`)** | **`+178` / `+158`** | **`+24`/`+88`/`+23`/`+40`** | **`0W/0L`** | **`+7` / `-391` / `-5,293` / `+0`** | **`+7.36%` / `+4.66%` (5r)** | **`-0.36` / `+1.28 MB`** | **PASS & LOCK** |
+| 4 | `cfg4-clean-poly-cal` | Clean-anchored dual-lift (`REC=0`), `u=0.15, rp=0.75`, `tri=0.55, nn=0.35, neos=0.15` | `+137` (`+21`/`+32`/`+28`/`+56`, `185W/48L`, `3.69e-20`) | `+176` / `+158` | **`-8`**/`+86`/`+22`/`+5` | `0W/0L` | **`+36`**/`-345`/`-4,895`/`+0` | — | — | Disq. (`unr +36`) |
+| 5 | `cfg5-clean-poly-nn48` | Clean-anchored dual-lift (`REC=0`), `u=0.15, rp=0.75`, `tri=0.58, nn=0.48, neos=0.18` | `+117` (`+19`/`+29`/`+25`/`+44`, `181W/64L`, `4.05e-14`) | `+170` / `+158` | `+70`/`+97`/`+29`/`+114` | `0W/0L` | `-15` / `-400` / `-5,461` / `+0` | `+20.69%` / `+22.58%` (5r, load spike) | `-0.31` / `-0.18 MB` | Lower `@1` (`+117 < +137`) |
+
+Key findings from the 5 dev configs:
+- **Polyphone split vs global `entry.score` down-weight (`cfg2` vs `cfg1`):**
+  Preserving `reading_prior` (`rp = 0.75`) while down-weighting only `best_uni`
+  (`u = 0.15`) cut `bare/clean @1` losses by a third (`72L -> 48L`) and raised net
+  `@1` from `+130` to `+142` (`190W/48L`), confirming Part 8's polyphone warning.
+- **Why uniform lift broke slip promotion (`cfg1`, `cfg2`) and clean-anchored dual lift
+  fixed it (`cfg3`):** On slip inputs (`bare/neighbor`, `bare/insert`), the clean top-1
+  is forced into rare/extra words with much more negative `best_uni_sum` than the
+  recovered candidate, so subtracting `0.35 * best_uni` uniformly artificially boosted
+  the broken clean candidate by `3–5` nats against `finalizeRecovered`'s fixed
+  `slip_promote_margin = 6.0`. Applying the `best_uni`/`reading_prior` adjustment
+  strictly to clean candidates (`!c.recovered`) with a separate clean lift
+  (`lift_clean = best_before_right - best_eligible`) while anchoring `promotable`
+  recovery candidates to the unchanged production trigram gap (`lift_rec =
+  best_before_right - best_orig_eligible`) completely restored all four bare slip
+  rows (`+24/+88/+23/+40`) and dropped session unreachable from `+137` to `+7` while
+  keeping `+137` (`+2.89%`, `3.85:1` W/L) on `bare/clean @1`.
+- **Pre-v6 dev regression & A/B checks for locked `cfg3-clean-poly-prod`:**
+  - `typing_eval` (`12,600` cases, 2 seeds, ReleaseFast): model-off `0W/0L` vs
+    `tools/baseline/typing_eval.json`; model-on paired vs `e463141`: `zh`
+    `7,645 -> 7,649` (`47W/43L`, `p = 0.752`, `zh/sloppy` `14W/4L` `p = 0.0309`,
+    `zh/clean-toneless` `16W/18L` `p = 0.864`, `zh/toneless` `16W/18L` `p = 0.864`,
+    `zh/measured` `1W/3L` `p = 0.625`, all other `zh` personas `0/0`, zero
+    significant regressions `p < 0.05`); `mixed` `0W/0L` (`fix 0.438 -> 0.436`);
+    model-on vs `tools/baseline/typing_eval.json`: `zh` `1346W/74L`, `mixed`
+    `270W/33L`.
+  - `typo_reach` (`2,800` cases, 7 classes): `0W/0L` across all 7 classes.
+  - Interleaved fresh-process A/B (`5` reps, `bench_zh`, ReleaseFast arm64):
+    `mixed_off` median p95 `1.2987 -> 1.3943 ms` (`+95.5 us`, `+7.36%`, paired med
+    `+58.9 us`), peak med `28.459 -> 28.099 MB` (`-0.360 MB`, max `-2.228 MB`);
+    `mixed_on` median p95 `1.8169 -> 1.9016 ms` (`+84.7 us`, `+4.66%`, paired med
+    `+134.9 us`), peak med `36.160 -> 37.438 MB` (`+1.278 MB`, max `-0.770 MB`).
+  - Off-switch byte parity verified on the real `core-zig/` build:
+    `MISSTYPE_TONELESS_SEARCH=0` byte-identical to `e463141` across all `85,248` dev
+    decodes and `9,472` dev sessions; `MISSTYPE_TONELESS_ORDER=0` byte-identical to
+    `h1h2-fast` (`ts-dev`); `zig build test` passes.
+
+Under the pre-registered dev selection rule, **`cfg3-clean-poly-prod` locks** into
+`core-zig/` (default-on with `MISSTYPE_TONELESS_ORDER=0` and
+`MISSTYPE_TONELESS_SEARCH=0` off switches) for the once-only sealed `v6` evaluation.
