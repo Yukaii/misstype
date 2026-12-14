@@ -253,7 +253,7 @@ All five changes preserve exact arithmetic, tie-breaking, and candidate outputs
 | Check | Comparison | Scope | Differing outputs | Verdict |
 |---|---|---|---:|---|
 | Dev splits (`v1-val`, `v3-dev`, `v4-dev`, `v5`) | Optimized vs locked (`07131cb`) | `85,248` decodes + `9,472` sessions | **`0` / `0`** | **PASS** |
-| Off-switch `MISSTYPE_TONELESS_SEARCH=0` (`v1-val`, `v3-dev`, `v4-dev`) | Optimized `SEARCH=0` vs `e463141` | `48,384` decodes + `5,376` sessions | **`0` / `0`** | **PASS** (*`v5` `SEARCH=0` interrupted by external deletion of Part 11 worktree at `00:13`*) |
+| Off-switch `MISSTYPE_TONELESS_SEARCH=0` (`v1-val`, `v3-dev`, `v4-dev`, `v5`) | Optimized `SEARCH=0` vs `e463141` | `85,248` decodes + `9,472` sessions | **`0` / `0`** | **PASS** |
 | Off-switch `MISSTYPE_TONELESS_ORDER=0` (`v1-val`) | Optimized `ORDER=0` vs `h1h2-fast` | `11,520` decodes + `1,280` sessions | **`0` / `0`** | **PASS** |
 | `typing_eval` model-off (`12,600` cases, 2 seeds) | Optimized vs locked (`07131cb`) & baseline | `12,600` cases (`FEWER/MORE PICKS: 0/0`) | **`0`** | **PASS** |
 | `typing_eval` model-on (`12,600` cases, 2 seeds) | Optimized vs locked (`07131cb`) | `12,600` cases | **`0`** | **PASS** |
@@ -262,39 +262,39 @@ All five changes preserve exact arithmetic, tie-breaking, and candidate outputs
 | `core-zig/bench/compare.sh` | Frozen vs `tests/golden/decode.tsv` | `1,344` candidates | **`0`** | **PASS** |
 | `core-zig/bench/parity.sh` | Frozen vs `tests/golden/parity.tsv.gz` | `43,788` records | **`0`** | **PASS** |
 | `core-zig/bench/replay.sh` (`400/1`, `400/487`, `100/1`, `100/487`) | Frozen vs all 4 frozen transcripts | `137,040` transcript lines | **`0`** | **PASS** |
-| `zig build test`, `ctl_test.py`, `unittest`, `tools/bench.py` | Frozen build | `11` ctl + `103` py + `6` JSONL fixtures | **`0`** | **PASS** |
+| `zig build test`, `zig build wasm`, `ctl_test.py`, `unittest`, `tools/bench.py` | Frozen build | `11` ctl + `103` py + `6` JSONL fixtures | **`0`** | **PASS** |
 
-### Parity Gate B (sealed `v6` — BLOCKED)
+### Parity Gate B (sealed `v6` — PASS, `0` differing rows)
 
-- At `2026-12-15 00:13 +0800` (while Parity Gate A was running), the Part 11
-  worktree (`/Users/yukai/.t3/worktrees/mistype/exp-toneless-order-11-2ddf75e7fe46729d/`,
-  holding `.cache/ranking-v6/confirmation.jsonl` SHA-256
-  `d5531e423099a054d83e7399d339b7d2c55e40a105513410edc165b82c0f6ef8` and
-  `v6_locked.json`) was removed by worktree cleanup after its docs PR merged
-  (Part 10's worktree holding `.cache/ranking-v5/confirmation.jsonl` was also
-  removed).
-- Checked offline reconstruction via the committed builders:
-  - `tools/probes/toneless-order/build_v6_split.py` requires exact
-    `.cache/ranking-v5/confirmation.jsonl` (SHA-256
-    `c50d530ec649431b7f9a05f558a53fc5ddd7690bbce4d86f2e604b0f929c83c7`) plus
-    `v3-dev`/`v4-dev` (rebuilt by `rebuild_dev_splits.py` from exact `v5`).
-  - `tools/probes/toneless-confirm/build_v5_split.py` requires exact
-    `.cache/ranking-v2/confirmation.jsonl` (SHA-256
-    `796e3ffba297dddc5317f8214e1c8080cc6ff9320c2a69ee7a2f358c15a7ede2`, built
-    from HPLT shard `01655`), exact `v3` (`a10262e5...`, shard `01651`
-    excluding `v2`), and exact `v4` (`07cdb398...`, shard `01660` excluding
-    `v2` + `v3`).
-  - Verified across `~/.cache/misstype`, `~/Projects/Personal/mistype/.cache`,
-    and all 11 active worktrees under `/Users/yukai/.t3/worktrees/mistype`:
-    while shards `01651`, `01660`, `01670`, `01675`, `01680`, `01685`, `01690`,
-    `ranking-v1`, `tw_eval`, `exclude.txt`, and `mined_{train,val}.tsv` are
-    present, **`train-01655-of-01722.parquet`** (only its parquet footer
-    `hplt_footers/01655.bin` exists) and all of `ranking-v2`..`ranking-v6` are
-    absent locally (already noted in `docs/toneless-order.md` for `v2`/`01655`).
-- Because exact `v5` (`c50d530e...`) cannot be rebuilt offline without `v2` /
-  shard `01655`, `build_v6_split.py` cannot reproduce SHA-256
-  `d5531e423099a054d83e7399d339b7d2c55e40a105513410edc165b82c0f6ef8`. Stopped
-  without modifying any builder or running anything on a non-matching split.
+After the missing HPLT shard `01655` (`train-01655-of-01722.parquet`, `318,821,180` B,
+verified SHA-256 `12ca1581ee8e34d9a6aaeee899ab5b51f0dd940215c7dc6afeb247b6e974659c`)
+was restored to `~/.cache/misstype/hplt/shards/`, the entire offline split chain was
+rebuilt into gitignored `.cache/rebuilt/` with each committed builder and verified
+byte-for-byte against its committed SHA-256:
+
+| Split | Builder | Verified SHA-256 | Match |
+|---|---|---|---|
+| `v2` | `tools/probes/slip-recovery/build_v2_split.py` | `796e3ffba297dddc5317f8214e1c8080cc6ff9320c2a69ee7a2f358c15a7ede2` | **EXACT** |
+| `v3` | `tools/probes/toneless-gap/build_v3_split.py` | `a10262e5731cca085d1e100c368c43ddb5403d0e24a0766970458b9ced346cb8` | **EXACT** |
+| `v4` | `tools/probes/toneless-search/build_v4_split.py` | `07cdb398be48c9a1288ec47ff9dd731747eb85cc497483d5d1fac85fc7856233` | **EXACT** |
+| `v5` | `tools/probes/toneless-confirm/build_v5_split.py` | `c50d530ec649431b7f9a05f558a53fc5ddd7690bbce4d86f2e604b0f929c83c7` | **EXACT** |
+| `v3-dev` | `tools/probes/toneless-order/rebuild_dev_splits.py` | `c9339f7ab2afb1d0bb10eea3b857457e11e5ef5e1b36eb0566c93142d02fcbd0` | **EXACT** |
+| `v4-dev` | `tools/probes/toneless-order/rebuild_dev_splits.py` | `e39336979ed96f918b8ce680f6d3c709ffecbd82be462df645f32a7634c8d40b` | **EXACT** |
+| **`v6`** | **`tools/probes/toneless-order/build_v6_split.py`** | **`d5531e423099a054d83e7399d339b7d2c55e40a105513410edc165b82c0f6ef8`** | **EXACT** |
+
+Clean ReleaseFast arm64 binaries were rebuilt via `git archive` (confirming `git diff c47e312 -- core-zig/` = `0` B):
+- `base-dev` (`e463141`): SHA-256 `d49a7820319c57c98ba288aea8b41598fd6486a48953787d213f032ec508b476`
+- `locked-dev` (`07131cb`): SHA-256 `bfcc625983689a1035dbb7cd0b730d6acded740e841b1565540c45f41c70d27d`
+- `frozen-dev` (`c47e312`): SHA-256 `b407d3070d69b7931250609136306cca81a43c958de6f28239c503c642c575a5`
+
+Run once via `tools/probes/toneless-speed/check_parity_b.py` (exact `eval_v6.py` settings, no `v6.started` lock file created):
+- **Cross-check `base` (`e463141`) `bare/clean @1`**: **`1391`** (expected `1391` — exact match).
+- **Cross-check `locked` (`07131cb`) `bare/clean @1/@4/@16`**: **`1449 / 1675 / 1774`** (expected `1449 / 1675 / 1774` — exact match).
+- **Differing rows (`frozen c47e312` vs `locked 07131cb`)**:
+  - Decode exact-body diffs across all 18 conditions: **`0 / 36,864`**
+  - Decode rank diffs across all 18 conditions: **`0 / 36,864`**
+  - Session diffs (`bare/clean` + `bare/neighbor`, mixed-enabled): **`0 / 4,096`**
+- **Verdict**: **PASS (`0` differing rows)** — Part 11's sealed `v6` accuracy/safety/session result carries over unchanged.
 
 ### Once-only Latency & Peak Memory Gate (`15` interleaved fresh-process reps, `bench_zh`, ReleaseFast arm64 — PASS)
 
@@ -319,28 +319,31 @@ Machine quiet check (`uptime`) and background-load notes:
 
 ## Disposition
 
-**BLOCKED pending Parity Gate B** (cannot declare `ACCEPTED` without executing
-Parity Gate B, and nothing failed any gate).
+**ACCEPTED** — every pre-registered parity, latency, and peak-memory gate passed
+with zero differing outputs and zero post-freeze code changes:
 
-- **Parity Gate A**: **PASS** (`0` diffs across all dev splits, `typing_eval`,
-  `typo_reach`, off switches, and golden suites).
-- **Latency & Peak Memory Gate (15 reps, once)**: **PASS** with wide margin —
-  faster than production `e463141` in both modes (`mixed_off -0.80%` / paired
-  `-66.3 us`, peak `-1.44 MB`; `mixed_on -10.01%` / paired `-196.5 us`, peak
-  `+2.13 MB`).
-- **Parity Gate B**: **BLOCKED** — Part 10 and Part 11 worktrees were removed
-  by worktree cleanup, and exact offline reconstruction via committed
-  `build_v5_split.py` -> `build_v6_split.py` cannot proceed because shard
-  `01655` and `ranking-v2`..`ranking-v6` are absent locally (cannot reproduce
-  exact `v5` `c50d530e...` or `v6` `d5531e42...`). Stopped without modifying
-  builders or running on a non-matching split.
-- Frozen `core-zig/` code is preserved unmodified at `c47e312` on experiment
-  branch `exp/toneless-speed-12`, along with the standalone replayable patch
-  `tools/probes/toneless-speed/toneless-speed.patch` and all scripts under
-  `tools/probes/toneless-speed/`. If sealed `v6` (`confirmation.jsonl` SHA-256
-  `d5531e42...`), exact `v5` (`c50d530e...`), or shard `01655` / `v2` is
-  supplied, Parity Gate B can be run directly against `c47e312` vs `07131cb`
-  without rebuilding or re-running the latency gate.
+- **Parity Gate A (dev + regressions + goldens)**: **PASS** (`0` diffs across
+  all `85,248` dev decodes / `9,472` dev sessions vs locked `07131cb`, all
+  `85,248` / `9,472` `MISSTYPE_TONELESS_SEARCH=0` vs `e463141`, `11,520` /
+  `1,280` `MISSTYPE_TONELESS_ORDER=0` vs `h1h2-fast`, `typing_eval`,
+  `typo_reach`, `zig build test`, `zig build wasm`, `ctl_test.py`, `unittest`,
+  `tools/bench.py`, `compare.sh`, `parity.sh`, and all 4 `replay.sh`
+  transcripts).
+- **Parity Gate B (sealed `v6`, SHA-256 `d5531e42...`)**: **PASS** (`0 / 36,864`
+  decode diffs and `0 / 4,096` session diffs vs locked `07131cb`; cross-checks
+  `base bare/clean @1 = 1391` and `locked @1/@4/@16 = 1449 / 1675 / 1774` exact
+  match). Part 11's sealed `v6` accuracy/safety/session result (`bare/clean @1
+  +58` of `2,048`, `90W/32L`, `p = 1.449e-7`; all 12 `toned`/`partial` `0W/0L`)
+  carries over unchanged.
+- **Once-only Latency & Peak Memory Gate (`15` reps)**: **PASS** with wide
+  margin — faster than production `e463141` in both modes (`mixed_off -0.80%` /
+  paired `-66.3 us`, peak `-1.44 MB`; `mixed_on -10.01%` / paired `-196.5 us`,
+  peak `+2.13 MB`).
+- Kept default-on in `core-zig/` at frozen commit `c47e312` with both off
+  switches (`MISSTYPE_TONELESS_ORDER=0`, `MISSTYPE_TONELESS_SEARCH=0`), zero
+  `Resources/` changes, zero golden regenerations needed, zero `typing_eval`
+  baseline changes needed, and all scripts + standalone patch committed under
+  `tools/probes/toneless-speed/`.
 
 ## Replay
 
@@ -351,6 +354,7 @@ zig_bin=$(script/zig/bootstrap.sh)
 (cd core-zig && "$zig_bin" build test && "$zig_bin" build dev -Doptimize=ReleaseFast)
 cp core-zig/zig-out/bin/misstype-dev .cache/frozen-dev
 python3 tools/probes/toneless-speed/check_parity_a.py --bin .cache/frozen-dev --locked-bin .cache/locked-dev --base-bin .cache/base-dev
+python3 tools/probes/toneless-speed/check_parity_b.py --base-bin .cache/base-dev --locked-bin .cache/locked-dev --frozen-bin .cache/frozen-dev
 python3 tools/probes/toneless-order/run_ab_bench.py --base-bin .cache/base-dev --bin .cache/frozen-dev --label frozen-speed-12 --reps 15 --out .cache/ab_latency_frozen_15r.json
 core-zig/bench/compare.sh && core-zig/bench/parity.sh && core-zig/bench/replay.sh 400 1
 ```

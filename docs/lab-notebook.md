@@ -3950,7 +3950,7 @@ evaluated sealed `v6` once:
   applying the `best_uni`/`reading_prior` adjustment after the MSNM gate is the
   clear follow-up for a fresh evaluation split.
 
-### Exact-parity speed optimization of locked Part 11 decoder (2026-12-15, blocked pending Parity Gate B)
+### Exact-parity speed optimization of locked Part 11 decoder (2026-12-15, ACCEPTED)
 
 See [`docs/toneless-speed.md`](toneless-speed.md). Engineering optimization
 pass targeting Part 11's locked `cfg3-clean-poly-prod` (`07131cb`) with strict
@@ -3980,23 +3980,26 @@ same-input `Session.livePreview` memo; and (5) `neural_lm` batching up to
 
 - **Parity Gate A (dev) — PASS (`0` diffs)**: `85,248` dev decodes / `9,472`
   dev sessions (`v1-val`, `v3-dev`, `v4-dev`, `v5`) opt vs locked `0/0`;
-  `MISSTYPE_TONELESS_SEARCH=0` vs `e463141` `0/0` on `v1-val`/`v3-dev`/`v4-dev`
-  (`48,384` / `5,376`; `v5` interrupted by external deletion of Part 11's
-  worktree at `00:13`); `MISSTYPE_TONELESS_ORDER=0` vs `h1h2-fast` `0/0` on
-  `v1-val` (`11,520` / `1,280`); `typing_eval` (`12,600` cases) `0` diffs
-  model-off, model-on, and `SEARCH=0` (`0/0` vs `tools/baseline/typing_eval.json`);
-  `typo_reach` (`2,800` cases) `0` diffs; `compare.sh` (`1,344`), `parity.sh`
-  (`43,788`), all 4 `replay.sh` transcripts (`137,040` lines), `zig build test`,
-  `ctl_test.py` (`11`), `unittest` (`103`), and `tools/bench.py` (`6/6`) all pass.
-- **Parity Gate B (sealed `v6`) — BLOCKED**: Part 11's worktree
-  (`exp-toneless-order-11`) and Part 10's worktree (`exp-toneless-confirm-10`)
-  were removed by worktree cleanup (at `2026-12-15 00:13 +0800` for Part 11).
-  Checked exact offline reconstruction via committed `build_v5_split.py` ->
-  `build_v6_split.py`: `build_v6_split.py` requires exact `v5` (`c50d530e...`),
-  and `build_v5_split.py` requires exact `v2` (`796e3ffb...`, shard `01655`),
-  `v3`, and `v4`; `train-01655-of-01722.parquet` and `ranking-v2`..`ranking-v6`
-  are all absent locally, so exact `v6` SHA-256 `d5531e42...` cannot be rebuilt
-  offline. Stopped without modifying builders or running on a non-matching split.
+  `MISSTYPE_TONELESS_SEARCH=0` vs `e463141` `0/0` across all `85,248` / `9,472`
+  (`v1-val`, `v3-dev`, `v4-dev`, `v5`); `MISSTYPE_TONELESS_ORDER=0` vs
+  `h1h2-fast` `0/0` on `v1-val` (`11,520` / `1,280`); `typing_eval` (`12,600`
+  cases) `0` diffs model-off, model-on, and `SEARCH=0` (`FEWER/MORE PICKS: 0/0`
+  vs `tools/baseline/typing_eval.json`); `typo_reach` (`2,800` cases) `0` diffs;
+  `compare.sh` (`1,344`), `parity.sh` (`43,788`), all 4 `replay.sh` transcripts
+  (`137,040` lines), `zig build test`, `zig build wasm`, `ctl_test.py` (`11`),
+  `unittest` (`103`), and `tools/bench.py` (`6/6`) all pass with zero golden or
+  baseline changes needed.
+- **Parity Gate B (sealed `v6`, SHA-256 `d5531e42...`) — PASS (`0` diffs)**:
+  after restoring shard `01655` (`12ca1581...`), rebuilt `v2 -> v3 -> v4 -> v5
+  -> v3-dev/v4-dev -> v6` offline with every committed builder matching its
+  committed SHA-256 byte-for-byte. Ran clean `git archive` ReleaseFast builds
+  of `base` (`e463141`), `locked` (`07131cb`), and `frozen` (`c47e312`) once on
+  `v6` via `tools/probes/toneless-speed/check_parity_b.py`: cross-checks exact
+  (`base bare/clean @1 = 1391`, `locked @1/@4/@16 = 1449 / 1675 / 1774`),
+  **`0 / 36,864`** decode diffs (exact-body and rank) and **`0 / 4,096`**
+  session diffs. Part 11's sealed `v6` accuracy/safety/session result (`+58/2,048`
+  `bare/clean @1`, `90W/32L`, `p = 1.449e-7`; all 12 `toned`/`partial` `0W/0L`)
+  carries over unchanged.
 - **Once-only Latency & Peak Memory Gate (`15` interleaved fresh-process reps,
   `bench_zh`, ReleaseFast arm64; `00:29:27–00:46:42`, `uptime` start `3.50
   10.97 10.46`, end `3.02 5.62 6.99`; maintainer's brief `00:30–00:32`
@@ -4007,9 +4010,10 @@ same-input `Session.livePreview` memo; and (5) `neural_lm` batching up to
   - `mixed_on`: median p95 `1.633791 -> 1.470167 ms` (**`-163.624 us`**,
     **`-10.01%`**, paired med **`-196.500 us`**, `15/15` reps faster), median
     peak `34.571 -> 36.701 MB` (**`+2.130 MB`**, max `+1.655 MB`).
-- **Verdict**: **BLOCKED pending Parity Gate B**. Frozen code kept unmodified
-  at `c47e312` on `exp/toneless-speed-12` and replayable patch saved at
-  `tools/probes/toneless-speed/toneless-speed.patch` (SHA-256 `0087d48a...`).
+- **Verdict**: **ACCEPTED**. Kept default-on in `core-zig/` at `c47e312` with
+  both off switches (`MISSTYPE_TONELESS_ORDER=0`, `MISSTYPE_TONELESS_SEARCH=0`),
+  zero golden or `typing_eval` baseline changes needed, and replayable patch
+  preserved at `tools/probes/toneless-speed/toneless-speed.patch`.
 
 
 
