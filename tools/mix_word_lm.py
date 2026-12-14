@@ -78,6 +78,11 @@ def load_base_mstl(path: Path) -> dict:
     if len(data) < 44 or data[:4] != b"MSTL":
         raise ValueError(f"{path} is not an MSTL file")
     magic, vf, n_vocab, m_bi, n_ctx, m_tri, tokens, disc = struct.unpack_from("<4sIIIIQQd", data, 0)
+    if (vf >> 16) & 4:
+        # Blocked context offsets (flag 4): expand to the flat layout first.
+        from compact_offsets import transcode
+        data = transcode(data, expand=True)
+        vf &= ~(4 << 16)
     if (vf & 0xFFFF) != 2 or ((vf >> 16) & 1) != 0:
         raise ValueError(f"expected quantized MSTL v2 (got ver={vf & 0xFFFF} flags={vf >> 16})")
     words_dt = np.dtype([("h", "<u8"), ("p", "<f4"), ("b", "<f4")])

@@ -118,7 +118,13 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   115 fewer / 147 more; mixed English 0.0 regression across all splits),
   interleaved A/B `bench_zh` p95 1.314 -> 1.307 ms mixed off / 1.604 -> 1.596 ms
   mixed on, max peak footprint 29.87 -> 28.31 MB off / 35.19 -> 33.90 MB on;
-  trigram pruning rejected because 8M/2M regressed `mixed-holdout` -0.9 pp) with
+  trigram pruning rejected because 8M/2M regressed `mixed-holdout` -0.9 pp;
+  then on 2026-12-14 the trigram context offsets were stored as 256-entry
+  u32 block bases plus u16 deltas (MSTL v2 header flag 4,
+  `tools/compact_offsets.py`, exact round trip): 58,657,484 -> 56,345,056
+  bytes, every `first_choice_eval` case identical, peak footprint
+  28.20 -> 26.67 MB mixed off / 34.13 -> 33.77 MB on, p95 within run-to-run
+  noise; wasm linear memory unchanged) with
   `place_names.tsv` (33,802 Taiwan road, village and district names, Open
   Government Data License v1), which the core loads only together with the
   model; macOS and Linux bundle both, the web demo does not.
@@ -149,8 +155,8 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   1,024 test documents, with worse correction effort and pronoun drift.
   The v1 test is spent. Treat dev, corpus holdout and legacy as regression
   checks only. MSTL v2 flag 4 now supports lossless blocked offsets,
-  saving 2,312,428 bytes at identical output. Keep the flat file bundled
-  because median p95 rose 0.0027 ms off and 0.0013 ms on.
+  saving 2,312,428 bytes at identical output. The initial trial retained flat
+  offsets pending a noise check. The compact file now ships as described above.
 - **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
   toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
   paths within the entry caps but failed word beam search. Raising the cap
