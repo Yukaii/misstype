@@ -3950,5 +3950,67 @@ evaluated sealed `v6` once:
   applying the `best_uni`/`reading_prior` adjustment after the MSNM gate is the
   clear follow-up for a fresh evaluation split.
 
+### Exact-parity speed optimization of locked Part 11 decoder (2026-12-15, blocked pending Parity Gate B)
+
+See [`docs/toneless-speed.md`](toneless-speed.md). Engineering optimization
+pass targeting Part 11's locked `cfg3-clean-poly-prod` (`07131cb`) with strict
+byte-identical output (zero changes to constants, thresholds, weights, scoring
+formulas, or `Resources/`). Pre-registered at `859f7fc` (`2026-12-14 23:29:21
++0800`).
+
+Stage and inner-loop profiling of `e463141` vs unoptimized `07131cb` on
+`bench_zh` (`42,620` keystrokes, `mixed_off` and `mixed_on`) and `v1-val` bare
+sessions (`23,790` keystrokes) showed that `decodeOptions` accounted for
+`~85–88%` of runtime (`25.1` `decodeRaw` calls / `57,167` inner iterations per
+keystroke in `mixed_on` `p93-97`), `applyEnglish` (`mixedPass`) took `555 us`
+(`31.5%` of `mixed_on` `p93-97`; `eng_plain 289 us` + `eng_sub 254 us`), and
+`PinLookup` spent `~77–122 us` because `"@<digits>"` settled-pin keys triggered
+`has_non_positional_at = true`.
+
+Frozen at `c47e312` (`2026-12-15 00:28:55 +0800`) with five exact optimizations:
+(1) `PinLookup` settled-key (`@<digits>`) skip; (2) AoS `LogCache`, deduplicated
+prefix LM/trigram histories, hoisted per-entry UTF-16/stability checks,
+index-ordered `Beam` (`order: [16]u8`, zero 128B struct memmoves) +
+zero-allocation `mayInsertConcat` pre-check before `extendWithUnits`; (3)
+`PrefixBeamCache` (up to 4 snapshots, `len <= 20`) + `AltCache` across
+uniform-config splits in `decodeComposition` and `recover` `variants`; (4)
+bounded top-2 `Lexicon.RunCache` (`64` entries) for `mixedPass` + exact
+same-input `Session.livePreview` memo; and (5) `neural_lm` batching up to
+`B = 8` + 4-row `matmatI8` unrolling (`cache_cap = 256`).
+
+- **Parity Gate A (dev) — PASS (`0` diffs)**: `85,248` dev decodes / `9,472`
+  dev sessions (`v1-val`, `v3-dev`, `v4-dev`, `v5`) opt vs locked `0/0`;
+  `MISSTYPE_TONELESS_SEARCH=0` vs `e463141` `0/0` on `v1-val`/`v3-dev`/`v4-dev`
+  (`48,384` / `5,376`; `v5` interrupted by external deletion of Part 11's
+  worktree at `00:13`); `MISSTYPE_TONELESS_ORDER=0` vs `h1h2-fast` `0/0` on
+  `v1-val` (`11,520` / `1,280`); `typing_eval` (`12,600` cases) `0` diffs
+  model-off, model-on, and `SEARCH=0` (`0/0` vs `tools/baseline/typing_eval.json`);
+  `typo_reach` (`2,800` cases) `0` diffs; `compare.sh` (`1,344`), `parity.sh`
+  (`43,788`), all 4 `replay.sh` transcripts (`137,040` lines), `zig build test`,
+  `ctl_test.py` (`11`), `unittest` (`103`), and `tools/bench.py` (`6/6`) all pass.
+- **Parity Gate B (sealed `v6`) — BLOCKED**: Part 11's worktree
+  (`exp-toneless-order-11`) and Part 10's worktree (`exp-toneless-confirm-10`)
+  were removed by worktree cleanup (at `2026-12-15 00:13 +0800` for Part 11).
+  Checked exact offline reconstruction via committed `build_v5_split.py` ->
+  `build_v6_split.py`: `build_v6_split.py` requires exact `v5` (`c50d530e...`),
+  and `build_v5_split.py` requires exact `v2` (`796e3ffb...`, shard `01655`),
+  `v3`, and `v4`; `train-01655-of-01722.parquet` and `ranking-v2`..`ranking-v6`
+  are all absent locally, so exact `v6` SHA-256 `d5531e42...` cannot be rebuilt
+  offline. Stopped without modifying builders or running on a non-matching split.
+- **Once-only Latency & Peak Memory Gate (`15` interleaved fresh-process reps,
+  `bench_zh`, ReleaseFast arm64; `00:29:27–00:46:42`, `uptime` start `3.50
+  10.97 10.46`, end `3.02 5.62 6.99`; maintainer's brief `00:30–00:32`
+  disk-wide `find` overlapped ~reps 1–3, kept as-is with no re-run) — PASS**:
+  - `mixed_off`: median p95 `1.370417 -> 1.359459 ms` (**`-10.958 us`**,
+    **`-0.80%`**, paired med **`-66.292 us`**, `14/15` reps faster), median peak
+    `27.493 -> 26.051 MB` (**`-1.442 MB`**, max `-5.521 MB`).
+  - `mixed_on`: median p95 `1.633791 -> 1.470167 ms` (**`-163.624 us`**,
+    **`-10.01%`**, paired med **`-196.500 us`**, `15/15` reps faster), median
+    peak `34.571 -> 36.701 MB` (**`+2.130 MB`**, max `+1.655 MB`).
+- **Verdict**: **BLOCKED pending Parity Gate B**. Frozen code kept unmodified
+  at `c47e312` on `exp/toneless-speed-12` and replayable patch saved at
+  `tools/probes/toneless-speed/toneless-speed.patch` (SHA-256 `0087d48a...`).
+
+
 
 

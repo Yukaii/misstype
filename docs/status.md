@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
+Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
 
 ## Platforms
 
@@ -285,6 +285,37 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   `best_uni` compression). Rejected under the pre-registered stop rule;
   production `core-zig/` reverted byte-identical to `e463141` and replayable
   patch preserved at `tools/probes/toneless-order/toneless-order.patch`.
+- **Exact-parity speed optimization of locked Part 11 decoder (2026-12-15,
+  blocked pending Parity Gate B on `exp/toneless-speed-12`)**.
+  [Toneless speed optimization](toneless-speed.md) profiled unoptimized locked
+  `cfg3-clean-poly-prod` (`07131cb`) vs `e463141` (`decodeOptions` = `85–88%`
+  of runtime; `mixedPass` = `31.5%` of `mixed_on` p95 tail; `PinLookup`
+  settled-key overhead = `~77–122 us`) and implemented five provably exact,
+  byte-identical speedups in `core-zig/` (`c47e312`, zero `Resources/` changes,
+  off switches `MISSTYPE_TONELESS_ORDER=0` / `MISSTYPE_TONELESS_SEARCH=0`):
+  `PinLookup` settled-key (`@<digits>`) skip, AoS `LogCache` + deduplicated
+  prefix LM/trigram histories + index-ordered zero-alloc `Beam` pre-check,
+  `PrefixBeamCache` + `AltCache` across splits and recovery variants, bounded
+  top-2 `RunCache` for `mixedPass` + same-input `Session.livePreview` memo,
+  and wider `B <= 8` / 4-row `neural_lm` batching (`cache_cap = 256`).
+  **Parity Gate A PASS** (`0` diffs across `85,248` dev decodes / `9,472`
+  sessions vs `07131cb`, `48,384` dev decodes / `5,376` sessions `SEARCH=0` vs
+  `e463141`, `11,520` / `1,280` `ORDER=0` vs `h1h2-fast`, `12,600` `typing_eval`
+  cases model-off/model-on/`SEARCH=0`, `2,800` `typo_reach` cases, `zig build
+  test`, `compare.sh`, `parity.sh`, and all 4 `replay.sh` transcripts).
+  **Once-only 15-rep interleaved A/B Latency & Memory Gate PASS** (kept as-is;
+  maintainer's brief `00:30–00:32` disk-wide `find` overlapped ~reps 1–3,
+  shared across interleaved arms): `mixed_off` median p95 `1.370 -> 1.359 ms`
+  (`-11.0 us`, `-0.80%`, paired `-66.3 us`, `14/15` faster, peak `-1.44 MB`);
+  `mixed_on` median p95 `1.634 -> 1.470 ms` (`-163.6 us`, `-10.01%`, paired
+  `-196.5 us`, `15/15` faster, peak `+2.13 MB`).
+  **Parity Gate B BLOCKED**: Part 10/11 worktrees holding `v5`/`v6` were
+  removed by worktree cleanup, and exact offline rebuild via `build_v5_split.py`
+  -> `build_v6_split.py` is blocked at missing shard `01655` / `v2` (cannot
+  reproduce exact `v5` `c50d530e...` or `v6` `d5531e42...`); stopped without
+  running on a non-matching split. Frozen `core-zig/` preserved at `c47e312`
+  on `exp/toneless-speed-12` plus replayable patch at
+  `tools/probes/toneless-speed/toneless-speed.patch`.
 - **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
   toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
   paths within the entry caps but failed word beam search. Raising the cap
