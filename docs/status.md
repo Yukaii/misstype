@@ -118,7 +118,13 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   115 fewer / 147 more; mixed English 0.0 regression across all splits),
   interleaved A/B `bench_zh` p95 1.314 -> 1.307 ms mixed off / 1.604 -> 1.596 ms
   mixed on, max peak footprint 29.87 -> 28.31 MB off / 35.19 -> 33.90 MB on;
-  trigram pruning rejected because 8M/2M regressed `mixed-holdout` -0.9 pp) with
+  trigram pruning rejected because 8M/2M regressed `mixed-holdout` -0.9 pp;
+  then on 2026-12-14 the trigram context offsets were stored as 256-entry
+  u32 block bases plus u16 deltas (MSTL v2 header flag 4,
+  `tools/compact_offsets.py`, exact round trip): 58,657,484 -> 56,345,056
+  bytes, every `first_choice_eval` case identical, peak footprint
+  28.20 -> 26.67 MB mixed off / 34.13 -> 33.77 MB on, p95 within run-to-run
+  noise; wasm linear memory unchanged) with
   `place_names.tsv` (33,802 Taiwan road, village and district names, Open
   Government Data License v1), which the core loads only together with the
   model; macOS and Linux bundle both, the web demo does not.
