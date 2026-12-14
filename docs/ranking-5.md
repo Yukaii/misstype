@@ -236,3 +236,87 @@ after creating the lexicon, 112,132,096 after allocating the upload,
 after typing. The upload and the engine-owned copy both contain fewer
 payload bytes. Linear capacity does not shrink on free. JS buffers and
 resident memory are outside that measurement.
+
+### Native cost and disposition
+
+ReleaseFast on macOS arm64. Three rotated serial repetitions with a fresh
+process per model and setting, using the review fixture of 2,420 Chinese
+sessions (42,620 labels). Mixed on enables detection on Chinese input.
+The peak is the largest `phys_footprint` from macOS time -l, in decimal MB.
+p95 is the median run p95 of Session.handle in ms, excluding corrections
+and Return. Training, quality runs and builds had finished before these
+passes. Other host activity was uncontrolled.
+
+| Variant | Model bytes | Peak off / on MB | p95 off / on ms |
+|---|---:|---:|---:|
+| Frozen | 58,657,484 | 28.197 / 34.128 | 1.315750 / 1.604917 |
+| Hard | 58,657,484 | 28.066 / 35.259 | 1.316375 / 1.626083 |
+| Compact | 56,345,056 | 26.674 / 33.768 | 1.318417 / 1.606250 |
+
+**Keep the flat file bundled.** The compact format passed the 2 MB and
+parity requirements. Median p95 rose by 2.667 µs off and 1.333 µs on.
+These differences are within the baseline ranges (1.315625–1.319458
+and 1.595750–1.618750 ms), so three runs give little evidence for a
+repeatable slowdown. They still miss the strict no-increase gate. The
+reader and inverse converter are available for further tests. Neither
+candidate replaces the original LFS file. No prefix caching was attempted.
+Runtime remains offline.
+
+## Replay and scope
+
+Use the pinned dictionary and the local public text inputs described above.
+Set SHARD to the HPLT 2.0 Traditional Chinese train parquet 01650 of 01722
+(SHA-256 `486fa68d2dae7b5803adb241b60bb894178656f92b0b3c108e55715e9b6951aa`),
+TW_EVAL to the directory containing tw_chat.tsv and tw_news.tsv and EXCLUDE
+to the prior 3,494-line exclude.txt (SHA-256
+`3e1e32b2d87730ef9d6eb136a940670ab509c1cd01be26254f85b080259c1d13`).
+The public validated sentences TSV must be in the usual first-choice
+cache. SNAPSHOT is the local Apache-2.0 4-bit 7B snapshot
+`fd815ff0a73b38d0fb29c00a57cca80fe778462c`. Use PyArrow for the split,
+MLX, mlx-lm and NumPy for fitting. Use an empty ignored experiment
+directory for reproduction. The old and compact binaries below must be
+ReleaseFast. Session timing requires macOS.
+
+```sh
+unset MISSTYPE_RESOURCES
+res=dist/MisstypeIME.app/Contents/Resources
+test -s "$res/lexicon.tsv"
+export HF_HUB_OFFLINE=1 MISSTYPE_WORD_LM_WEIGHT=0.5
+export MISSTYPE_WORD_LM="$PWD/.cache/base.bin"
+zig_bin=$(script/zig/bootstrap.sh)
+mkdir -p .cache/original .cache/probe
+git archive 0782d65 core-zig | tar -xf - -C .cache/original
+git show 0782d65:Resources/word_model.bin | git lfs smudge > .cache/base.bin
+cp -R .cache/original/core-zig .cache/probe/
+for dir in original probe; do
+  ln -s "$PWD/third_party" ".cache/$dir/third_party"
+done
+patch -d .cache/probe/core-zig -p1 < tools/probes/ranking-gates.patch
+for dir in .cache/original/core-zig .cache/probe/core-zig core-zig; do
+  (cd "$dir" && "$zig_bin" build dev -Doptimize=ReleaseFast)
+done
+cp .cache/original/core-zig/zig-out/bin/misstype-dev .cache/base
+cp core-zig/zig-out/bin/misstype-dev .cache/compact
+python3 tools/compact_offsets.py .cache/base.bin .cache/compact.bin
+d=.cache/ranking-v1
+python3 tools/ranking_split.py "$SHARD" "$TW_EVAL" "$EXCLUDE"
+python3 tools/ranking_mine.py
+python3 tools/distill_teacher.py --snapshot "$SNAPSHOT" \
+  --in-train "$d/lists.tsv" --in-val /dev/null --out-train "$d/scored.tsv" \
+  --out-val "$d/empty" --score-cache "$d/teacher.tsv" --out-meta "$d/teacher.json"
+python3 tools/ranking_train.py
+python3 tools/ranking_eval.py validation
+# Historical reproduction only. This test is spent for future selection.
+python3 tools/ranking_eval.py test
+python3 tools/ranking_eval.py regression
+python3 tools/ranking_sessions.py run
+python3 tools/ranking_sessions.py bench
+```
+
+The split hashes fix the data. A GPU or library change can change an
+exported checkpoint, so verify the lock too. Candidate windows refer to
+the unranked Chinese merger output for the frozen examples. The mixed
+Session probe is a negative control and its alternatives never become
+teacher inputs. Source disjointness applies to this split. Earlier model
+training and the teacher can contain related public web material. One
+short continuation on one shard has limited power for sub-point gains.

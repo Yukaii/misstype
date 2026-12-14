@@ -142,6 +142,15 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   typing). See
   [the probe results](lab-notebook.md#where-the-next-sentence-gain-might-come-from-2026-12-14)
   and [toneless-first distillation](lab-notebook.md#toneless-first-distillation-into-msnm-v1-2026-12-14).
+- **Ranking and offsets (2026-12-14)**. [Frozen v1 trial](ranking-5.md)
+  on disjoint Taiwan sites and documents. Keep the distilled student.
+  Hard labels won validation over teacher margins but lost one clean
+  toneless first choice and gained only three bare neighbor repairs in
+  1,024 test documents, with worse correction effort and pronoun drift.
+  The v1 test is spent. Treat dev, corpus holdout and legacy as regression
+  checks only. MSTL v2 flag 4 now supports lossless blocked offsets,
+  saving 2,312,428 bytes at identical output. Keep the flat file bundled
+  because median p95 rose 0.0027 ms off and 0.0013 ms on.
 - **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
   toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
   paths within the entry caps but failed word beam search. Raising the cap
