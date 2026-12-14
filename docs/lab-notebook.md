@@ -3848,4 +3848,45 @@ unused HPLT shard `01660`, seed `501217`, SHA-256 `07cdb398...`):
   `core-zig/` to baseline and preserved patch/scripts under
   `tools/probes/toneless-search/`.
 
+### Confirmatory v5 replication of locked `h1h2-fast` (2026-12-14, rejected)
+
+See [`docs/toneless-confirm.md`](toneless-confirm.md). Single-hypothesis
+confirmatory replication of Part 9's locked `h1h2-fast` patch
+(`tools/probes/toneless-search/toneless-search.patch`, applied byte-for-byte
+with zero tuning) on a larger sealed `v5` split (`2,048` docs, `509` domains,
+cap `170` / max `134`, seed `701219`, union of unused HPLT 2.0 `zho_Hant`
+shards `01670` + `01675`, domain-disjoint from `v1`–`v4`, SHA-256
+`c50d530e...`; pre-registered at `517fac6`, once-lock `.cache/ranking-v5/v5.started`
+created `2026-12-14 18:32:21 +0800`):
+
+- **Sealed `v5` confirmation (`N = 2,048`, `36,864` decodes, `4,096` sessions)**:
+  - `bare/clean @1`: `1,375 -> 1,397` (`+22`, `+1.07%`, `51W/29L`, McNemar
+    `p = 0.01832`) — **missed** pre-registered `>= +31` (`>= 1.5%`) and
+    `p < 0.01` primary bar.
+  - `bare/clean @4 / @16`: `1,571 -> 1,625` (`+54`, `+2.64%`) /
+    `1,695 -> 1,768` (`+73`, `+3.56%`, `82W/9L`, `p = 7.089e-16`).
+  - Bare slips `@1`: `neighbor` `+29` (`48W/19L`, `p = 0.0005216`), `transpose`
+    `+13` (`42W/29L`, `@16 +23` `p = 0.00219`), `delete` `+10` (`14W/4L`,
+    `p = 0.03088`), `insert` `+74` (`88W/14L`, `p = 2.775e-14`), `wrong` `0/0`.
+  - All 12 `toned/*` and `partial/*` rows: `0W/0L`.
+  - v5 sessions (`4,096`): unreachable `746 -> 737` (`-9`), picks
+    `2,309 -> 2,189` (`-120`), fix keys `33,474 -> 32,354` (`-1,120`), false
+    English switches `25 -> 25` (`+0`).
+- **`typing_eval` (`12,600`, ReleaseFast)**: default/model-off `0W/0L` vs
+  `tools/baseline/typing_eval.json`; model-on paired `zh` `7,645 -> 7,684`
+  (`51W/12L`, `p = 7.46e-7`, `unreachable 566 -> 562`, all 9 `zh` personas
+  `wins >= losses`), `mixed` `0W/0L` (`fix 0.438 -> 0.436`).
+- **`typo_reach` (`2,800`)**: `0W/0L` across all 7 classes.
+- **Interleaved A/B (`bench_zh`, `5` reps, ReleaseFast arm64)**: median p95
+  `1.287 -> 1.389 ms` (`+102.2 us`, `+7.94%`) mixed off / `1.571 -> 1.681 ms`
+  (`+110.4 us`, `+7.03%`) mixed on; peak med `-0.97 / +0.97 MB` (max
+  `-2.18 / +0.21 MB`).
+- **Verdict**: **Rejected** under the pre-registered stop rule. Reverted
+  `core-zig/` to `e463141`, preserved patch at
+  `tools/probes/toneless-search/toneless-search.patch` and scripts under
+  `tools/probes/toneless-confirm/`. Confirms H2 beam pruning reliably lifts
+  `bare/clean @16` (`+3.56%`, `p = 7.09e-16`), but frozen MSNM v1 over the
+  wider window converts only `~30%` of that rescue into `@1` (`+1.07%`).
+
+
 
