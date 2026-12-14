@@ -142,6 +142,18 @@
       "size": 346157807,
       "sha256": "841266e4f81900a297f4703adc78afb0ac0cc5eb6014d3f1d79e594adc110e24",
       "role": "v5 evaluation only, never training"
+    },
+    "zho_Hant/train-01680-of-01722.parquet": {
+      "url": "https://huggingface.co/datasets/HPLT/HPLT2.0_cleaned/resolve/d1324a5283f762ee62c2a5c81de08fc6450ea540/zho_Hant/train-01680-of-01722.parquet",
+      "size": 346885268,
+      "sha256": "f114377200ddd661a6cc2272f0418153368d843cdddb427bf4714d53f3ec9c48",
+      "role": "v6 evaluation only, never training"
+    },
+    "zho_Hant/train-01685-of-01722.parquet": {
+      "url": "https://huggingface.co/datasets/HPLT/HPLT2.0_cleaned/resolve/d1324a5283f762ee62c2a5c81de08fc6450ea540/zho_Hant/train-01685-of-01722.parquet",
+      "size": 341700487,
+      "sha256": "da1ff462fe1e8bfeeedcdf38601d1b9eeecb894d6f8bfc2d68d3d145ce93d10a",
+      "role": "v6 evaluation only, never training"
     }
   }
 }

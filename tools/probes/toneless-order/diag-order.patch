@@ -1,0 +1,212 @@
+diff -ruN .cache/ts-clean/core-zig/src/candidate.zig .cache/diag-src/core-zig/src/candidate.zig
+--- .cache/ts-clean/core-zig/src/candidate.zig	2026-12-14 20:59:08.720705185 +0800
++++ .cache/diag-src/core-zig/src/candidate.zig	2026-12-14 20:52:48.670114751 +0800
+@@ -53,6 +53,25 @@
+ /// edited English word must remain available for correction.
+ pub const EnglishSpan = struct { keys: Range, exact: bool };
+ 
++pub const DiagInfo = struct {
++    entry_sum: f64 = 0,
++    unk_entry_sum: f64 = 0,
++    edge_pen: f64 = 0,
++    word_pen: f64 = 0,
++    lat_score: f64 = 0,
++    s_lat: f64 = 0,
++    s_tri: f64 = 0,
++    s_tri_eos: f64 = 0,
++    tri_score: f64 = 0,
++    nn_body: f64 = 0,
++    nn_right: f64 = 0,
++    nn_scored: bool = false,
++    nn_eos: bool = false,
++    n_unk: u32 = 0,
++    word_scores: [16]f32 = @splat(0),
++    word_len: u8 = 0,
++};
++
+ pub const Candidate = struct {
+     text: []const u8,
+     utf16_len: u32,
+@@ -73,6 +92,7 @@
+     /// Word-model path score used for beam pruning during LM-scored toneless
+     /// search (`decodeOptions` / `Merger`); unused when pruning is off.
+     prune_score: f64 = 0,
++    diag: DiagInfo = .{},
+     alignment: []const Span = &.{},
+     syllables: []const Syllable = &.{},
+     runs: []const Range = &.{},
+diff -ruN .cache/ts-clean/core-zig/src/dev.zig .cache/diag-src/core-zig/src/dev.zig
+--- .cache/ts-clean/core-zig/src/dev.zig	2026-12-14 20:59:08.722508101 +0800
++++ .cache/diag-src/core-zig/src/dev.zig	2026-12-14 20:52:48.691031828 +0800
+@@ -384,6 +384,8 @@
+     const lexicon = try cli.loadDecoder();
+     defer lexicon.destroy();
+     const want_align = cli.flag("--align");
++    const want_diag = cli.flag("--diag-order");
++    core.lexicon.diag_order = want_diag;
+     const ms = struct {
+         fn of(from: Io.Timestamp, to: Io.Timestamp) f64 {
+             return @as(f64, @floatFromInt(from.durationTo(to).nanoseconds)) / 1e6;
+@@ -414,6 +416,32 @@
+                     try cli.print("{s}{d}-{d}:{d}-{d}", .{ if (i == 0) "" else ",", span.syllables.start, span.syllables.end, span.chars.start, span.chars.end });
+                 }
+             }
++            if (want_diag) {
++                const d = candidate.diag;
++                try cli.print("\tdiag={d},{d},{d},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d},{d},{d:.6},{d:.6}", .{
++                    @intFromBool(candidate.recovered),
++                    candidate.alignment.len,
++                    d.n_unk,
++                    d.entry_sum,
++                    d.unk_entry_sum,
++                    d.edge_pen,
++                    d.word_pen,
++                    d.lat_score,
++                    candidate.prune_score,
++                    d.s_lat,
++                    d.s_tri,
++                    d.s_tri_eos,
++                    d.tri_score,
++                    @intFromBool(d.nn_scored),
++                    @intFromBool(d.nn_eos),
++                    d.nn_body,
++                    d.nn_right,
++                });
++                try cli.print("\tws=", .{});
++                for (0..d.word_len) |wi| {
++                    try cli.print("{s}{d:.4}", .{ if (wi == 0) "" else ",", d.word_scores[wi] });
++                }
++            }
+             try cli.print("\n", .{});
+         }
+         try cli.print("\n", .{});
+diff -ruN .cache/ts-clean/core-zig/src/lexicon.zig .cache/diag-src/core-zig/src/lexicon.zig
+--- .cache/ts-clean/core-zig/src/lexicon.zig	2026-12-14 20:59:08.726826390 +0800
++++ .cache/diag-src/core-zig/src/lexicon.zig	2026-12-14 20:52:48.681556558 +0800
+@@ -25,6 +25,8 @@
+ const Segment = composition_mod.Segment;
+ const Allocator = std.mem.Allocator;
+ 
++pub var diag_order: bool = false;
++
+ pub const Entry = struct {
+     text: []const u8,
+     score: f64,
+@@ -1630,9 +1632,43 @@
+         if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
+             try run_lex.recover(arena, &merger, tone_tolerance);
+         const out = merger.finish();
++        if (diag_order) {
++            for (out) |*c| c.diag.lat_score = c.score;
++        }
+         run_lex.rerankTrigrams(out, opts.before, opts.after);
++        if (diag_order) {
++            for (out) |*c| c.diag.tri_score = c.score;
++        }
+         if (opts.rerank_neural) run_lex.rerankNeural(out, opts.before, opts.after);
+         run_lex.finalizeRecovered(out, run_lex.slipRecoveryEligible(merger.plain_split, opts));
++        if (diag_order) {
++            if (run_lex.neural_model) |table| if (run_lex.neural_eval) |eval| {
++                var prefix_buf: [16]u16 = undefined;
++                prefix_buf[0] = neural_lm.bos_id;
++                var prefix_len: usize = 1;
++                switch (opts.before) {
++                    .start, .latin => {},
++                    .word => |bw| {
++                        if (bw.len > 0) {
++                            var tmp: [32]u16 = undefined;
++                            const n = eval.encodeUtf8(bw, &tmp);
++                            const take = @min(n, 12);
++                            @memcpy(prefix_buf[1..][0..take], tmp[n - take ..][0..take]);
++                            prefix_len = 1 + take;
++                        }
++                    },
++                }
++                var cand_buf: [neural_lm.max_seq]u16 = undefined;
++                for (out) |*c| {
++                    const c_len = eval.encodeUtf8(c.text, cand_buf[0 .. neural_lm.max_seq - prefix_len]);
++                    if (c_len > 0) {
++                        const res = eval.scoreSequence(table, prefix_buf[0..prefix_len], cand_buf[0..c_len], neural_lm.eos_id);
++                        c.diag.nn_body = res.body_logp;
++                        c.diag.nn_right = res.right_logp;
++                    }
++                }
++            };
++        }
+         return out;
+     }
+ 
+@@ -2137,6 +2173,8 @@
+             .syllables = syllables.items,
+             .runs = runs.items,
+             .recovered = recovered,
++            .prune_score = if (picks.len == 1) picks[0].prune_score else 0,
++            .diag = if (picks.len == 1) picks[0].diag else .{},
+         };
+     }
+ 
+@@ -2704,6 +2742,23 @@
+                                 var grown_candidate = try extend(arena, prefix, entry.text, score, prefix.repairs + state.repairs + option.correction, prefix.unresolved, start, end + 1, child_node, target_id orelse Span.no_lm);
+                                 grown_candidate.learned = prefix.learned + learned;
+                                 grown_candidate.prune_score = prune_score;
++                                if (diag_order) {
++                                    var d = prefix.diag;
++                                    const is_unk = model != null and (target_id orelse unk_id) == unk_id;
++                                    if (is_unk) {
++                                        d.unk_entry_sum += entry.score;
++                                        d.n_unk += 1;
++                                    } else {
++                                        d.entry_sum += entry.score;
++                                    }
++                                    d.edge_pen += edge_penalty;
++                                    d.word_pen += self.word_penalty;
++                                    if (d.word_len < 16) {
++                                        d.word_scores[d.word_len] = @floatCast(entry.score);
++                                        d.word_len += 1;
++                                    }
++                                    grown_candidate.diag = d;
++                                }
+                                 if (model) |m| {
+                                     grown_candidate.lm_history = if (entry.text.len == 0) m.history("") else target_id.?;
+                                 }
+@@ -2911,16 +2966,22 @@
+                     extra_right += (w_tri - w) * s_tri;
+                     any_right = true;
+                 }
++                const eos_lp = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
+                 if (want_after_latin) {
+                     extra_right += w_tri * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_latin));
+                     any_right = true;
+                 } else if (want_after_punct) {
+-                    extra_right += w_tri * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    extra_right += w_tri * eos_lp;
+                     any_right = true;
+                 } else if (w_eos != 0) {
+-                    extra_right += w_eos * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    extra_right += w_eos * eos_lp;
+                     any_right = true;
+                 }
++                if (diag_order) {
++                    c.diag.s_lat = s_lat;
++                    c.diag.s_tri = s_tri;
++                    c.diag.s_tri_eos = eos_lp;
++                }
+                 c.score = base_score + extra_right;
+             }
+             if (!c.recovered) {
+@@ -3094,6 +3155,7 @@
+             if (!c.recovered and c.score > best_before) best_before = c.score;
+             c.score += w_nn * batch_res[bi].body_logp;
+             rescored_mask[idx] = true;
++            if (diag_order) c.diag.nn_scored = true;
+             if (!c.recovered) {
+                 any_rescored = true;
+                 if (c.score > best_after) best_after = c.score;
+@@ -3139,6 +3201,7 @@
+                         if (!rescored_mask[idx]) continue;
+                         if (right_applied[idx]) {
+                             c.score += right_w * (right_lps[idx] - max_right_lp);
++                            if (diag_order) c.diag.nn_eos = true;
+                         } else {
+                             // Far-behind candidate stays strictly below close group.
+                             c.score -= right_w * 2.0;
