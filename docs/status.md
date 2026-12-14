@@ -148,6 +148,62 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   typing). See
   [the probe results](lab-notebook.md#where-the-next-sentence-gain-might-come-from-2026-12-14)
   and [toneless-first distillation](lab-notebook.md#toneless-first-distillation-into-msnm-v1-2026-12-14).
+- **Ranking and offsets (2026-12-14)**. [Frozen v1 trial](ranking-5.md)
+  on disjoint Taiwan sites and documents. Keep the distilled student.
+  Hard labels won validation over teacher margins but lost one clean
+  toneless first choice and gained only three bare neighbor repairs in
+  1,024 test documents, with worse correction effort and pronoun drift.
+  The v1 test is spent. Treat dev, corpus holdout and legacy as regression
+  checks only. MSTL v2 flag 4 now supports lossless blocked offsets,
+  saving 2,312,428 bytes at identical output. The initial trial retained flat
+  offsets pending a noise check. The compact file now ships as described above.
+- **Protected beam trial (2026-12-14, rejected)**. [Slip-beam trial](slip-beam.md)
+  on the frozen v1 split (`tools/probes/slip-beam.patch`, production code
+  unchanged). Locked `slots=2`, `weight=0.5`, `margin=6.0` (with exact
+  cached `min_proj` bounds, 2-syllable clean lookahead, length-normalized
+  shorter-by-1 promotion, deferred raw fallbacks, and 1-edit recovery
+  cap): interleaved A/B median p95 fell `1.320 -> 1.305 ms` mixed off and
+  `1.628 -> 1.607 ms` mixed on (`+0` model bytes; max peak `29.15 ->
+  29.46 MB` off / `36.85 -> 36.50 MB` on), and bare-slip `@1` jumped
+  sharply on both validation (`+89` neighbor, `+91` transpose, `+31`
+  delete, `+169` insert, `+1` wrong; `0/0` toned, partial, mixed, and
+  `typo_reach`) and once-only test diagnosis (`+129` neighbor, `+139`
+  transpose, `+38` delete, `+257` insert, `+1` wrong; `-95` unreachable,
+  `-87` picks). Rejected under pre-registered stop rules because
+  `bare/clean` missed both clean targets (`+6` vs `>= +7` `@16` and `+0`
+  vs `>= +2` `@1` on validation; `+4` / `+0` on test; even a `beam=32`
+  oracle reaches only `+8` / `+1` clean), and `typing_eval` saw a minor
+  `zh/clean-toneless` pick regression (`1.071 -> 1.101`, one sentence)
+  and one lost sloppy-reachable case (`41` gained / `1` lost). Component
+  ablation isolated the bare-slip `@1` wins to recovery promotion and
+  isolated-syllable `slotCompletions`, not protected beam slots.
+- **Minimal toneless slip recovery (2026-12-14, shipped)**. [Slip-recovery trial](slip-recovery.md)
+  kept only the two winning recovery-lane pieces in `core-zig/src/lexicon.zig`
+  (no protected slots or right-context lookahead; `MISSTYPE_SLIP_RECOVERY=0`
+  off-switch verified byte-identical on 11,520 v1 validation decodes and 1,280
+  sessions): on pure mostly-toneless runs (`>= 5` syllables, `<= 1` explicit
+  tone, word model active), cap recovery search (lane + join variants) at
+  `top.repairs + 1`, enable `slotCompletions` on lone 1-char words in recovery,
+  and allow length-normalized shorter-by-1 join promotion (`slip_promote_margin
+  = 6.0`, `+6.0` shorter-by-1 offset). Locked `m6` on v1 validation (`+89`
+  `bare/neighbor @1` vs `+55` for `m9`, `0/0` clean) and confirmed once on a
+  new sealed v2 split (`1,024` docs, `347` domains, unused HPLT shard `01655`):
+  `bare/neighbor @1` `325 -> 458` (`+133`, `133W/0L`, `p = 1.84e-40`),
+  `bare/transpose @1` `+144` (`144W/0L`), `bare/delete @1/@16` `+50/+62`
+  (`50W/0L`, `63W/1L`), `bare/insert @1` `+245` (`245W/0L`), `bare/clean`
+  `0W/0L`, all 12 `toned`/`partial` rows `0W/0L`, v2 sessions `-101`
+  unreachable / `-77` picks / `-1,226` fix keys / `+0` switches; `typing_eval`
+  `zh` `7,569 -> 7,645` (`76W/0L`, `p = 2.65e-23`, `40` fewer / `0` more
+  both-reached picks, unreachable `601 -> 566`), `mixed` `0W/0L`, `typo_reach`
+  `0W/0L`, interleaved A/B p95 `-40.2 us` off / `-12.1 us` on (batch 2, 5 reps),
+  peak steady, `+0` model bytes.
+- **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
+  toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
+  paths within the entry caps but failed word beam search. Raising the cap
+  and scoring trigrams during search both missed the quality and latency
+  targets. One substitution with all tones removed exposed a larger gap
+  (558/1,462 correct). See the [pipeline review](pipeline-review.md) for
+  stage timings, wasm allocation, experiments and next tests.
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /

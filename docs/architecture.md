@@ -125,10 +125,18 @@ along even on valid bases, cost-capped so exact input keeps winning;
 insert/delete 6.0 stay gated on no-clean-reading; a recovery lane,
 `Lexicon.recover`, re-decodes the winning split with valid readings repaired
 too and joins a stray key's syllable to its neighbor, adding up to three such
-readings in room of their own and never above the first candidate, so a typo
-that spells other valid syllables (比方 for 地方, 怎麼北岸 for 怎麼辦) stays
-one pick away; the English pass and touch beam, which compare scores across
-hypotheses, decode without it), and destructive editing
+readings in room of their own and clamping unpromoted readings below the first
+candidate, so a typo that spells other valid syllables (比方 for 地方,
+怎麼北岸 for 怎麼辦) stays one pick away. When a word model is active on a
+pure mostly-toneless run (`>= 5` syllables, `<= 1` explicit tone, no adjacent
+Latin boundary, `Lexicon.slip_recovery`, dev off-switch
+`MISSTYPE_SLIP_RECOVERY=0`), recovery caps search at `top.repairs + 1` edits
+(both lane and join variants), enables `slotCompletions` on lone one-character
+words in the winning split, and allows shorter-by-1 join candidates to promote
+alongside same-length single-repair candidates when clearing
+`slip_promote_margin` (6.0 nats, plus a +6.0-nat length-normalization offset
+for shorter-by-1 candidates); the English pass and touch beam, which compare
+scores across hypotheses, decode without recovery), and destructive editing
 (plain Backspace erases one converted syllable when nothing is pending,
 else one raw key; Option+Backspace one syllable, or a whole Latin word with
 the spaces after it; Cmd+Backspace clears) never commits first. An explicitly picked candidate pins by text (Tab/arrows/
