@@ -489,6 +489,7 @@ pub const Engine = struct {
     /// changes if it does not parse.
     pub fn installUserLexicon(self: *Engine, data: []const u8) !void {
         const decoded = try UserLexicon.decode(self.gpa, data);
+        self.learning_revision +%= 1;
         self.user_lexicon.deinit();
         self.user_lexicon = decoded;
     }
@@ -497,6 +498,7 @@ pub const Engine = struct {
     /// does not parse.
     pub fn installChannel(self: *Engine, data: []const u8) !void {
         const decoded = try channel_mod.ChannelLearner.decode(self.gpa, data);
+        self.learning_revision +%= 1;
         self.channel_learner.deinit();
         self.channel_learner = decoded;
     }
@@ -1424,7 +1426,7 @@ pub const Session = struct {
                 .learning_revision = self.engine.learning_revision,
                 .user_lex_ptr = if (user_lex) |u| @intFromPtr(u) else 0,
                 .user_lex_count = if (user_lex) |u| u.count() else 0,
-                .user_dict_words = dec.user_word_count,
+                .user_dict_revision = dec.user_dict_revision,
             });
             if (dec.channel != null) self.mixed_run_cache.clear();
             if (try english_mod.applyEnglishCached(dec, a, live.candidates, self.composition.keys(), english, settings.fuzzyRepair(), settings.tone_tolerance, user_lex, &self.mixed_run_cache)) |mixed| {
@@ -1514,6 +1516,11 @@ pub const Session = struct {
 
     /// Candidates for everything converted so far plus the raw tail.
     fn livePreview(self: *Session, a: Allocator, user_lex: ?*const UserLexicon) !Live {
+        // `live_cache_cands` lives in the previous refresh arena, which the
+        // next flip resets: disarm the entry before anything here can fail,
+        // and re-arm it only once it points into the current arena `a`.
+        const cache_armed = self.live_cache_valid;
+        self.live_cache_valid = false;
         const settings = self.settings;
         const dec = self.decoder();
         const pending = (try self.composition.parsed(a)).pending;
@@ -1549,16 +1556,17 @@ pub const Session = struct {
             .learning_revision = self.engine.learning_revision,
             .user_lex_ptr = if (user_lex) |u| @intFromPtr(u) else 0,
             .user_lex_count = if (user_lex) |u| u.count() else 0,
-            .user_dict_words = dec.user_word_count,
+            .user_dict_revision = dec.user_dict_revision,
         };
         var live_key: std.ArrayList(u8) = .empty;
         const can_live_cache = dec.channel == null;
         if (can_live_cache) {
             try appendLiveCacheKey(&live_key, a, segments, pending[0..cut], before_ctx, &pins);
-            if (self.live_cache_valid and std.meta.eql(self.live_cache_stamp, live_stamp) and std.mem.eql(u8, self.live_cache_key.items, live_key.items)) {
+            if (cache_armed and std.meta.eql(self.live_cache_stamp, live_stamp) and std.mem.eql(u8, self.live_cache_key.items, live_key.items)) {
                 const copy = try a.alloc(Candidate, self.live_cache_cands.len);
                 for (self.live_cache_cands, copy) |c, *dst| dst.* = try c.deepCopy(a);
                 self.live_cache_cands = copy;
+                self.live_cache_valid = true;
                 return .{ .candidates = copy, .raw_tail = try a.dupe(u8, pending[cut..]), .unread_tail = pending.len - clean_cut };
             }
         }
@@ -1575,18 +1583,12 @@ pub const Session = struct {
             for (candidates) |c| if (c.score > floor) try kept.append(a, c);
             candidates = kept.items;
         }
-        if (can_live_cache and candidates.len <= 24) {
+        if (can_live_cache and candidates.len <= 24) store: {
             self.live_cache_key.clearRetainingCapacity();
-            self.live_cache_key.appendSlice(self.gpa, live_key.items) catch {
-                self.live_cache_valid = false;
-            };
-            if (self.live_cache_key.items.len == live_key.items.len) {
-                self.live_cache_stamp = live_stamp;
-                self.live_cache_cands = candidates;
-                self.live_cache_valid = true;
-            }
-        } else {
-            self.live_cache_valid = false;
+            self.live_cache_key.appendSlice(self.gpa, live_key.items) catch break :store;
+            self.live_cache_stamp = live_stamp;
+            self.live_cache_cands = candidates;
+            self.live_cache_valid = true;
         }
         return .{ .candidates = candidates, .raw_tail = try a.dupe(u8, pending[cut..]), .unread_tail = pending.len - clean_cut };
     }

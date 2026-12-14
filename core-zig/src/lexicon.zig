@@ -324,6 +324,9 @@ pub const Lexicon = struct {
     user_children: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     user_nodes: std.AutoHashMapUnmanaged(u32, UserNode) = .empty,
     user_word_count: usize = 0,
+    /// Bumped on every `applyUserDictionary`, so caches notice an edit that
+    /// keeps the word count (e.g. a changed weight or reading).
+    user_dict_revision: u32 = 0,
     /// Reusable per-split and per-mixed-probe scratch arenas: bound peak
     /// decode memory across long toneless runs without per-keystroke mallocs.
     decode_scratch: *std.heap.ArenaAllocator = undefined,
@@ -1635,7 +1638,7 @@ pub const Lexicon = struct {
             learning_revision: u32 = 0,
             user_lex_ptr: usize = 0,
             user_lex_count: usize = 0,
-            user_dict_words: usize = 0,
+            user_dict_revision: u32 = 0,
 
             fn eql(a: Stamp, b: Stamp) bool {
                 return a.fuzzy == b.fuzzy and
@@ -1646,7 +1649,7 @@ pub const Lexicon = struct {
                     a.learning_revision == b.learning_revision and
                     a.user_lex_ptr == b.user_lex_ptr and
                     a.user_lex_count == b.user_lex_count and
-                    a.user_dict_words == b.user_dict_words;
+                    a.user_dict_revision == b.user_dict_revision;
             }
         };
 
@@ -3897,6 +3900,7 @@ pub const Lexicon = struct {
     /// introduced stay in `reading_ids`, as in Swift.
     pub fn applyUserDictionary(self: *Lexicon, added: []const UserWord, excluded: []const UserWord) !void {
         _ = self.user_arena.reset(.retain_capacity);
+        self.user_dict_revision +%= 1;
         self.has_user_overlay = false;
         self.user_next_node = self.base_node_count;
         self.user_children = .empty;
