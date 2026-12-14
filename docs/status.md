@@ -177,6 +177,26 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   and one lost sloppy-reachable case (`41` gained / `1` lost). Component
   ablation isolated the bare-slip `@1` wins to recovery promotion and
   isolated-syllable `slotCompletions`, not protected beam slots.
+- **Minimal toneless slip recovery (2026-12-14, shipped)**. [Slip-recovery trial](slip-recovery.md)
+  kept only the two winning recovery-lane pieces in `core-zig/src/lexicon.zig`
+  (no protected slots or right-context lookahead; `MISSTYPE_SLIP_RECOVERY=0`
+  off-switch verified byte-identical on 11,520 v1 validation decodes and 1,280
+  sessions): on pure mostly-toneless runs (`>= 5` syllables, `<= 1` explicit
+  tone, word model active), cap recovery search (lane + join variants) at
+  `top.repairs + 1`, enable `slotCompletions` on lone 1-char words in recovery,
+  and allow length-normalized shorter-by-1 join promotion (`slip_promote_margin
+  = 6.0`, `+6.0` shorter-by-1 offset). Locked `m6` on v1 validation (`+89`
+  `bare/neighbor @1` vs `+55` for `m9`, `0/0` clean) and confirmed once on a
+  new sealed v2 split (`1,024` docs, `347` domains, unused HPLT shard `01655`):
+  `bare/neighbor @1` `325 -> 458` (`+133`, `133W/0L`, `p = 1.84e-40`),
+  `bare/transpose @1` `+144` (`144W/0L`), `bare/delete @1/@16` `+50/+62`
+  (`50W/0L`, `63W/1L`), `bare/insert @1` `+245` (`245W/0L`), `bare/clean`
+  `0W/0L`, all 12 `toned`/`partial` rows `0W/0L`, v2 sessions `-101`
+  unreachable / `-77` picks / `-1,226` fix keys / `+0` switches; `typing_eval`
+  `zh` `7,569 -> 7,645` (`76W/0L`, `p = 2.65e-23`, `40` fewer / `0` more
+  both-reached picks, unreachable `601 -> 566`), `mixed` `0W/0L`, `typo_reach`
+  `0W/0L`, interleaved A/B p95 `-40.2 us` off / `-12.1 us` on (batch 2, 5 reps),
+  peak steady, `+0` model bytes.
 - **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
   toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
   paths within the entry caps but failed word beam search. Raising the cap

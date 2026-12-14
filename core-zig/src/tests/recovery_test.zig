@@ -219,3 +219,53 @@ test "calibrated recovery promotion requires a word model, >=3 syllables, and ma
     try t.expectEqualStrings("必方好", guarded[0].text);
     try t.expectEqual(@as(?usize, 1), indexOf(guarded, "地方好"));
 }
+
+test "toneless slip recovery promotes shorter-by-1 joins and isolated slot completions, gated by slip_recovery" {
+    const rows = h.tsv(
+        \\ㄅ|不|-12
+        \\ㄅㄟ|北|-12
+        \\ㄢ|岸|-12
+        \\ㄅㄢ|辦|-1
+        \\ㄗㄜ|這|-10
+        \\ㄗㄣ|怎|-10
+        \\ㄇㄜ|麼|-10
+        \\ㄏㄠ|好|-10
+        \\ㄋㄜ|呢|-10
+        \\ㄉㄜ|的|-10
+        \\ㄗㄣ-ㄇㄜ|怎麼|-1
+        \\ㄅㄢ-ㄉㄜ|辦的|-1
+        \\ㄏㄠ-ㄋㄜ|好呢|-1
+        \\ㄅㄟ-ㄢ|北岸|-12
+        \\
+    );
+    const d = try Dec.init(rows);
+    defer d.deinit();
+    try d.lex.setWordModel(&@import("../word_lm.zig").fixture);
+    d.lex.word_model_weight = 0.5;
+
+    // 6-syllable bare run with a stray `ㄟ` turning 怎麼辦的好呢 into 怎麼北岸的好呢:
+    // shorter-by-1 join recovery promotes when slip_recovery is ON, stays below top-1 when OFF.
+    const stray_input = try d.comp("ypak1o02kclsk");
+    const on_stray = try d.decodeParsed(stray_input, .{});
+    try t.expectEqualStrings("怎麼辦的好呢", on_stray[0].text);
+    try t.expect(on_stray[0].recovered);
+
+    d.lex.slip_recovery = false;
+    const off_stray = try d.decodeParsed(stray_input, .{});
+    try t.expect(!off_stray[0].recovered);
+    try t.expect(indexOf(off_stray, "怎麼辦的好呢") != null);
+    try t.expect(indexOf(off_stray, "怎麼辦的好呢").? > 0);
+    d.lex.slip_recovery = true;
+
+    // 5-syllable bare run with a dropped final (`ㄅ` instead of `ㄅㄢ` in 怎麼辦的好):
+    // isolated-word slotCompletions rescues 怎麼辦的好 when slip_recovery is ON, absent when OFF.
+    const del_input = try d.comp("ypak12kcl");
+    const on_del = try d.decodeParsed(del_input, .{});
+    try t.expectEqualStrings("怎麼辦的好", on_del[0].text);
+    try t.expect(on_del[0].recovered);
+
+    d.lex.slip_recovery = false;
+    const off_del = try d.decodeParsed(del_input, .{});
+    try t.expect(!off_del[0].recovered);
+    try t.expect(indexOf(off_del, "怎麼辦的好") == null);
+}

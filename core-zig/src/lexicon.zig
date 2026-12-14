@@ -213,6 +213,21 @@ pub const Lexicon = struct {
     /// Decode-time entries per node for clean toneless single syllables when a
     /// word model is active (6 balances toneless homophone recall and latency).
     decode_clean_toneless_cap: usize = 6,
+    /// Calibrated toneless slip recovery on mostly-toneless pure runs (>= 5
+    /// syllables): 1-edit recovery cap, isolated-syllable slot completions,
+    /// and length-normalized recovery promotion.
+    slip_recovery: bool = true,
+    /// Promotion margin (nats) above best clean candidate on eligible
+    /// mostly-toneless runs; shorter-by-1 join candidates add +6.0 nats.
+    slip_promote_margin: f64 = 6.0,
+    /// Internal per-call cap on cumulative repairs during recovery search.
+    slip_max_repairs: i32 = std.math.maxInt(i32),
+    /// Internal flag: active recovery lane (enables isolated-word slotCompletions).
+    slip_lane: bool = false,
+    /// Internal slice: winning split alignment used by `loneWord` in `decodeRaw`.
+    slip_alignment: []const Span = &.{},
+    /// Internal flag: probe `slotCompletions` for the current toneless syllable.
+    fill_slot: bool = false,
     /// Extra nats above the best clean candidate required for a same-length
     /// single-repair recovery candidate to promote to top-1 when a word model
     /// is active (runs of >= 3 syllables; +4.0 when any syllable is toneless).
@@ -1100,8 +1115,9 @@ pub const Lexicon = struct {
                 }
             }
         }
-        // Dropped key that still spells a valid reading (toned only).
-        if (!no_base and !toneless_probe) {
+        // Dropped key that still spells a valid reading (toned, or isolated
+        // 1-char words during toneless slip recovery).
+        if (!no_base and (!toneless_probe or self.fill_slot)) {
             for (try keyboard.slotCompletions(arena, base)) |completed| {
                 try r.consider(completed, 6, true, true, false);
             }
@@ -1465,6 +1481,7 @@ pub const Lexicon = struct {
         before: Before = .start,
         after: After = .none,
         recover: bool = true,
+        pure_run: bool = true,
         rerank_neural: bool = true,
     };
 
@@ -1547,7 +1564,7 @@ pub const Lexicon = struct {
         const out = merger.finish();
         self.rerankTrigrams(out, opts.before, opts.after);
         if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
-        self.finalizeRecovered(out);
+        self.finalizeRecovered(out, self.slipRecoveryEligible(merger.plain_split, opts));
         return out;
     }
 
@@ -1727,10 +1744,27 @@ pub const Lexicon = struct {
     /// below it, the lane shifted as a block to keep its order), rank among
     /// the rest by their own score, and come with room of their own
     /// (`recovery_room`), so no candidate of the decoder drops out.
+    fn slipRecoveryEligible(self: *const Lexicon, split: []const Syllable, opts: DecodeOptions) bool {
+        if (!self.slip_recovery or self.word_model == null or self.word_model_weight <= 0 or
+            !opts.pure_run or !opts.recover or !opts.fuzzy or
+            opts.before == .latin or opts.after == .latin or
+            split.len < 5) return false;
+        var tones: usize = 0;
+        for (split) |s| {
+            tones += @intFromBool(s.tone != null);
+            if (tones > 1) return false;
+        }
+        return true;
+    }
+
     fn recover(self: *const Lexicon, arena: Allocator, merger: *Merger, tone_tolerance: bool) !void {
         const top = merger.best() orelse return;
         const split = merger.plain_split;
+        const active = self.slipRecoveryEligible(split, merger.opts);
         var lane_lexicon = self.*;
+        lane_lexicon.slip_lane = active;
+        if (active) lane_lexicon.slip_max_repairs = top.repairs +| 1;
+        if (active and Merger.sameSplit(top.syllables, split)) lane_lexicon.slip_alignment = top.alignment;
         lane_lexicon.repair_valid_readings = true;
         lane_lexicon.max_alternatives = recovery_alternatives;
         lane_lexicon.decode_clean_toneless_cap = decode_entries_per_node;
@@ -1744,6 +1778,7 @@ pub const Lexicon = struct {
         // a syllable the winning reading leaves as a one-character word.
         // The variants need only the usual repairs: decode them at normal cost.
         var variants_lexicon = self.*;
+        if (active) variants_lexicon.slip_max_repairs = top.repairs +| 1;
         variants_lexicon.decode_clean_toneless_cap = decode_entries_per_node;
         var variants: Merger = .{ .lexicon = &variants_lexicon, .arena = arena, .scratch = merger.scratch, .opts = merger.opts };
         const words = if (Merger.sameSplit(top.syllables, split)) top.alignment else &.{};
@@ -1776,8 +1811,9 @@ pub const Lexicon = struct {
         var max_non_promo: f64 = -std.math.inf(f64);
         var any_non_promo = false;
         for (found) |c| {
-            const promo = promote_mode and c.unresolved == 0 and c.repairs <= top.repairs + 1 and
-                c.syllables.len == top.syllables.len and c.utf16_len == top.utf16_len;
+            const promo = promote_mode and c.unresolved == 0 and c.repairs <= top.repairs +| 1 and
+                ((c.syllables.len == top.syllables.len and c.utf16_len == top.utf16_len) or
+                    (active and c.syllables.len + 1 == top.syllables.len and c.utf16_len + 1 == top.utf16_len));
             if (!promo) {
                 any_non_promo = true;
                 if (c.score > max_non_promo) max_non_promo = c.score;
@@ -1793,8 +1829,9 @@ pub const Lexicon = struct {
             if (hasText(merger.merged.items, merged_stable, c.text, c_stable) or
                 hasText(added.items, added_stable[0..added.items.len], c.text, c_stable)) continue;
             var moved = c;
-            const promo = promote_mode and c.unresolved == 0 and c.repairs <= top.repairs + 1 and
-                c.syllables.len == top.syllables.len and c.utf16_len == top.utf16_len;
+            const promo = promote_mode and c.unresolved == 0 and c.repairs <= top.repairs +| 1 and
+                ((c.syllables.len == top.syllables.len and c.utf16_len == top.utf16_len) or
+                    (active and c.syllables.len + 1 == top.syllables.len and c.utf16_len + 1 == top.utf16_len));
             moved.recovered = true;
             moved.promotable = promo;
             if (!promo) moved.score -= shift;
@@ -1808,15 +1845,19 @@ pub const Lexicon = struct {
     /// Resolve promotable recovery candidates after trigram and neural reranking:
     /// promote when the full LM score clears `best_clean + recover_promote_margin`,
     /// otherwise clamp below `best_clean` preserving the recovery-lane invariant.
-    fn finalizeRecovered(self: *const Lexicon, out: []Candidate) void {
+    fn finalizeRecovered(self: *const Lexicon, out: []Candidate, active: bool) void {
         var any_promotable = false;
         var best_clean: f64 = -std.math.inf(f64);
+        var best_clean_len: u32 = 0;
         var any_clean = false;
         for (out) |c| {
             if (c.promotable) any_promotable = true;
             if (!c.recovered) {
                 any_clean = true;
-                if (c.score > best_clean) best_clean = c.score;
+                if (c.score > best_clean) {
+                    best_clean = c.score;
+                    best_clean_len = c.utf16_len;
+                }
             }
         }
         if (!any_promotable) return;
@@ -1831,14 +1872,18 @@ pub const Lexicon = struct {
                 } else true;
             }
         } else true;
-        const margin = self.recover_promote_margin + if (all_toned) @as(f64, 0.0) else @as(f64, 4.0);
+        const margin = if (active) self.slip_promote_margin else self.recover_promote_margin + if (all_toned) @as(f64, 0.0) else @as(f64, 4.0);
         var max_unpromoted: f64 = -std.math.inf(f64);
         var any_unpromoted = false;
         var promoted_flags: [beam_width + recovery_room]bool = @splat(false);
         for (out, 0..) |*c, idx| {
             if (!c.recovered) continue;
-            if (c.promotable and c.score - margin > best_clean) {
-                c.score -= margin;
+            // A shorter-by-1 candidate (joined stray syllable) has one fewer
+            // character log-prob term in lattice, trigram and neural scoring;
+            // offset that inherent length bias so clean sentences are not shortened.
+            const c_margin = margin + if (active and c.utf16_len < best_clean_len) @as(f64, 6.0) else @as(f64, 0.0);
+            if (c.promotable and c.score - c_margin > best_clean) {
+                c.score -= c_margin;
                 c.promotable = false;
                 if (idx < promoted_flags.len) promoted_flags[idx] = true;
             } else {
@@ -1904,6 +1949,7 @@ pub const Lexicon = struct {
         for (runs.items, 0..) |run, index| {
             const trailing = index == runs.items.len - 1;
             var run_opts = opts;
+            run_opts.pure_run = seps.items.len == 0;
             run_opts.before = if (index == 0) opts.before else if (latin_before.items[index]) .latin else .start;
             run_opts.after = if (trailing) opts.after else latin_after.items[index];
             var pins: ?UserLexicon = null;
@@ -1994,8 +2040,15 @@ pub const Lexicon = struct {
     fn decodeRaw(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, opts: DecodeOptions) ![]Candidate {
         if (syllables.len == 0) return &.{};
         const options = try arena.alloc([]Option, syllables.len);
-        for (syllables, options) |syllable, *out| out.* = try self.alternatives(arena, syllable, opts.fuzzy, opts.tone_tolerance);
-        return self.decodeOptions(arena, syllables, options, opts.user_lexicon, opts.locked, opts.before);
+        var search = self.*;
+        for (syllables, options, 0..) |syllable, *out, i| {
+            // A missing key may itself leave a valid bare reading. Only
+            // probe slot completions on isolated 1-char words in the winning split.
+            search.fill_slot = self.slip_lane and loneWord(self.slip_alignment, i) and syllable.keys.len < 3;
+            out.* = try search.alternatives(arena, syllable, opts.fuzzy, opts.tone_tolerance);
+        }
+        search.fill_slot = false;
+        return search.decodeOptions(arena, syllables, options, opts.user_lexicon, opts.locked, opts.before);
     }
 
     /// Top candidates for syllables, best first.
@@ -2338,6 +2391,7 @@ pub const Lexicon = struct {
                 for (states.items) |state| {
                     if (!self.hasChildren(state.node)) continue;
                     for (options[end]) |option| {
+                        if (state.repairs + option.correction > self.slip_max_repairs) continue;
                         const child_node = self.child(state.node, option.reading) orelse continue;
                         var grown = State{ .node = child_node, .penalty = state.penalty + option.cost, .repairs = state.repairs + option.correction, .depth = state.depth + 1, .readings = state.readings };
                         grown.learning_tones_match = state.learning_tones_match and learningToneMatches(syllables[end], self.readingName(option.reading));
@@ -2406,6 +2460,7 @@ pub const Lexicon = struct {
                             else
                                 entry.score;
                             for (prefixes[0..prefix_count], 0..) |prefix, index| {
+                                if (prefix.repairs + grown.repairs > self.slip_max_repairs) continue;
                                 var boost: f64 = 0;
                                 if (!span_no_boost) {
                                     var pinned = legacy_pinned;

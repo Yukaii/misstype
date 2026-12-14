@@ -3713,3 +3713,53 @@ deterministic, no runtime LLM:
 | Interleaved A/B `bench_zh` p50 / p95 / p99 (mixed off, 42.6k keys × 3) | 0.1389 / 1.3143 / 2.0564 ms | **0.1376 / 1.3067 / 2.0719 ms** | -0.0076 ms p95 |
 | Interleaved A/B `bench_zh` p50 / p95 / p99 (mixed on, 42.6k keys × 3) | 0.1481 / 1.6035 / 4.2719 ms | **0.1468 / 1.5961 / 4.2150 ms** | -0.0074 ms p95 |
 | Interleaved A/B `bench_zh` max peak fp (mixed off / on) | 29.87 / 35.19 MB | **28.31 / 33.90 MB** | -1.56 / -1.29 MB |
+
+## Minimal toneless slip recovery (2026-12-14)
+
+Hypothesis: stripping the rejected protected-beam prototype
+([`docs/slip-beam.md`](slip-beam.md)) down to only its two recovery-lane
+pieces — (1) calibrated recovery promotion on pure mostly-toneless runs
+(`>= 5` syllables, `<= 1` explicit tone, word model active, allowing
+shorter-by-1 join promotion with a `+6.0`-nat length-normalization offset) and
+(2) a 1-edit recovery cap (`top.repairs + 1`, including join variants) plus
+isolated-syllable `slotCompletions` (`fill_slot` on lone 1-char words) —
+improves toneless slip first choice and correction effort with no protected
+beam slots, no right-context lookahead, and no regressions on clean toneless,
+toned, partial, mixed English, `typo_reach`, latency, memory, or model bytes.
+
+Protocol ([`docs/slip-recovery.md`](slip-recovery.md), pre-registered at
+`f15223f`): built a new sealed v2 confirmation split (`1,024` docs, `347`
+domains, seed `501215`, SHA-256 `796e3ffb...`) from unused HPLT 2.0 `zho_Hant`
+shard `01655` (`12ca1581...`), domain-disjoint from all 1,287 v1 domains and
+6-gram-disjoint from 2,711,466 excluded windows. Verified
+`MISSTYPE_SLIP_RECOVERY=0` byte-identical to baseline on all 11,520 v1
+validation decodes and 1,280 sessions. Compared pre-declared `m6` vs `m9` on
+v1 validation only (`m6`: `+89` `bare/neighbor @1` vs `+55` for `m9`, both
+`0/0` clean/toned/partial), locked `m6`, and evaluated sealed v2 once.
+
+Measurements (ReleaseFast arm64, `MISSTYPE_WORD_LM=Resources/word_model.bin`
+compact 56,345,056 B, weight `0.5`, offline, deterministic, no runtime LLM):
+
+- **Sealed v2 confirmation (`N = 1,024` docs / row)**:
+  - `bare/neighbor @1`: `325 -> 458` (`+133`, `133W/0L`, McNemar `p = 1.84e-40`, cleared `>= +52` / `p < 0.01`).
+  - `bare/transpose @1`: `383 -> 527` (`+144`, `144W/0L`, `p = 8.97e-44`).
+  - `bare/delete @1 / @16`: `56 -> 106` (`+50`, `50W/0L`, `p = 1.78e-15`) / `77 -> 139` (`+62`, `63W/1L`, `p = 7.05e-18`).
+  - `bare/insert @1`: `235 -> 480` (`+245`, `245W/0L`, `p = 3.54e-74`).
+  - `bare/clean`: `714 / 806 / 865 -> 714 / 806 / 865` (`0W/0L`).
+  - All 12 `toned/*` and `partial/*` rows: `0W/0L` at `@1`, `@4`, `@16`.
+  - v2 sessions (`2,048` mixed-enabled bare clean + neighbor): unreachable
+    `487 -> 386` (`-101`), picks `1,099 -> 1,022` (`-77`), fix keys
+    `18,214 -> 16,988` (`-1,226`), false English switches `9 -> 9` (`+0`).
+- **`typing_eval` (12,600 cases, 2 seeds, model on)**: `zh` exact
+  `7,569 -> 7,645` (`76W/0L`, `p = 2.65e-23`, picks/100 `0.994 -> 0.914`,
+  `40` fewer / `0` more both-reached picks, unreachable `601 -> 566`, `0`
+  exact losses on any persona); `mixed` `0W/0L` across all 9 personas and 3
+  methods (`2,307` exact, `1,334` unreachable). No-LM `typing_eval`: `0/0` vs
+  baseline.
+- **`typo_reach` (2,800 cases)**: `0W/0L` across all 7 classes.
+- **Interleaved fresh-process A/B (`bench_zh`, 42,620 labels, 5 reps × 2)**:
+  batch 2 median p95 `1.6594 -> 1.6192 ms` (`-40.2 us`) mixed off and
+  `1.9603 -> 1.9482 ms` (`-12.1 us`) mixed on; peak median `+0.00 / -0.12 MB`;
+  `+0` model bytes.
+- **Verdict**: **Accepted** and shipped in `core-zig/src/lexicon.zig` (`slip_recovery = true`, `slip_promote_margin = 6.0`).
+
