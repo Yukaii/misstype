@@ -157,6 +157,26 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   checks only. MSTL v2 flag 4 now supports lossless blocked offsets,
   saving 2,312,428 bytes at identical output. The initial trial retained flat
   offsets pending a noise check. The compact file now ships as described above.
+- **Protected beam trial (2026-12-14, rejected)**. [Slip-beam trial](slip-beam.md)
+  on the frozen v1 split (`tools/probes/slip-beam.patch`, production code
+  unchanged). Locked `slots=2`, `weight=0.5`, `margin=6.0` (with exact
+  cached `min_proj` bounds, 2-syllable clean lookahead, length-normalized
+  shorter-by-1 promotion, deferred raw fallbacks, and 1-edit recovery
+  cap): interleaved A/B median p95 fell `1.320 -> 1.305 ms` mixed off and
+  `1.628 -> 1.607 ms` mixed on (`+0` model bytes; max peak `29.15 ->
+  29.46 MB` off / `36.85 -> 36.50 MB` on), and bare-slip `@1` jumped
+  sharply on both validation (`+89` neighbor, `+91` transpose, `+31`
+  delete, `+169` insert, `+1` wrong; `0/0` toned, partial, mixed, and
+  `typo_reach`) and once-only test diagnosis (`+129` neighbor, `+139`
+  transpose, `+38` delete, `+257` insert, `+1` wrong; `-95` unreachable,
+  `-87` picks). Rejected under pre-registered stop rules because
+  `bare/clean` missed both clean targets (`+6` vs `>= +7` `@16` and `+0`
+  vs `>= +2` `@1` on validation; `+4` / `+0` on test; even a `beam=32`
+  oracle reaches only `+8` / `+1` clean), and `typing_eval` saw a minor
+  `zh/clean-toneless` pick regression (`1.071 -> 1.101`, one sentence)
+  and one lost sloppy-reachable case (`41` gained / `1` lost). Component
+  ablation isolated the bare-slip `@1` wins to recovery promotion and
+  isolated-syllable `slotCompletions`, not protected beam slots.
 - **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
   toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
   paths within the entry caps but failed word beam search. Raising the cap

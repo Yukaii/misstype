@@ -205,14 +205,6 @@ const Cli = struct {
                 lexicon.neural_max_cands = try std.fmt.parseInt(usize, std.mem.span(n), 10);
             }
         }
-        if (std.c.getenv("MISSTYPE_SLIP_SLOTS")) |v| {
-            lexicon.slip_slots = try std.fmt.parseInt(u8, std.mem.span(v), 10);
-            if (lexicon.slip_slots > 2) return error.InvalidSlots;
-        }
-        if (std.c.getenv("MISSTYPE_SLIP_WEIGHT")) |v|
-            lexicon.slip_weight = try std.fmt.parseFloat(f64, std.mem.span(v));
-        if (std.c.getenv("MISSTYPE_SLIP_MARGIN")) |v|
-            lexicon.slip_margin = try std.fmt.parseFloat(f64, std.mem.span(v));
         if (std.c.getenv("MISSTYPE_RECOVER_PROMOTE_MARGIN")) |m| {
             lexicon.recover_promote_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
         }
