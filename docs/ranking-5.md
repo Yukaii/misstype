@@ -103,3 +103,136 @@ All MSNM trailers are 3,651,092 bytes. Lock file before test follows.
   }
 }
 ```
+
+## Once-only test and decision
+
+**Reject the retrain.** The lock at `6aa7c3a` preceded the one test run.
+The clean bare rate fell 69.34% → 69.24% (−0.10 pp). With a neighboring
+key it rose 31.35% → 31.64% (+0.29 pp). Both miss the thresholds. Two
+neighbor conditions changed 他 to 她, none swapped 臺 and 台. Across
+2,048 mixed-enabled Chinese sessions, unreachable fell 462 → 459 (3/0
+newly reachable/lost), picks rose 1,190 → 1,191 and fix keys rose
+16,824 → 16,848. Both switched to Latin 13 times. In the rest of this
+report frozen also describes compact, with 0 wins, 0 losses and p=1
+against frozen throughout.
+
+Counts are strict @1 / @4 / @16, 1,024 documents per condition. W/L and
+two-sided exact McNemar p are paired on @1 within a row. Each row uses
+one observation per document. Rows share documents and should not be
+pooled as independent trials. Partial keeps roughly 25% of tones. The
+bare wrong-tone row adds one incorrect tone to otherwise bare input.
+
+| Input | Edit | Frozen or compact | Hard | W/L | p |
+|---|---|---:|---:|---:|---:|
+| Toned | Clean | 860 / 951 / 974 | 861 / 952 / 974 | 2/1 | 1 |
+| Toned | Neighbor | 732 / 850 / 873 | 732 / 851 / 873 | 1/1 | 1 |
+| Toned | Delete | 631 / 753 / 771 | 632 / 754 / 771 | 2/1 | 1 |
+| Toned | Transpose | 850 / 944 / 968 | 851 / 945 / 968 | 2/1 | 1 |
+| Toned | Wrong tone | 763 / 902 / 938 | 763 / 903 / 938 | 1/1 | 1 |
+| Partial | Clean | 749 / 849 / 893 | 752 / 848 / 893 | 3/0 | .25 |
+| Partial | Neighbor | 287 / 518 / 550 | 291 / 518 / 550 | 4/0 | .125 |
+| Partial | Delete | 116 / 154 / 173 | 117 / 154 / 173 | 1/0 | 1 |
+| Partial | Transpose | 219 / 440 / 473 | 220 / 439 / 473 | 1/0 | 1 |
+| Partial | Wrong tone | 631 / 769 / 828 | 632 / 770 / 828 | 2/1 | 1 |
+| Bare | Clean | 710 / 814 / 865 | 709 / 813 / 865 | 2/3 | 1 |
+| Bare | Neighbor | 321 / 579 / 614 | 324 / 580 / 615 | 6/3 | .508 |
+| Bare | Delete | 54 / 76 / 82 | 53 / 76 / 82 | 0/1 | 1 |
+| Bare | Transpose | 383 / 593 / 643 | 383 / 594 / 643 | 1/1 | 1 |
+| Bare | Wrong tone | 608 / 740 / 798 | 607 / 740 / 798 | 2/3 | 1 |
+
+For bare deletions the correct answer was outside the first 16 in
+942/1,024 cases. Reordering existing alternatives cannot fix those.
+The next experiment should measure candidate generation after one
+missing symbol separately from ranking.
+
+## Regression checks only
+
+Same strict ranks. First two rows cover all 2,462 first-choice inputs per
+mode. The remaining rows use the prior 1,462-input forgiveness protocol,
+seed 42, including stripping tones after the same edits.
+
+| Input | Frozen or compact | Hard | W/L | p |
+|---|---:|---:|---:|---:|
+| Toned | 2253 / 2384 / 2414 | 2251 / 2384 / 2414 | 1/3 | .625 |
+| Bare | 1989 / 2203 / 2302 | 1985 / 2201 / 2302 | 4/8 | .388 |
+| Partial | 1259 / 1369 / 1410 | 1259 / 1369 / 1410 | 2/2 | 1 |
+| Toned neighbor | 1193 / 1328 / 1345 | 1188 / 1327 / 1346 | 1/6 | .125 |
+| Toned mixed edit | 1194 / 1337 / 1359 | 1193 / 1336 / 1359 | 2/3 | 1 |
+| Wrong tone | 1227 / 1390 / 1424 | 1223 / 1389 / 1424 | 0/4 | .125 |
+| Bare neighbor | 558 / 1022 / 1070 | 557 / 1021 / 1070 | 3/4 | 1 |
+| Bare mixed edit | 571 / 944 / 1003 | 568 / 946 / 1003 | 0/3 | .25 |
+
+Clean dev @1 stays 221 toned and 216 bare out of 226. Holdout stays 228
+toned and falls 215 → 214 bare out of 236. Legacy falls 1,804 → 1,802 and
+1,558 → 1,555 of 2,000. In the 400-word typo reachability probe each
+variant misses 0 toned, 0 bare, 0 wrong-tone, 56 bare stray, 32 toned
+stray, 112 bare neighbor and 68 toned neighbor. Zero paired reachability
+flips in every class.
+
+### Session effort with the model enabled
+
+Two seeds, 12,600 cases. Each cell gives exact before correction, picks per
+100 reached characters, mean fix keys on reached inputs and unreachable
+count. W/L and p compare exact cases. Repeated seeds and personas share
+sentences, so these case-level p-values are descriptive. In particular
+the 16 mixed losses are all variants of one sentence. Grouping all
+variants by sentence and testing the direction of net wins gives 0/1
+mixed and 1/1 Chinese (two-sided sign p=1 for each). Chinese reached
+picks rise 557 → 563, mixed 252 → 268. On cases reached by both, 0 fewer
+and 23 more selections. Including attempts on unreachable cases gives
+3 fewer and 42 more. One measured case became reachable and one sloppy
+case was lost. Mixed holdout exact fell 1,041 → 1,025 and picks/100 rose
+1.28 → 1.43. Mixed dev stayed at 1,266 exact and 0.85 picks/100.
+
+| Track / persona | N | Frozen or compact | Hard | W/L | p |
+|---|---:|---|---|---:|---:|
+| mixed | 3888 | 2307, 1.043, 0.438, 1334 | 2291, 1.109, 0.441, 1334 | 0/16 | 3.0518e-05 |
+| mixed/average | 432 | 266, 0.871, 0.352, 142 | 263, 0.98, 0.379, 142 | 0/3 | 0.25 |
+| mixed/careful | 432 | 285, 0.852, 0.303, 122 | 281, 0.989, 0.342, 122 | 0/4 | 0.125 |
+| mixed/clean | 432 | 294, 0.731, 0.278, 116 | 290, 0.864, 0.316, 116 | 0/4 | 0.125 |
+| mixed/clean-partial-tones | 432 | 282, 0.924, 0.362, 123 | 281, 0.958, 0.359, 123 | 0/1 | 1 |
+| mixed/clean-toneless | 432 | 270, 1.375, 0.636, 124 | 270, 1.375, 0.604, 124 | 0/0 | 1 |
+| mixed/measured | 432 | 285, 0.85, 0.365, 122 | 284, 0.884, 0.339, 122 | 0/1 | 1 |
+| mixed/partial-tones | 432 | 245, 1.142, 0.502, 157 | 242, 1.257, 0.538, 157 | 0/3 | 0.25 |
+| mixed/sloppy | 432 | 150, 1.235, 0.321, 264 | 150, 1.235, 0.292, 264 | 0/0 | 1 |
+| mixed/toneless | 432 | 230, 1.586, 0.825, 164 | 230, 1.586, 0.787, 164 | 0/0 | 1 |
+| mixed:no-switch | 1296 | 940, 1.163, 0.226, 239 | 932, 1.243, 0.241, 239 | 0/8 | 0.0078125 |
+| mixed:shift-after | 1296 | 308, 0.709, 0.459, 969 | 308, 0.709, 0.459, 969 | 0/0 | 1 |
+| mixed:shift-first | 1296 | 1059, 1.016, 0.623, 126 | 1051, 1.086, 0.616, 126 | 0/8 | 0.0078125 |
+| zh | 8712 | 7569, 0.994, 0.265, 601 | 7563, 1.005, 0.266, 601 | 1/7 | 0.070312 |
+| zh/average | 968 | 869, 0.998, 0.43, 43 | 869, 0.998, 0.43, 43 | 0/0 | 1 |
+| zh/careful | 968 | 919, 0.602, 0.16, 13 | 919, 0.602, 0.16, 13 | 0/0 | 1 |
+| zh/clean | 968 | 938, 0.444, 0.122, 0 | 938, 0.444, 0.122, 0 | 0/0 | 1 |
+| zh/clean-partial-tones | 968 | 924, 0.624, 0.16, 2 | 922, 0.653, 0.165, 2 | 0/2 | 0.5 |
+| zh/clean-toneless | 968 | 892, 1.071, 0.266, 4 | 890, 1.101, 0.27, 4 | 0/2 | 0.5 |
+| zh/measured | 968 | 912, 0.677, 0.178, 11 | 912, 0.691, 0.18, 10 | 1/1 | 1 |
+| zh/partial-tones | 968 | 807, 1.128, 0.317, 95 | 807, 1.128, 0.317, 95 | 0/0 | 1 |
+| zh/sloppy | 968 | 523, 2.616, 0.496, 339 | 523, 2.594, 0.494, 340 | 0/0 | 1 |
+| zh/toneless | 968 | 785, 1.482, 0.355, 94 | 783, 1.515, 0.359, 94 | 0/2 | 0.5 |
+
+## Lossless format checks
+
+Flag 4 in the high half of the MSTL v2 version word is independent of the
+embedded model flag. There are 1,165,320 offsets including the sentinel,
+4,553 bases and a maximum delta of 19,676. The offset section shrinks
+4,661,280 → 2,348,852 bytes. The inverse reproduced the complete original
+file byte for byte, including the neural trailer.
+
+The same frozen student in the two formats had identical candidate output
+for all 9,600 validation, 15,360 test and 13,696 regression decodes.
+The comparison hashes the candidate lines with text, scores, repair counts,
+unresolved counts and alignments. Also identical were 3,328 validation/test
+Session results with per-key views, all 12,600 saved typing results, all
+2,800 typo reachability records and all 4,924 clean first-choice records,
+excluding timing. Golden files were unchanged. Exact decoder 1,344,
+candidate/touch/Unicode 43,788, replay 48,081 records matched. The focused
+deep suite and Docker Linux Debug and ReleaseFast tests, C ABI, fcitx5 and
+IBus C1–C15 passed. Used the prebuilt Linux image with the local daemon.
+
+WASI linear memory in bytes was identical at each step. With the model
+explicitly loaded, `tools/probes/wasm-load.mjs` measured 45,023,232
+after creating the lexicon, 112,132,096 after allocating the upload,
+251,592,704 after the engine copy and freeing the upload, 253,231,104
+after typing. The upload and the engine-owned copy both contain fewer
+payload bytes. Linear capacity does not shrink on free. JS buffers and
+resident memory are outside that measurement.
