@@ -1,0 +1,67 @@
+--- a/src/lexicon.zig
++++ b/src/lexicon.zig
+@@ -25,6 +25,8 @@
+ const Segment = composition_mod.Segment;
+ const Allocator = std.mem.Allocator;
+
++pub var inventory = false;
++
+ pub const Entry = struct {
+     text: []const u8,
+     score: f64,
+@@ -1545,6 +1547,7 @@
+         if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
+             try self.recover(arena, &merger, tone_tolerance);
+         const out = merger.finish();
++        if (inventory) return out;
+         self.rerankTrigrams(out, opts.before, opts.after);
+         if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
+         self.finalizeRecovered(out);
+@@ -1832,6 +1835,7 @@
+             }
+         } else true;
+         const margin = self.recover_promote_margin + if (all_toned) @as(f64, 0.0) else @as(f64, 4.0);
++        std.debug.print("margin\t{d}\n", .{margin});
+         var max_unpromoted: f64 = -std.math.inf(f64);
+         var any_unpromoted = false;
+         var promoted_flags: [beam_width + recovery_room]bool = @splat(false);
+@@ -2860,6 +2864,7 @@
+             if (c_len == 0) continue;
+             const res = eval.scoreSequence(table, prefix_buf[0..prefix_len], cand_buf[0..c_len], null);
+             if (!c.recovered and c.score > best_before) best_before = c.score;
++            std.debug.print("body\t{s}\t{d}\t{d}\t{d}\n", .{ c.text, c.score, @intFromBool(c.recovered), res.body_logp });
+             c.score += w_nn * res.body_logp;
+             rescored_mask[idx] = true;
+             if (!c.recovered) {
+@@ -2890,6 +2895,7 @@
+                         if (!rescored_mask[idx] or c.score < floor) continue;
+                         const c_len = eval.encodeUtf8(c.text, cand_buf[0 .. neural_lm.max_seq - prefix_len]);
+                         const res = eval.scoreSequence(table, prefix_buf[0..prefix_len], cand_buf[0..c_len], rt);
++                        std.debug.print("eos\t{s}\t{d}\n", .{ c.text, res.right_logp });
+                         right_applied[idx] = true;
+                         right_lps[idx] = res.right_logp;
+                         if (res.right_logp > max_right_lp) max_right_lp = res.right_logp;
+--- a/src/dev.zig
++++ b/src/dev.zig
+@@ -359,7 +359,21 @@
+         const composition = try compose(a, keys);
+         const parsed = try composition.parsed(a);
+         const segments = try composition.segments(a);
++        core.lexicon.inventory = cli.flag("--inventory");
++        if (!core.lexicon.inventory) std.debug.print("case\n", .{});
+         const results = try lexicon.decodeSegments(a, segments, parsed.pending, .{});
++        if (core.lexicon.inventory) {
++            var names: std.ArrayList([]const u8) = .empty;
++            for (results) |candidate| try names.append(a, candidate.text);
++            std.mem.sort([]const u8, names.items, {}, struct {
++                fn lt(_: void, x: []const u8, y: []const u8) bool {
++                    return std.mem.lessThan(u8, x, y);
++                }
++            }.lt);
++            for (names.items) |name| try cli.print("{s}\t", .{name});
++            try cli.print("\n", .{});
++            continue;
++        }
+         const done = Io.Timestamp.now(cli.io, .awake);
+         try cli.print("entries={d} user=0 load_ms=0 decode_ms={d}\n", .{ lexicon.entry_count, ms.of(started, done) });
+         for (results) |candidate| {
