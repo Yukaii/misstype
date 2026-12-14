@@ -142,6 +142,13 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   typing). See
   [the probe results](lab-notebook.md#where-the-next-sentence-gain-might-come-from-2026-12-14)
   and [toneless-first distillation](lab-notebook.md#toneless-first-distillation-into-msnm-v1-2026-12-14).
+- **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
+  toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
+  paths within the entry caps but failed word beam search. Raising the cap
+  and scoring trigrams during search both missed the quality and latency
+  targets. One substitution with all tones removed exposed a larger gap
+  (558/1,462 correct). See the [pipeline review](pipeline-review.md) for
+  stage timings, wasm allocation, experiments and next tests.
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /

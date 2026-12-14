@@ -1,0 +1,259 @@
+--- a/src/lexicon.zig
++++ b/src/lexicon.zig
+@@ -25,6 +25,66 @@
+ const Segment = composition_mod.Segment;
+ const Allocator = std.mem.Allocator;
+
++// Exclusive per-key wall time for the single-threaded research CLI.
++// Attribute all nested work to the outer English or recovery pass.
++pub const Meter = struct {
++    const Stage = enum { session, parse, split, search, recovery, trigram, neural, english };
++    var active = false;
++    var stage: Stage = .session;
++    var io: std.Io = undefined;
++    var last: std.Io.Timestamp = undefined;
++    var ns: [8]i64 = @splat(0);
++    // For the Han-only audit, observe actual zero-repair word edges.
++    // Reference reachability is independent of the scores used for pruning.
++    pub var target: []const u8 = "";
++    pub var main_pass = false;
++    pub var coverage: u8 = 0;
++    pub var scored = false;
++    pub var search_rank: usize = 0;
++    pub var tri_rank: usize = 0;
++
++    pub fn rank(out: []const Candidate) usize {
++        for (out, 1..) |c, i| if (std.mem.eql(u8, c.text, target)) return i;
++        return 0;
++    }
++
++    pub fn start(clock: std.Io) void {
++        io = clock;
++        ns = @splat(0);
++        active = true;
++        stage = .session;
++        last = std.Io.Timestamp.now(io, .awake);
++    }
++
++    fn tick() void {
++        const now = std.Io.Timestamp.now(io, .awake);
++        ns[@intFromEnum(stage)] += @intCast(last.durationTo(now).nanoseconds);
++        last = now;
++    }
++
++    pub fn enter(next: Stage) Stage {
++        const old = stage;
++        if (active and old != .english and old != .recovery) {
++            tick();
++            stage = next;
++        }
++        return old;
++    }
++
++    pub fn leave(old: Stage) void {
++        if (active and old != stage) {
++            tick();
++            stage = old;
++        }
++    }
++
++    pub fn end() void {
++        tick();
++        active = false;
++        std.debug.print("ns {d} {d} {d} {d} {d} {d} {d} {d}\n", .{ ns[0], ns[1], ns[2], ns[3], ns[4], ns[5], ns[6], ns[7] });
++    }
++};
++
+ pub const Entry = struct {
+     text: []const u8,
+     score: f64,
+@@ -1470,6 +1530,8 @@
+
+     /// Decode tone-terminated syllables plus an unsegmented pending key run.
+     pub fn decodeComposition(self: *const Lexicon, arena: Allocator, complete: []const Syllable, pending: []const u8, opts: DecodeOptions) ![]Candidate {
++        const outer = Meter.enter(.split);
++        defer Meter.leave(outer);
+         const tone_tolerance = opts.tone_tolerance;
+         var expanded: std.ArrayList([]const Syllable) = .empty;
+         var expanded_cost: std.ArrayList(f64) = .empty;
+@@ -1510,6 +1572,7 @@
+             }
+         }
+         defer _ = self.decode_scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
++        Meter.main_pass = Meter.target.len > 0;
+         var merger: Merger = .{ .lexicon = self, .arena = arena, .scratch = self.decode_scratch, .opts = opts };
+         for (expanded.items) |prefix| {
+             for (segment_options) |segmentation| {
+@@ -1540,12 +1603,15 @@
+                 }
+             }
+         }
++        Meter.main_pass = false;
+         // The experimental gate keeps all repair search off while a clean
+         // candidate exists; the recovery lane is repair search too.
+         if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
+             try self.recover(arena, &merger, tone_tolerance);
+         const out = merger.finish();
++        if (Meter.target.len > 0) Meter.search_rank = Meter.rank(out);
+         self.rerankTrigrams(out, opts.before, opts.after);
++        if (Meter.target.len > 0) Meter.tri_rank = Meter.rank(out);
+         if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
+         self.finalizeRecovered(out);
+         return out;
+@@ -1728,6 +1794,8 @@
+     /// the rest by their own score, and come with room of their own
+     /// (`recovery_room`), so no candidate of the decoder drops out.
+     fn recover(self: *const Lexicon, arena: Allocator, merger: *Merger, tone_tolerance: bool) !void {
++        const outer = Meter.enter(.recovery);
++        defer Meter.leave(outer);
+         const top = merger.best() orelse return;
+         const split = merger.plain_split;
+         var lane_lexicon = self.*;
+@@ -2001,7 +2069,9 @@
+     /// Top candidates for syllables, best first.
+     pub fn decode(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, opts: DecodeOptions) ![]Candidate {
+         const out = try self.decodeRaw(arena, syllables, opts);
++        if (Meter.target.len > 0) Meter.search_rank = Meter.rank(out);
+         self.rerankTrigrams(out, opts.before, opts.after);
++        if (Meter.target.len > 0) Meter.tri_rank = Meter.rank(out);
+         if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
+         return out;
+     }
+@@ -2235,6 +2305,8 @@
+
+     /// Decode with caller-supplied reading options per syllable.
+     pub fn decodeOptions(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, options: []const []Option, user_lexicon_: ?*const UserLexicon, locked: ?*const UserLexicon, before: Before) ![]Candidate {
++        const outer = Meter.enter(.search);
++        defer Meter.leave(outer);
+         if (syllables.len == 0 or options.len != syllables.len) return &.{};
+         const context_rules = if (user_lexicon_) |u| try u.contextRules(arena) else null;
+         const settled_units = if (locked) |l| try l.settledUnits(arena) else null;
+@@ -2258,6 +2330,12 @@
+         // Word model: histories resolved once per span start, targets once per entry.
+         const model: ?word_model.Table = if (self.word_model != null and self.word_model_weight > 0) self.word_model.? else null;
+         const unk_id: u32 = if (model) |m| m.unknownId() else Entry.no_lm_id;
++        // One three-byte Han character per syllable, checked by the driver.
++        const audit = Meter.main_pass and syllables.len <= 64 and Meter.target.len == syllables.len * 3;
++        var capped: [65]bool = @splat(false);
++        var uncapped: [65]bool = @splat(false);
++        capped[0] = true;
++        uncapped[0] = true;
+         var model_history: [beam_width]u32 = undefined;
+         // Models built with a `<latin>` symbol (tools/word_lm.py) start a run
+         // that follows English or digits there; older models keep sentence
+@@ -2357,6 +2435,15 @@
+                             (if (syllables[start].tone != null) decode_clean_single_cap else self.decode_clean_toneless_cap)
+                         else
+                             decode_entries_per_node;
++                        if (audit and grown.repairs == 0 and uncapped[start]) {
++                            const wanted = Meter.target[start * 3 .. (end + 1) * 3];
++                            for (0..entry_len) |i| {
++                                if (!std.mem.eql(u8, entries.get(self, i).text, wanted)) continue;
++                                uncapped[end + 1] = true;
++                                if (i < cap and capped[start]) capped[end + 1] = true;
++                                break;
++                            }
++                        }
+                         if (start_need_span_key) {
+                             span_key.clearRetainingCapacity();
+                             for (grown.readings[0..grown.depth]) |id| {
+@@ -2516,6 +2603,10 @@
+             }.lt);
+             break :blk single_items.items;
+         } else paths[syllables.len].slice();
++        if (audit) {
++            const level: u8 = if (Meter.rank(final) > 0) 4 else if (capped[syllables.len]) 3 else if (uncapped[syllables.len]) 2 else 1;
++            Meter.coverage = @max(Meter.coverage, level);
++        }
+         const out = try arena.alloc(Candidate, final.len);
+         const runs = try arena.alloc(Range, 1);
+         runs[0] = Range.of(0, syllables.len);
+@@ -2536,6 +2627,8 @@
+     /// more repairs than the current top-1 (or flagged `recovered`) never
+     /// moves above top-1.
+     fn rerankTrigrams(self: *const Lexicon, out: []Candidate, before: Before, after: After) void {
++        const outer = Meter.enter(.trigram);
++        defer Meter.leave(outer);
+         if (out.len < 2 or self.word_model == null or self.word_model_weight <= 0) return;
+         const lat = self.word_model.?;
+         const same_bigram = self.rerank_model == null;
+@@ -2755,6 +2848,8 @@
+     /// (`MSNM v1`), preserving the recovery-lane guard and the winning run's top
+     /// score (so mixed Chinese/English splitting stays invariant).
+     fn rerankNeural(self: *const Lexicon, out: []Candidate, before: Before, after: After) void {
++        const outer = Meter.enter(.neural);
++        defer Meter.leave(outer);
+         if (out.len < 2 or self.neural_model == null or self.neural_eval == null or self.neural_weight <= 0) return;
+         // A 1-syllable run with no committed left word has no reliable char-LM
+         // context before `<latin>` either (corpus `<latin>` is dominated by
+@@ -2861,6 +2956,7 @@
+             const res = eval.scoreSequence(table, prefix_buf[0..prefix_len], cand_buf[0..c_len], null);
+             if (!c.recovered and c.score > best_before) best_before = c.score;
+             c.score += w_nn * res.body_logp;
++            if (Meter.target.len > 0 and std.mem.eql(u8, c.text, Meter.target)) Meter.scored = true;
+             rescored_mask[idx] = true;
+             if (!c.recovered) {
+                 any_rescored = true;
+--- a/src/session.zig
++++ b/src/session.zig
+@@ -1403,6 +1403,8 @@
+         self.candidates = live.candidates;
+         self.complete_texts = &.{};
+         if (settings.mixed_english and self.composition.caret == null) if (self.engine.englishLexicon()) |english| {
++            const outer = lexicon_mod.Meter.enter(.english);
++            defer lexicon_mod.Meter.leave(outer);
+             if (try english_mod.applyEnglish(dec, a, live.candidates, self.composition.keys(), english, settings.fuzzyRepair(), settings.tone_tolerance, user_lex)) |mixed| {
+                 self.candidates = mixed.candidates;
+                 self.complete_texts = mixed.complete_texts;
+@@ -1492,6 +1494,8 @@
+     fn livePreview(self: *Session, a: Allocator, user_lex: ?*const UserLexicon) !Live {
+         const settings = self.settings;
+         const dec = self.decoder();
++        const outer = lexicon_mod.Meter.enter(.parse);
++        defer lexicon_mod.Meter.leave(outer);
+         const pending = (try self.composition.parsed(a)).pending;
+         const cut = try dec.livePendingCut(a, pending, settings.fuzzyRepair(), settings.tone_tolerance);
+         const clean_cut = if (settings.fuzzyRepair()) try dec.livePendingCut(a, pending, false, settings.tone_tolerance) else cut;
+--- a/src/dev.zig
++++ b/src/dev.zig
+@@ -351,7 +351,14 @@
+     defer arena.deinit();
+     var lines = std.mem.splitScalar(u8, data, '\n');
+     while (lines.next()) |raw_line| {
+-        const keys = std.mem.trimEnd(u8, raw_line, "\r");
++        const meter = core.lexicon.Meter;
++        var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw_line, "\r"), '\t');
++        const keys = fields.next().?;
++        meter.target = fields.next() orelse "";
++        meter.coverage = 0;
++        meter.scored = false;
++        meter.search_rank = 0;
++        meter.tri_rank = 0;
+         if (keys.len == 0) continue;
+         _ = arena.reset(.{ .retain_with_limit = 256 * 1024 });
+         const a = arena.allocator();
+@@ -360,6 +367,9 @@
+         const parsed = try composition.parsed(a);
+         const segments = try composition.segments(a);
+         const results = try lexicon.decodeSegments(a, segments, parsed.pending, .{});
++        if (meter.target.len > 0) {
++            std.debug.print("audit {d} {d} {d} {d} {d}\n", .{ meter.coverage, meter.search_rank, meter.tri_rank, @intFromBool(meter.scored), meter.rank(results) });
++        }
+         const done = Io.Timestamp.now(cli.io, .awake);
+         try cli.print("entries={d} user=0 load_ms=0 decode_ms={d}\n", .{ lexicon.entry_count, ms.of(started, done) });
+         for (results) |candidate| {
+@@ -577,12 +587,14 @@
+         clock += 0.2;
+         var buf: [2]session_mod.KeyEvent = undefined;
+         const started = Io.Timestamp.now(cli.io, .awake);
++        core.lexicon.Meter.start(cli.io);
+         var commit: ?[]const u8 = null;
+         for (traceEvents(label, clock, &buf)) |event| {
+             const result = try session.handle(event);
+             if (result.commit) |text| commit = try a.dupe(u8, text);
+         }
+         const ms = @as(f64, @floatFromInt(started.durationTo(Io.Timestamp.now(cli.io, .awake)).nanoseconds)) / 1e6;
++        core.lexicon.Meter.end();
+         try typed.ms.append(a, ms);
+         if (trace_out) try cli.print("time\t{d}\t{d:.1}\n", .{ count, ms });
+         const view = try session.view();

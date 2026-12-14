@@ -1,0 +1,53 @@
+--- a/src/lexicon.zig
++++ b/src/lexicon.zig
+@@ -2234,6 +2234,14 @@
+     };
+
++    // Research build. Use the same embedded table at search time, with
++    // sentence start history only. Preserve both kinds of left context.
++    fn earlyTrigram(self: *const Lexicon, before: Before, syllables: []const Syllable) ?trigram_lm.Table {
++        if (before != .start or self.rerank_model != null or self.word_model_weight <= 0) return null;
++        for (syllables) |s| if (s.tone != null) return null;
++        return (self.word_model orelse return null).trigramTable();
++    }
++
+     /// Decode with caller-supplied reading options per syllable.
+     pub fn decodeOptions(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, options: []const []Option, user_lexicon_: ?*const UserLexicon, locked: ?*const UserLexicon, before: Before) ![]Candidate {
+         if (syllables.len == 0 or options.len != syllables.len) return &.{};
+         const context_rules = if (user_lexicon_) |u| try u.contextRules(arena) else null;
+@@ -2258,6 +2266,7 @@
+         // Word model: histories resolved once per span start, targets once per entry.
+         const model: ?word_model.Table = if (self.word_model != null and self.word_model_weight > 0) self.word_model.? else null;
+         const unk_id: u32 = if (model) |m| m.unknownId() else Entry.no_lm_id;
++        const early = self.earlyTrigram(before, syllables);
+         var model_history: [beam_width]u32 = undefined;
+         // Models built with a `<latin>` symbol (tools/word_lm.py) start a run
+         // that follows English or digits there; older models keep sentence
+@@ -2475,7 +2484,16 @@
+                                             cached_lp = lp;
+                                             break :blk lp;
+                                         };
+-                                        language_score = entry.score + self.word_model_weight * (log_p - entry.score);
++                                        var lp = log_p;
++                                        if (early) |tri| {
++                                            const spans = prefix.alignment;
++                                            if (spans.len > 0) {
++                                                const prev = if (spans.len == 1) start_history else spans[spans.len - 2].lm;
++                                                const h2 = if (prev == Span.no_lm) unk_id else prev;
++                                                lp = @log(tri.triConditionalWithBi(h2, h_id, target_id.?, @exp(log_p)));
++                                            }
++                                        }
++                                        language_score = entry.score + self.word_model_weight * (lp - entry.score);
+                                     }
+                                 }
+                                 if (self.homophoneInSearch() and previous_words[index].len > 0)
+@@ -2685,7 +2703,8 @@
+                     s_tri += tri_lp;
+                 }
+                 const w_tri = if (self.rerank_trigram_weight > 0 and before != .latin) self.rerank_trigram_weight else w;
+-                base_score += w * (s_tri - s_lat);
++                // Only add the replacement term when search used bigrams.
++                if (self.earlyTrigram(before, c.syllables) == null) base_score += w * (s_tri - s_lat);
+                 var extra_right: f64 = 0;
+                 if (w_tri != w) {
+                     extra_right += (w_tri - w) * s_tri;
