@@ -217,6 +217,42 @@ const Cli = struct {
         if (std.c.getenv("MISSTYPE_TONELESS_CAP")) |n| {
             lexicon.decode_clean_toneless_cap = try std.fmt.parseInt(usize, std.mem.span(n), 10);
         }
+        if (std.c.getenv("MISSTYPE_TONELESS_SEARCH")) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "0")) {
+                lexicon.toneless_prune_lm = 0;
+                lexicon.toneless_prune_trigram = false;
+                lexicon.toneless_prune_cap = 0;
+                lexicon.toneless_neural_max_cands = 0;
+                lexicon.toneless_neural_margin = 0;
+                lexicon.toneless_neural_right_margin = 0;
+                lexicon.toneless_neural_weight = 0;
+                lexicon.toneless_neural_eos_weight = 0;
+            }
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_PRUNE_LM")) |v| {
+            lexicon.toneless_prune_lm = try std.fmt.parseFloat(f64, std.mem.span(v));
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_PRUNE_TRI")) |v| {
+            lexicon.toneless_prune_trigram = !std.mem.eql(u8, std.mem.span(v), "0");
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_PRUNE_CAP")) |v| {
+            lexicon.toneless_prune_cap = try std.fmt.parseInt(usize, std.mem.span(v), 10);
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_NN_MAX")) |v| {
+            lexicon.toneless_neural_max_cands = try std.fmt.parseInt(usize, std.mem.span(v), 10);
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_NN_MARGIN")) |v| {
+            lexicon.toneless_neural_margin = try std.fmt.parseFloat(f64, std.mem.span(v));
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_NN_RM")) |v| {
+            lexicon.toneless_neural_right_margin = try std.fmt.parseFloat(f64, std.mem.span(v));
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_NN_WEIGHT")) |v| {
+            lexicon.toneless_neural_weight = try std.fmt.parseFloat(f64, std.mem.span(v));
+        }
+        if (std.c.getenv("MISSTYPE_TONELESS_NN_EOS")) |v| {
+            lexicon.toneless_neural_eos_weight = try std.fmt.parseFloat(f64, std.mem.span(v));
+        }
         return lexicon;
     }
 

@@ -180,3 +180,69 @@ If the locked configuration fails any primary threshold on `v4`, reject the
 change, save a replayable patch and all scripts under
 `tools/probes/toneless-search/`, and revert production `core-zig/` and
 `Resources/` to baseline. Do not retune or re-open `v4`.
+
+---
+
+## Dev exploration and config lock (spent dev `v1-val` + `v2` + `v3`, `N = 2,688`; `v4` still sealed)
+
+Exactly 5 configurations were explored on the combined spent dev data (`v1-val`
+640 + `v2` 1,024 + `v3` 1,024 = `2,688` documents, `48,384` decodes, `5,376`
+sessions). Zero metrics have been computed on sealed `v4`.
+
+### All 5 explored dev configurations (`N = 2,688`, baseline `bare/clean = 1,905 / 2,158 / 2,290`)
+
+| # | Config | Description | `bare/clean Δ@1` (`v1`/`v2`/`v3`, `W/L`, `p`) | `bare/clean Δ@4 / Δ@16` | `bare` slips Δ@1 (`nb`/`tr`/`del`/`ins`) | `toned`/`partial` (12 rows) | Dev sessions Δ (`unr`/`picks`/`fix`/`sw`) | A/B p95 off / on | Peak med off / on | Dev gate |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | Off-switch (`=0`) | `MISSTYPE_TONELESS_SEARCH=0` (with batched MSNM `scoreBatch`) | `+0` (`+0`/`+0`/`+0`, `0/0`) | `+0` / `+0` | `0/0/0/0` | `0W/0L` | `0/0/0/+0` (byte-identical) | `+1.37%` / `+1.11%` (3r) | `-2.16` / `-0.03 MB` | Parity OK |
+| 1 | `cfg1-h1-reach` | Pure H1: batched MSNM `k=10, m=6.0, rm=2.5` (no H2 pruning) | `+7` (`+1`/`+3`/`+3`, `7W/0L`, `0.0156`) | `+30` / `+0` | **`-2`**/`+5`/`+0`/`+2` | `0W/0L` | `+0/-19/-867/+0` | `+2.39%` / `+5.26%` (3r) | `-2.18` / `-0.26 MB` | Disq. (`nb -2`, `te unr +1`) |
+| 2 | `cfg2-h2-bi-prune` | Pure H2 (bigram, pre-fix): `prune_lm=1.0`, baseline final score/MSNM | `-1` (`+0`/`-3`/`+2`, `23W/24L`, `1`) | `+19` / `+56` (`71/15`) | `+3`/`+0`/`+4`/`+11` | `0W/0L` | `-5/-25/-1,449/+0` | — | — | Disq. (bug) |
+| 3 | `cfg3-h2-tri-prune` | Pure H2 (trigram, pre-fix): `prune_lm=1.0, tri=1` all splits | `+8` (`+0`/`+1`/`+7`, `33W/25L`, `0.358`) | `+19` / `+73` (`83/10`) | `+2`/`+6`/`+2`/`+13` | `0W/0L` | `-3/-45/-1,126/+0` | `+7.33%` / **`+15.03%`** (3r) | `-1.95` / `-0.30 MB` | Disq. (p95, bug) |
+| 4 | `cfg4-h1h2-pure` | Fixed `sameText` tie-break + H2 (`prune_lm=0.90`, primary tri) + H1 (`k=10, m=6.0, rm=2.5`, `w_nn=0.40`) | `+35` (`+7`/`+11`/`+17`, `37W/2L`, `2.84e-9`) | `+70` / `+71` (`77/6`) | `+3`/`+25`/`+4`/`+9` | `0W/0L` | `-1/-105/-2,442/+0` | `+5.91%` / **`+13.44%`** (3r) | `-1.20` / `+1.51 MB` | Disq. (`mixed_on` p95) |
+| 5 | **`h1h2-fast` (locked)** | **Top-2 split H2 (`prune_lm=0.90`, primary tri + `cap=10`) + H1 (`k=10, m=6.0, rm=2.0, w_nn=0.55, w_neos=0.20`)** | **`+50` (`+13`/`+13`/`+24`, `71W/21L`, `1.62e-7`)** | **`+80` / `+87` (`96/9`, `1.63e-19`)** | **`+39`/`+37`/`+14`/`+66`** | **`0W/0L`** | **`-13/-186/-4,165/+0`** | **`+3.72%` / `+7.00%` (5r)** | **`-1.80` / `+0.34 MB`** | **PASS & LOCK** |
+
+Key diagnostic findings during dev exploration:
+- **Configs 2–3 isolated a `sameText` tie-breaking bug** in `Beam.add` and
+  `Merger.insert`: when `prune_score` tied across two readings of the same
+  polyphonic character (e.g., `上` `ㄕㄤˇ` vs `ㄕㄤˋ`), deduplicating on
+  `exist_key >= cand_key` discarded the higher-`entry.score` reading. Breaking
+  `prune_score` ties by `score` eliminated 23 bogus `@1` losses (`37W/2L` in
+  Config 4).
+- **Scoping H2 pruning to the top-2 splits (`merger.budget >= 11`)** plus exact
+  uncached-node KV cache checks in `scoreBatch` cut `mixed_on` p95 from
+  `+13.44%` (Config 4) down to **`+7.00%`** (`+3.72%` mixed-off, 5 interleaved
+  reps) while preserving the full `@16` recall gain (`+87` with primary-split
+  `cap = 10`).
+- **H1 + H2 synergy**: `cfg1-h1-reach` alone gained only `+7` (`7W/0L`) on
+  baseline `@16` (and failed dev gates on `bare/neighbor -2` and `typing_eval`
+  `unreachable +1`). Pairing H2's `+87 @16` rescue with H1's wider batched MSNM
+  reach (`k=10, m=6.0, rm=2.0, w_nn=0.55, w_neos=0.20`) lifted `bare/clean @1`
+  to **`+50`** (`71W/21L`, `p = 1.62e-7`) and all four bare slip rows
+  (`+39/+37/+14/+66`, all `p <= 0.0013`) while preserving `0W/0L` across all
+  12 `toned/*` and `partial/*` rows and `0W/0L` across `mixed` and `typo_reach`.
+
+### Dev regression & A/B checks for locked `h1h2-fast` (pre-v4)
+
+- **`typing_eval` (`12,600` cases, 2 seeds, model on)**: `zh` exact
+  `7,645 -> 7,684` (`+39`, `51W/12L`, `p = 7.46e-7`), `picks/100` `0.914 ->
+  0.859`, `fix_keys` `0.250 -> 0.237`, `unreachable` `566 -> 562` (`-4`; `6`
+  gained / `2` lost), total reached `zh` picks `515 -> 484` (`49` fewer / `12`
+  more on both-reached); every persona has `wins >= losses` (`zh/clean-toneless`
+  `14/4`, `zh/toneless` `17/5`, `zh/sloppy` `18/2`, `zh/measured` `1/0`,
+  `zh/partial-tones` `1/1`, all other `zh` and all 9 `mixed` personas `0/0`).
+- **`typo_reach` (`2,800` cases, 7 classes)**: `0W/0L` across all 7 classes.
+- **Interleaved fresh-process A/B (`5` reps, ReleaseFast arm64, `42,620`-label
+  `bench_zh`)**:
+  - `mixed_off`: median p95 `1.282250 -> 1.330000 ms` (`+47.75 us`, `+3.72%`,
+    paired med `+44.92 us`), peak med `26.788 -> 24.986 MB` (`-1.802 MB`, max
+    `28.492 -> 29.524 MB`, `+1.032 MB`).
+  - `mixed_on`: median p95 `1.568292 -> 1.678125 ms` (`+109.83 us`, `+7.00%`,
+    paired med `+111.54 us`), peak med `34.276 -> 34.620 MB` (`+0.344 MB`, max
+    `35.996 -> 35.390 MB`, `-0.606 MB`).
+- **Off-switch parity (`MISSTYPE_TONELESS_SEARCH=0`)**: byte-identical to
+  baseline across all `48,384` dev decodes (`v1-val`, `v2`, `v3`) and `5,376`
+  dev sessions.
+- **Model file**: `56,345,056` B (`+0` B).
+
+Under the pre-registered dev selection rule, **`h1h2-fast` locks** as the sole
+configuration evaluated once on sealed `v4`.
+
