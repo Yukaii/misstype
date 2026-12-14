@@ -5,11 +5,111 @@ Part 11 targets final **top-K candidate ordering** (`K <= 10`) on top of Part 9/
 from production `e463141` (v0.7.2) with `Resources/word_model.bin` (`56,345,056` B,
 SHA-256 `c7b67ed4...`) frozen.
 
-> **Status (dev-only phase):** Sealed v6 construction hit a stop condition because
-> `v1`–`v5` (`3,389` domains) already cover ~`99.5%` of Tier-0 documents per HPLT
-> `zho_Hant` shard, leaving `< 2,048` strictly domain-disjoint documents across
-> `01680 + 01685 + 01690`. No v6 split has been built, registered, or inspected;
-> pre-registration and dev-lock await the maintainer's v6 rule.
+## Pre-registration (fixed before any v6 metric)
+
+### Hypothesis
+
+On eligible pure toneless runs (same eligibility as Part 9: `word_model` active,
+`pure_run`, `recover`, non-Latin boundaries `before != .latin` and `after != .latin`,
+`syllables.len >= 4`, every syllable untoned), a better final ordering of the top-K
+candidates (`K <= 10`) applied on top of the `h1h2-fast` search — specifically,
+decomposing static lexicon `entry.score` into context-free unigram frequency
+(`best_uni`) vs polyphone reading prior (`reading_prior = entry.score - best_uni`),
+down-weighting only `best_uni` while preserving `reading_prior`, and pairing with
+calibrated word-trigram and batched MSNM weights — raises `bare/clean @1` versus
+**production `e463141`** without hurting toned or partial-tone input, sessions,
+`typing_eval`, or latency/memory budgets. Zero new model training and zero changes
+under `Resources/`.
+
+### Sealed v6 confirmation split (`N = 2,048`, rule A: text-disjoint, domains may repeat)
+
+Under strict cross-split domain disjointness against `v1`–`v5` (`3,389` domains,
+already covering `~99.5%` of Tier-0 documents per HPLT `zho_Hant` shard), all three
+candidate shards (`01680 + 01685 + 01690`) yielded far fewer than `2,048` documents.
+Accordingly, v6 was built by `tools/probes/toneless-order/build_v6_split.py` under
+**rule A (text-disjoint, domains may repeat)** from the union of unused HPLT 2.0
+`zho_Hant` shards `01680 + 01685` (pinned revision
+`d1324a5283f762ee62c2a5c81de08fc6450ea540`, registered in
+`third_party/HPLT/sources.json` as `v6 evaluation only, never training`; shard
+`01690` was not needed and remains unused):
+
+- **Pure Tier-0 native Taiwan document filter** (`classify_taiwan_doc == 0`):
+  `40,294` Tier-0 docs (`01680`: `19,890`; `01685`: `20,404`), `12` exact duplicate
+  docs skipped, `40,235` eligible after sentence filters (`6 <= len <= 12`,
+  `readings_for`, `variants_with_insert`).
+- **Websites may repeat across splits (`v6` shares `423` of its `613` domains with
+  `v1`/`v3-dev`/`v4-dev`/`v5`), capped at `8` sentences per domain** across both
+  shards (`actual max = 8`, `613` unique domains).
+- **Strict text exclusion (zero shared documents or 6-char text/inventory windows)**:
+  exact document SHA exclusion, exact sentence and six-character sliding-window +
+  unranked `--inventory` merger-candidate exclusion (`4,428,059` prior excluded
+  windows covering `typing_corpus.tsv` [`556`], `cursor_replay.py` [`80`], Common
+  Voice `validated_sentences.tsv` [`20,786`], `exclude.txt` [`3,494`],
+  `tw_news`/`tw_chat`, `tools/eval/external_v1.json`, `400` common lexicon words,
+  `276,979` distillation mined train/val strings, exact `v1` [`3,664`], rebuilt
+  `v3-dev` [`1,024`], rebuilt `v4-dev` [`1,024`], and exact `v5` [`2,048`]), plus
+  self-deduplication across all chosen v6 documents.
+  *Note on `v2`:* `.cache/ranking-v2/confirmation.jsonl` and source shard `01655`
+  were deleted with an earlier worktree and are unrecoverable locally offline; `v2`
+  was also excluded from Part 11 dev exploration.
+- Seed `801223`, identical 18 conditions (`36,864` decodes) and `4,096` mixed-enabled
+  sessions (`bare/clean` + `bare/neighbor`) as Part 10's `v5`. Zero v6 rankings have
+  been computed.
+
+| Artifact | Details | SHA-256 |
+|---|---|---|
+| Source shard `01680` | `zho_Hant/train-01680-of-01722.parquet`, `346,885,268` B | `f114377200ddd661a6cc2272f0418153368d843cdddb427bf4714d53f3ec9c48` |
+| Source shard `01685` | `zho_Hant/train-01685-of-01722.parquet`, `341,700,487` B | `da1ff462fe1e8bfeeedcdf38601d1b9eeecb894d6f8bfc2d68d3d145ce93d10a` |
+| **Sealed v6 confirmation** | **`2,048` docs, `613` domains (cap `8`, max `8`), seed `801223`, rule A** | **`d5531e423099a054d83e7399d339b7d2c55e40a105513410edc165b82c0f6ef8`** |
+| Shipped model (frozen) | `Resources/word_model.bin`, `56,345,056` B, weight `0.5` | `c7b67ed4ccd36f369f9cc0d8af764dfdfd9a98d294c6fff398e1d202a1d355c7` |
+
+### Dev selection rule
+
+Explore at most **5** real Zig configurations on combined spent dev (`v1-val` 640 +
+`v3-dev` 1,024 + `v4-dev` 1,024 + `v5` 2,048 = `4,736` docs across all 18 conditions
++ `9,472` sessions), recording every explored configuration including failures.
+Disqualify any configuration failing dev safety gates vs `e463141`:
+- any net `@1` loss on any of the 12 `toned/*` or `partial/*` rows,
+- dev session `unreachable` increase `> +10` or any false English switch increase,
+- `typing_eval` (ReleaseFast, model on) any persona group with a significant `@1`
+  regression (`p < 0.05`) or `mixed` regression,
+- interleaved fresh-process A/B (`>= 5` reps, `run_ab_bench.py`) median `p95 > +10%`
+  in `mixed_off` or `mixed_on`, or peak memory `> +5 MB`,
+- off-switch parity failure (`MISSTYPE_TONELESS_SEARCH=0` vs `e463141`, and
+  `MISSTYPE_TONELESS_ORDER=0` vs `h1h2-fast`) on dev decodes and sessions.
+
+Among qualifying configs, lock the one with the highest combined dev `bare/clean @1`
+net gain vs `e463141` (breaking ties by higher `bare/clean @1` win/loss ratio, then
+lower dev session `unreachable`, then simpler parameter set). Commit the locked
+config into `core-zig/` before creating `.cache/ranking-v6/v6.started` and running
+`v6` **exactly once**.
+
+### Pre-registered pass thresholds on sealed v6 (`N = 2,048`, vs production `e463141`; all must hold)
+
+1. **Primary (`bare/clean @1`)**: net gain **`>= +31` rows (`>= 1.5%` of `2,048`)**
+   AND exact two-sided McNemar **`p < 0.01`**.
+2. **Toned and partial safety (12 rows)**: net `@1 >= 0` in every `toned/*` and
+   `partial/*` row.
+3. **v6 sessions (`4,096` mixed-enabled `bare/clean` + `bare/neighbor`)**:
+   `unreachable` increase **`<= +10`**; false English switches **not increased (`<= +0`)**.
+4. **`typing_eval` (`--baseline tools/baseline/typing_eval.json`, ReleaseFast, model on
+   as in Part 10)**: no persona group with a significant `@1` regression (`p < 0.05`);
+   `mixed` unchanged or better.
+5. **Interleaved fresh-process A/B (`>= 5` reps, `run_ab_bench.py`)**: median `p95`
+   **`<= +10%`** in both `mixed_off` and `mixed_on` vs `e463141`; peak memory
+   **`<= +5 MB`**.
+
+### Stop rule
+
+Failing **any** of thresholds 1–5 → **REJECT**; no second attempt on `v6`.
+- **REJECTED**: revert `core-zig/` to byte-identical `e463141`; save the locked patch
+  to `tools/probes/toneless-order/`.
+- **ACCEPTED**: keep in `core-zig/` default-on with `MISSTYPE_TONELESS_ORDER=0` (and
+  `MISSTYPE_TONELESS_SEARCH=0`) as off switches; prove off-switch byte parity; run
+  `zig build test`, `compare.sh`, `parity.sh`, `replay.sh`; regenerate goldens only
+  if default-on output changes them, listing every change and why.
+- Either way: update `docs/status.md` and `docs/lab-notebook.md`, and commit all
+  scripts to `tools/probes/toneless-order/`.
 
 ---
 
