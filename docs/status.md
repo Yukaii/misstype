@@ -103,7 +103,22 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   `clean-toneless` +0.4 pp, `toneless` +0.3 pp, 120 fewer / 69 more picks with
   LM, 0/0 without LM; `mixed:no-switch` 74.3 / 70.6 % with CER -0.4 pp,
   `mixed-holdout` +0.1 pp), interleaved A/B `bench_zh` p95 1.309 -> 1.305 ms
-  and peak footprint 27.00 -> 26.97 MB mixed off) with
+  and peak footprint 27.00 -> 26.97 MB mixed off; followed on 2026-12-14 by
+  toneless-first offline distillation of the embedded 3.65 MB int8 `MSNM v1`
+  reranker from an offline training-time Apache-2.0 7B teacher over 100k fresh
+  close-candidate lists (`tools/distill_mine.py`, `tools/distill_teacher.py`,
+  `tools/distill_train.py`, packed with `tools/trigram_lm.py pack`, exact same
+  58,657,484-byte `Resources/word_model.bin`, zero core or latency change):
+  `first_choice_eval` ALL 91.31 -> 91.51 % toned (+0.20 pp, 11W/6L, p=0.332)
+  and 79.61 -> 80.79 % toneless (+1.18 pp, 37W/8L, McNemar p=0.000015;
+  `cv-legacy` 76.80 -> 77.90 %, `corpus:holdout` 88.56 -> 91.10 %),
+  `typing_eval` `zh` holdout 85.8 -> 86.3 % (`clean-toneless` 90.9 -> 92.1 %,
+  `toneless` 80.1 -> 81.1 %, `clean-partial-tones` 95.0 -> 95.5 %,
+  `partial-tones` 82.9 -> 83.4 %, 75 fewer / 44 more picks vs matched control's
+  115 fewer / 147 more; mixed English 0.0 regression across all splits),
+  interleaved A/B `bench_zh` p95 1.314 -> 1.307 ms mixed off / 1.604 -> 1.596 ms
+  mixed on, max peak footprint 29.87 -> 28.31 MB off / 35.19 -> 33.90 MB on;
+  trigram pruning rejected because 8M/2M regressed `mixed-holdout` -0.9 pp) with
   `place_names.tsv` (33,802 Taiwan road, village and district names, Open
   Government Data License v1), which the core loads only together with the
   model; macOS and Linux bundle both, the web demo does not.
@@ -117,16 +132,16 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   maintainer's typing: tones chosen per run (most runs toned, a tenth
   toneless), ~0.9 % of keys noticed slips fixed at once. The other personas
   stay as assumptions for comparison.
-- **Ranking research (2026-12-14)**. On the current model, 104 of 166
-  recoverable toned misses and 148 of 342 toneless misses are already at
-  rank 2. Letting the neural scorer consider 16 candidates gained one net
-  sentence across both modes. A local 7B teacher gained 20 / 84 sentences
-  on close candidates, but the short distilled continuation tied its
-  label-only control within one sentence per mode. Hard pruning and growing
-  the student failed the quality or latency gates. Next experiment for
-  ranking is to train on the current model's close pairs with both teacher
-  wins and false promotions represented. No shipped changes. See
-  [the probe results](lab-notebook.md#where-the-next-sentence-gain-might-come-from-2026-12-14).
+- **Ranking research (2026-12-14)**. On the `cdee2a3` model, 104 of 166
+  recoverable toned misses and 148 of 342 toneless misses were already at
+  rank 2; a local 7B teacher gained 20 / 84 sentences on close candidates,
+  while a 128-step continuation tied its control. Follow-up toneless-first
+  distillation over 100k mined close-candidate lists shipped above (+1.18 pp
+  toneless, `p = 0.000015`, +0.20 pp toned, 75 fewer / 44 more `typing_eval`
+  picks, beating its matched hard-label control on both accuracy and real
+  typing). See
+  [the probe results](lab-notebook.md#where-the-next-sentence-gain-might-come-from-2026-12-14)
+  and [toneless-first distillation](lab-notebook.md#toneless-first-distillation-into-msnm-v1-2026-12-14).
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /

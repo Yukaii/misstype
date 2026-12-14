@@ -3571,3 +3571,145 @@ export MISSTYPE_NEURAL_MAX_CANDS=4 MISSTYPE_NEURAL_MARGIN=2.6
 python3 tools/first_choice_eval.py --save .cache/compact.json
 python3 tools/probe_forgiving.py
 ```
+
+
+## Toneless-first distillation into `MSNM v1` (2026-12-14)
+
+Hypothesis: mining ~100k fresh in-gate close-candidate lists from pure Tier-0
+Taiwan training clauses under the current interpolated `MSTL v2 + MSNM v1`
+decoder (weighted >2:1 toneless over toned, including partial-tone input,
+preserving all shipped misses, false promotions, and teacher disagreements),
+scoring them offline with the Taiwan-anchored Apache-2.0 Qwen2.5-7B-4bit
+teacher (`ln P_7B(candidate + "。" | "臺灣：")`), and training the exact same
+3.65 MB int8 4-layer `MSNM v1` student for thousands of steps with listwise
+KD + MWER + a pure Tier-0 causal LM anchor can recover >=1.0 pp toneless
+accuracy at zero size, memory, or latency cost—and beat a step-matched
+hard-label control.
+
+### Data mining and strict exclusion (`tools/distill_mine.py`)
+
+- Source: 16 pure Tier-0 native Taiwan HPLT shards (`t0_01460`..`t0_01630` for
+  training; disjoint shard `t0_01640` held back as a natural-distribution
+  validation set). Clause lengths 4–15 pure Han characters.
+- Exclusions: built from `tools/eval/typing_corpus.tsv` (556 sentences),
+  `tools/cursor_replay.py` (80 sentences), all rows of Common Voice
+  `validated_sentences.tsv` (20,786 sentences, covering `cv-legacy` and
+  `external_v1`), and the prior `exclude.txt` (3,494 runs): 23,939 exact
+  strings, 37,131 8-character sliding-window substrings, and 6,442 6–7
+  character substrings. Both reference text and every candidate string in
+  every mined N-best list were filtered (1,700 exact, 195 8-gram, 401
+  6–7-char, and 23 candidate-level rejections; 498 cross-shard/val-overlap
+  deduplications). Independent post-mine audit confirmed **0 exact hits and
+  0 8-character overlaps** across all 262,765 training candidate slots vs all
+  2,556 evaluation texts (3,408 8-grams).
+- Two-pass mining on 450,000 decoded training clauses (175,448 in-gate where
+  `rerankNeural` fires on >=2 clean candidates within 3.2 nats, top-5) kept
+  105,944 unique lists (first 100,000 teacher-scored):
+  - **100,000 training lists**: 55,105 toneless (55.1 %), 25,381 partial-tone
+    (25.4 %, 15–55 % tones kept), 19,514 toned (19.5 %); **toneless:toned =
+    2.82:1**; includes 35,449 shipped misses (4,500+ neural false promotions
+    where base was right and shipped MSNM v1 was wrong) and 20,811 pure
+    teacher disagreements (all retained).
+  - **4,209 natural held-back validation lists** (`t0_01640`, un-oversampled):
+    2,472 toneless, 1,083 partial-tone, 654 toned; 905 shipped misses, 127
+    false promotions.
+
+### Offline 7B teacher scoring (`tools/distill_teacher.py`)
+
+- Local cached Apache-2.0 `mlx-community/Qwen2.5-7B-4bit` snapshot
+  `fd815ff0a73b` (`HF_HUB_OFFLINE=1`, training time only, never shipped).
+- Compiled fixed-shape (`N=96`) packed prefix-trie scorer with precomputed
+  `"臺灣："` KV cache (verified `mean_diff = 0.011` nats vs standard forward,
+  8.9 lists/s, 22.0 cand/s, 92 % fill; 262,091 unique strings scored).
+- On the 4,209 natural held-back validation lists, `base + 0.50 * teacher`
+  lifted accuracy over shipped `MSTL v2 + MSNM v1` from 81.50 -> 86.24 %
+  toned (+4.74 pp), 77.01 -> 84.86 % partial (+7.85 pp), and 78.36 -> 84.51 %
+  toneless (+6.15 pp); ensembling the frozen shipped Taiwan student with the
+  teacher (`base + s_old + 0.80 * teacher`) reached 87.46 / 85.96 / 84.99 %.
+
+### Training recipe and student vs control (`tools/distill_train.py`)
+
+- Architecture: exact `MSNM v1` (`vocab=4608, d=256, L=4, H=4, ff=640`,
+  3,651,092 bytes per-row int8), initialized from the shipped float checkpoint
+  (`char_lm_v2f_step1000.safetensors`, SHA-256 prefix `d58b103ebce3`).
+- Key findings across ablations (all evaluated at exact production
+  `w_nn = 0.40`):
+  - High LR (`1.5e-4`) or weak LM anchor (`lambda_lm = 0.25`) drifted
+    perplexity (`55.4 -> 66.5`), hurting toned (`-0.49 pp`).
+  - High soft-KD weight (`beta_kd = 0.80–0.90`) prevented oversampled-miss
+    pronoun collapse (`他 -> 她`) and kept `lm_ppl` tight (`55.5–56.7`),
+    reaching `+0.89–0.93 pp` toneless (`p = 0.0005–0.0008`), while pure
+    hard-label controls overfitted oversampled misses (crashing `corpus:dev`
+    toned by `-3.5 to -4.0 pp` and `mixed-holdout` by `-1.7 pp`).
+  - **Final winning recipe (`exp7_distill`, 4,500 steps, batch 64, AdamW
+    cosine `7e-5 -> 3e-6`, warmup 250, seed 42)**: balanced ensemble-teacher
+    listwise KD (`beta_kd = 0.45`, `F_T = s_base + 0.45 * s_old + 0.55 * t`,
+    `temp_fused = 1.25`), MWER (`alpha_mwer = 0.25`), 50/50 pure listwise
+    KD + CE (`alpha_pure = 0.30, temp_pure = 1.8`), Tier-0 causal LM anchor
+    (`lambda_lm = 0.35`, keeping `lm_ppl = 56.07` vs baseline `55.43`), and
+    slight margin calibration (`w_nn_train = 0.36, w_eos_train = 0.14` for
+    runtime `0.40 / 0.15`). Step 3,000 packed into `Resources/word_model.bin`
+    via `tools/trigram_lm.py pack`.
+- Learning curves (`.cache/exp7_distill_curve.jsonl` vs matched
+  `.cache/exp7_control_curve.jsonl`, identical data, batch order, LR, MWER,
+  and LM anchor):
+  - On held-back shard `t0_01640`, both climbed smoothly from step 0
+    (`78.12 %`, `ppl = 55.43`): at step 3,000, `distill` reached `79.16 %`
+    with `val_kl = 0.2834` and tight `lm_ppl = 56.07`, whereas `control`
+    drifted to `lm_ppl = 58.19` (`58.89` at step 4,500) with higher `val_kl =
+    0.2975`.
+  - On real evaluation (`first_choice_eval` ALL at `w_nn = 0.40`, and
+    `typing_eval` 12,600 cases), `exp7_distill` decisively beat `exp7_control`:
+    - `first_choice_eval` ALL (step 3,000): `distill` `91.51 %` toned /
+      `80.79 %` toneless (`37W/8L`, 4.63:1 ratio, `p = 0.000015`) vs `control`
+      `91.15 %` toned (`-0.36 pp` vs student) / `80.75 %` toneless (`49W/21L`,
+      2.33:1 ratio; `corpus:dev` collapsed `98.2 -> 94.7 %` toned and
+      `95.1 -> 92.9 %` toneless due to `他 -> 她` prior shift).
+    - `typing_eval` (12,600 cases, with LM): `distill` **75 FEWER / 44 MORE**
+      picks (net `+31`, exact `+65/-43`, `mixed` `0.0` delta) vs `control`
+      **115 FEWER / 147 MORE** picks (net `-32`, exact `+109/-145`,
+      `zh | dev -1.4 pp`, `ALL | mixed-holdout -1.7 pp`).
+
+### Optional trigram pruning decision
+
+Tested post-hoc trigram pruning (`tools/probe_prune.py`) paired with the
+distilled student (`exp7_distill_step3000.msnm`):
+- `8M / 2.5M` (58.66 MB, unpruned): `91.51 %` toned / **`80.79 %` toneless**
+  (`+1.18 pp`, `37W/8L`, `p = 0.000015`); `typing_eval` **75 FEWER / 44 MORE**,
+  `mixed-holdout` `56.7 %` (`0.0`).
+- `8M / 2.0M` (55.60 MB, `-3.05 MB`): `91.43 %` toned / `80.63 %` toneless
+  (`+1.02 pp`, `36W/11L`, `p = 0.0003`), **but** regressed `typing_eval`
+  `mixed-holdout` by `-0.9 pp` (`mixed:no-switch -1.3 pp`) and went net
+  negative on picks (`71 FEWER / 73 MORE`).
+- `8M / 1.0M` (48.19 MB, `-10.47 MB`): `91.39 %` toned / `80.26 %` toneless
+  (`+0.65 pp`, below the `+1.0 pp` target).
+- **Verdict**: pruning **not shipped**; keep exact 58,657,484-byte `8M / 2.5M`
+  `MSTL v2` with the distilled `MSNM v1` trailer.
+
+### Final measurements (`1569a70` -> `exp/climb-ranking-4`)
+
+ReleaseFast, Apple M3, `MISSTYPE_WORD_LM=Resources/word_model.bin`,
+`MISSTYPE_WORD_LM_WEIGHT=0.5`, default `MISSTYPE_RESOURCES`, offline,
+deterministic, no runtime LLM:
+
+| Metric | Baseline (`1569a70`) | Distilled (`exp/climb-ranking-4`) | Delta |
+|---|---:|---:|---:|
+| `Resources/word_model.bin` on disk | 58,657,484 B | **58,657,484 B** | +0 B |
+| `first_choice_eval` `ALL` toned (`@1 / @4 / @16`) | 91.31 / 96.83 / 98.05 % | **91.51 / 96.83 / 98.05 %** | +0.20 pp (11W/6L, p=0.332) |
+| `first_choice_eval` `ALL` toneless (`@1 / @4 / @16`) | 79.61 / 89.24 / 93.50 % | **80.79 / 89.48 / 93.50 %** | **+1.18 pp** (37W/8L, **p=0.000015**) |
+| `first_choice_eval` `corpus:dev` toned / toneless (`@1`) | 98.23 / 95.13 % | **97.79 / 95.58 %** | -0.44 / +0.44 pp |
+| `first_choice_eval` `corpus:holdout` toned / toneless (`@1`) | 97.03 / 88.56 % | **96.61 / 91.10 %** | -0.42 / **+2.54 pp** |
+| `first_choice_eval` `cv-legacy` toned / toneless (`@1`) | 89.85 / 76.80 % | **90.20 / 77.90 %** | +0.35 / **+1.10 pp** (28W/6L, p=0.0002) |
+| `probe_forgiving` (1,462 sents) `toned` / `partial_25` / `toneless` | 1358 / 1253 / 1211 | **1357 / 1259 / 1226** | -1 / +6 / **+15** |
+| `probe_forgiving` `typo_sub1` / `typo_mixed1` / `typo_tone1` (`@1`) | 1189 / 1190 / 1225 | **1193 / 1194 / 1227** | +4 / +4 / +2 |
+| `typo_reach --words 400` (2,800 cases, 7 classes) | 0/0/0/56/32/112/68 | **0/0/0/56/32/112/68** | 0 flips |
+| `typing_eval` `zh \| dev` / `holdout` exact % (picks/100) | 87.5 (0.85) / 85.8 (1.24) | **87.5 (0.82) / 86.3 (1.16)** | +0.0 (-0.03) / **+0.5 (-0.08)** |
+| `typing_eval` `zh \| clean-toneless` / `toneless` | 90.9 (1.31) / 80.1 (1.71) | **92.1 (1.07) / 81.1 (1.48)** | **+1.2 (-0.24) / +1.0 (-0.23)** |
+| `typing_eval` `zh \| clean-partial-tones` / `partial-tones` | 95.0 (0.67) / 82.9 (1.20) | **95.5 (0.62) / 83.4 (1.13)** | **+0.5 (-0.05) / +0.5 (-0.07)** |
+| `typing_eval` `zh \| clean` / `average` / `measured` / `sloppy` | 97.3 / 89.8 / 94.2 / 54.1 % | **96.9 / 89.8 / 94.2 / 54.0 %** | -0.4 / 0.0 / 0.0 / -0.1 pp |
+| `typing_eval` `ALL \| mixed-dev` / `mixed-holdout` | 61.7 / 56.7 % | **61.7 / 56.7 %** | 0.0 / 0.0 pp |
+| `typing_eval` `mixed:no-switch` `mixed-dev` / `mixed-holdout` | 74.3 / 70.6 % | **74.3 / 70.6 %** | 0.0 / 0.0 pp |
+| `typing_eval` picks delta (12,600 cases, with LM / no LM) | — | **75 FEWER / 44 MORE** (LM); **0 / 0** (no LM) | +31 net fewer-pick cases |
+| Interleaved A/B `bench_zh` p50 / p95 / p99 (mixed off, 42.6k keys × 3) | 0.1389 / 1.3143 / 2.0564 ms | **0.1376 / 1.3067 / 2.0719 ms** | -0.0076 ms p95 |
+| Interleaved A/B `bench_zh` p50 / p95 / p99 (mixed on, 42.6k keys × 3) | 0.1481 / 1.6035 / 4.2719 ms | **0.1468 / 1.5961 / 4.2150 ms** | -0.0074 ms p95 |
+| Interleaved A/B `bench_zh` max peak fp (mixed off / on) | 29.87 / 35.19 MB | **28.31 / 33.90 MB** | -1.56 / -1.29 MB |
