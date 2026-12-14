@@ -1,0 +1,299 @@
+"""Build the sealed v2 confirmation split from unused HPLT 2.0 zho_Hant shard 01655.
+
+Follows the frozen v1 protocol in docs/ranking-5.md:
+- Pure Tier-0 native Taiwan filter (`classify_taiwan_doc == 0`).
+- Strict source/domain disjointness against all v1 splits (train, validation, test).
+- Six-character sliding-window rejection against earlier eval exclusions, tw_news/tw_chat,
+  external-v1, 400 common words, distillation mined train/val strings, all v1 split
+  references and unranked merger candidates, and self-deduplication across chosen v2 docs.
+- Unranked merger candidate inventory screen (`--inventory`, both rerankers bypassed,
+  no references supplied, zero ranking metrics computed).
+"""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path("tools").resolve()))
+from cursor_replay import load_reverse_lexicon, readings_for  # noqa: E402
+from distill_mine import build_exclusions  # noqa: E402
+from probe_forgiving import NEIGHBORS, TONE_KEYS, make_keys  # noqa: E402
+from trigram_lm import classify_taiwan_doc  # noqa: E402
+from typo_reach import common_words, resources  # noqa: E402
+
+SHARD = Path(".cache/hplt_shards/train-01655-of-01722.parquet")
+SHARD_SHA = "12ca1581ee8e34d9a6aaeee899ab5b51f0dd940215c7dc6afeb247b6e974659c"
+MODEL = Path("Resources/word_model.bin")
+MODEL_SHA = "c7b67ed4ccd36f369f9cc0d8af764dfdfd9a98d294c6fff398e1d202a1d355c7"
+PROBE = Path(".cache/probe-dev")
+V1_ROOT = Path(".cache/ranking-v1")
+V2_ROOT = Path(".cache/ranking-v2")
+SEED_V1 = 501214
+SEED_V2 = 501215
+SIZE = 1024
+MODES = ("toned", "partial", "bare")
+EDITS = ("clean", "neighbor", "transpose", "delete", "insert", "wrong")
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def source(host: str) -> str:
+    parts = host.lower().rstrip(".").split(".")
+    size = 3 if parts[-1] == "tw" and parts[-2] in ("com", "net", "org", "edu", "gov", "idv", "mil") else 2
+    return ".".join(parts[-size:])
+
+
+def windows(text: str) -> set[str]:
+    if len(text) < 6:
+        return {text} if text else set()
+    return {text} | {text[i:i + 6] for i in range(len(text) - 5)}
+
+
+def variants_with_insert(reading: str, rng: random.Random) -> dict[str, str]:
+    syllables = [make_keys(s, "toned", rng) for s in reading.split()]
+    n = len(syllables)
+    keep = set(rng.sample(range(n), max(1, round(n / 4))))
+    pos = [(i, j) for i, s in enumerate(syllables) for j in range(len(s) - 1)]
+    nb_pos = [(i, j) for i, j in pos if NEIGHBORS.get(syllables[i][j])]
+    if not nb_pos:
+        return {}
+    i, j = rng.choice(nb_pos)
+    sub = rng.choice(NEIGHBORS[syllables[i][j]])
+    drop = rng.choice(pos)
+    swaps = [(a, b) for a, b in pos if b + 2 < len(syllables[a])
+             and syllables[a][b] != syllables[a][b + 1]]
+    if not swaps:
+        return {}
+    a, b = rng.choice(swaps)
+    wrong = rng.choice(sorted(keep))
+    tone = rng.choice([t for t in TONE_KEYS if t != syllables[wrong][-1]])
+    # Draw insert AFTER the original 5 edits so the original 5 match ranking-5's RNG stream.
+    ins_i, ins_j = rng.choice(nb_pos)
+    ins_key = rng.choice(NEIGHBORS[syllables[ins_i][ins_j]])
+    result = {}
+    for mode in MODES:
+        for edit in EDITS:
+            keys = []
+            for si, s in enumerate(syllables):
+                for ki, key in enumerate(s[:-1]):
+                    if edit == "delete" and (si, ki) == drop:
+                        continue
+                    if edit == "neighbor" and (si, ki) == (i, j):
+                        key = sub
+                    if edit == "transpose" and si == a and ki in (b, b + 1):
+                        key = s[2 * b + 1 - ki]
+                    keys.append(key)
+                    if edit == "insert" and (si, ki) == (ins_i, ins_j):
+                        keys.append(ins_key)
+                if edit == "wrong" and si == wrong:
+                    keys.append(tone)
+                elif mode == "toned" or (mode == "partial" and si in keep):
+                    keys.append(s[-1])
+            result[mode + "/" + edit] = "".join(keys)
+    return result
+
+
+def stream_row(row, seed: int) -> list[tuple[str, str, str]]:
+    doc, _, text, reading = row
+    rng = random.Random(str(seed) + doc)
+    cases = variants_with_insert(reading, rng)
+    return [(name, keys, text) for name, keys in cases.items()]
+
+
+def probe_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MISSTYPE_")}
+    env["MISSTYPE_WORD_LM"] = str(MODEL.resolve())
+    env["MISSTYPE_WORD_LM_WEIGHT"] = "0.5"
+    env["MISSTYPE_RESOURCES"] = str(Path("dist/MisstypeIME.app/Contents/Resources").resolve())
+    return env
+
+
+def inventory_batch(batch: list[list[tuple[str, str, str]]]) -> list[set[str]]:
+    data = "".join(keys + "\n" for group in batch for _, keys, _ in group)
+    p = subprocess.run(
+        [str(PROBE), "--decode-batch", "-", "--inventory"],
+        input=data, text=True, capture_output=True, check=True, env=probe_env(),
+    )
+    lines = iter(p.stdout.splitlines())
+    result = []
+    for group in batch:
+        terms = set()
+        for _, _, ref in group:
+            terms.update(windows(ref))
+            for name in next(lines).split("\t"):
+                if name:
+                    terms.update(windows(name))
+        result.append(terms)
+    assert next(lines, None) is None
+    return result
+
+
+def main():
+    import pyarrow.parquet as pq
+
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--tw-eval", type=Path, required=True)
+    ap.add_argument("--exclude", type=Path, required=True)
+    ap.add_argument("--external-dir", type=Path, required=True)
+    ap.add_argument("--distill-dir", type=Path, required=True)
+    args = ap.parse_args()
+
+    assert sha(SHARD.read_bytes()) == SHARD_SHA, "shard SHA mismatch"
+    assert sha(MODEL.read_bytes()) == MODEL_SHA, "model SHA mismatch"
+
+    exact, _, _, stats = build_exclusions([args.exclude])
+    print("base_exclusions", stats["sources"], flush=True)
+    assert stats["sources"]["cv_all"] == 20786 and stats["sources"][args.exclude.name] == 3494
+
+    prior = {
+        line.split("\t")[0]
+        for name in ("tw_news", "tw_chat")
+        for line in (args.tw_eval / f"{name}.tsv").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    exact.update(prior)
+
+    for ext_name in ("external-v1.tsv", "external-v1-clean.tsv"):
+        ep = args.external_dir / ext_name
+        if ep.exists():
+            for line in ep.read_text(encoding="utf-8").splitlines():
+                if line.strip() and not line.startswith("#"):
+                    parts = line.split("\t")
+                    if len(parts) >= 3:
+                        exact.add(parts[2].strip())
+
+    exact.update(t for _, t in common_words(resources() / "lexicon.tsv", 400))
+
+    # Exclude all distillation mined training/val sentences and candidate texts.
+    n_distill = 0
+    for name in ("mined_train.tsv", "mined_val.tsv"):
+        dp = args.distill_dir / name
+        if dp.exists():
+            with dp.open(encoding="utf-8") as f:
+                for line in f:
+                    parts = line.rstrip("\n").split("\t")
+                    for item in parts[4:]:
+                        cand = item.split("|", 1)[0]
+                        if cand:
+                            exact.add(cand)
+                            n_distill += 1
+    print("distill_strings_added", n_distill, flush=True)
+
+    # Load all v1 splits for domain, doc, reference, and candidate-inventory disjointness.
+    v1_domains = set()
+    v1_docs = set()
+    v1_rows = []
+    for split in ("train", "validation", "test"):
+        for line in (V1_ROOT / f"{split}.jsonl").read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            v1_docs.add(row[0])
+            v1_domains.add(row[1])
+            exact.add(row[2])
+            v1_rows.append(row)
+    print(f"v1_loaded rows={len(v1_rows)} unique_domains={len(v1_domains)}", flush=True)
+
+    excluded = set().union(*(windows(s) for s in exact))
+
+    # Add unranked merger candidates of all v1 rows to `excluded`.
+    print("inventorying v1 splits...", flush=True)
+    with ThreadPoolExecutor(6) as workers:
+        for start in range(0, len(v1_rows), 600):
+            chunk = v1_rows[start:start + 600]
+            groups = [stream_row(r, SEED_V1) for r in chunk]
+            batches = [groups[i:i + 100] for i in range(0, len(groups), 100)]
+            for results in workers.map(inventory_batch, batches):
+                for terms in results:
+                    excluded.update(terms)
+    print(f"excluded_windows_after_v1={len(excluded)}", flush=True)
+
+    # Scan shard 01655 for eligible native Taiwan Tier-0 documents disjoint from v1 domains.
+    reverse = load_reverse_lexicon()
+    pool = []
+    docs = set(v1_docs)
+    n_tier0 = 0
+    n_dom_skip = 0
+    for batch in pq.ParquetFile(SHARD).iter_batches(1024, columns=["u", "text", "doc_scores"]):
+        for url, raw, scores in zip(*(c.to_pylist() for c in batch.columns)):
+            if classify_taiwan_doc(url, scores, raw) != 0:
+                continue
+            n_tier0 += 1
+            host = urlsplit(url).hostname
+            if not host:
+                continue
+            domain = source(host)
+            if domain in v1_domains:
+                n_dom_skip += 1
+                continue
+            doc = sha(raw.encode())
+            if doc in docs:
+                continue
+            docs.add(doc)
+            clauses = re.findall(r"[\u4e00-\u9fff]+", raw)
+            if prior.intersection(clauses):
+                continue
+            random.Random(doc).shuffle(clauses)
+            for text in clauses:
+                if not 6 <= len(text) <= 12 or not excluded.isdisjoint(windows(text)):
+                    continue
+                try:
+                    reading = readings_for(text, reverse)
+                except ValueError:
+                    continue
+                if len(reading.split()) == len(text) and variants_with_insert(reading, random.Random(0)):
+                    pool.append((doc, domain, text, reading))
+                    break
+
+    pool.sort()
+    print(f"shard_01655 tier0={n_tier0} v1_domain_skipped={n_dom_skip} eligible={len(pool)}", flush=True)
+
+    V2_ROOT.mkdir(parents=True, exist_ok=True)
+    counts = Counter()
+    chosen = []
+    max_per_domain = SIZE // 12
+    with ThreadPoolExecutor(6) as workers:
+        for start in range(0, len(pool), 600):
+            rows = pool[start:start + 600]
+            groups = [stream_row(r, SEED_V2) for r in rows]
+            batches = [groups[i:i + 100] for i in range(0, len(groups), 100)]
+            terms_iter = (s for results in workers.map(inventory_batch, batches) for s in results)
+            for row, terms in zip(rows, terms_iter, strict=True):
+                domain = row[1]
+                if len(chosen) == SIZE or counts[domain] >= max_per_domain or not excluded.isdisjoint(terms):
+                    continue
+                excluded.update(terms)
+                counts[domain] += 1
+                chosen.append(row)
+            if len(chosen) == SIZE:
+                break
+
+    assert len(chosen) == SIZE, f"Only found {len(chosen)} < {SIZE} eligible docs"
+    # Final sanity checks: zero domain overlap with v1, unique docs.
+    chosen_domains = {r[1] for r in chosen}
+    assert chosen_domains.isdisjoint(v1_domains)
+    assert len({r[0] for r in chosen}) == SIZE
+    assert max(counts.values()) <= max_per_domain
+
+    data = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in chosen).encode("utf-8")
+    digest = sha(data)
+    out_path = V2_ROOT / "confirmation.jsonl"
+    with out_path.open("xb") as f:
+        f.write(data)
+    print(
+        f"SEALED v2 confirmation: docs={SIZE} domains={len(counts)} "
+        f"max_per_domain={max(counts.values())} sha256={digest} path={out_path}",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

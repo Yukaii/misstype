@@ -244,9 +244,34 @@ Across all 10 interleaved pairs, `locked` is faster on 8/10 mixed-off pairs
 
 ## Replay
 
-Build `core-zig` with `-Doptimize=ReleaseFast`, set
-`MISSTYPE_WORD_LM=$PWD/Resources/word_model.bin` and
-`MISSTYPE_WORD_LM_WEIGHT=0.5`, and run against default (`MISSTYPE_SLIP_RECOVERY=1`,
-`MISSTYPE_SLIP_MARGIN=6`) vs off-switch (`MISSTYPE_SLIP_RECOVERY=0`).
-Offline, deterministic, no runtime LLM.
+Offline, deterministic, no runtime LLM. Run from the repository root with the
+pinned dictionary built (`dist/MisstypeIME.app/Contents/Resources/lexicon.tsv`),
+the v1 split inputs from [`ranking-5.md`](ranking-5.md) under `.cache/ranking-v1/`,
+and shard `01655` (SHA-256 above) at
+`.cache/hplt_shards/train-01655-of-01722.parquet`. The scripts live in
+`tools/probes/slip-recovery/`.
 
+```sh
+zig_bin=$(script/zig/bootstrap.sh)
+mkdir -p .cache/parent
+git archive aaa7cb1~1 core-zig | tar -xf - -C .cache/parent   # core before the change
+ln -s "$PWD/third_party" .cache/parent/third_party
+(cd .cache/parent/core-zig && "$zig_bin" build dev -Doptimize=ReleaseFast)
+cp .cache/parent/core-zig/zig-out/bin/misstype-dev .cache/base-dev
+(cd core-zig && "$zig_bin" build dev -Doptimize=ReleaseFast)
+cp core-zig/zig-out/bin/misstype-dev .cache/recovery-dev
+p=tools/probes/slip-recovery
+# The v2 build needs a probe binary with --inventory (tools/probes/ranking-gates.patch, see ranking-5.md) at .cache/probe-dev.
+python3 $p/build_v2_split.py            # writes .cache/ranking-v2/confirmation.jsonl (796e3ffb...)
+python3 $p/eval_recovery.py v1-val --bin .cache/recovery-dev --base-cache .cache/v1_base.json \
+  --env MISSTYPE_SLIP_RECOVERY=0 --check-parity   # off switch is byte-identical
+python3 $p/eval_recovery.py v1-val --bin .cache/recovery-dev --base-cache .cache/v1_base.json \
+  --env MISSTYPE_SLIP_MARGIN=9                    # m9 candidate (m6 is the default)
+python3 $p/eval_recovery.py v2 --bin .cache/recovery-dev --base-cache .cache/v2_base.json
+python3 $p/run_regressions.py           # typing_eval, typo_reach, historical checks
+python3 $p/run_ab_bench.py              # interleaved latency / peak-memory A/B
+```
+
+The default is `MISSTYPE_SLIP_RECOVERY=1`, `MISSTYPE_SLIP_MARGIN=6`. An
+independent rebuild of both binaries reproduced the v2 table above with
+byte-identical per-case output.
