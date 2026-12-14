@@ -2343,7 +2343,7 @@ pub const Lexicon = struct {
                 const flags: u8 = @as(u8, @intFromBool(run_opts.pure_run)) |
                     (@as(u8, @intFromBool(run_opts.rerank_neural)) << 1) |
                     (@as(u8, @intFromBool(run_opts.before == .latin)) << 2) |
-                    (@as(u8, @intFromEnum(run_opts.after)) << 3);
+                    (@as(u8, @backingInt(run_opts.after)) << 3);
                 try key_buf.append(arena, flags);
                 for (run.items) |s| {
                     try key_buf.append(arena, @intCast(s.keys.len));
