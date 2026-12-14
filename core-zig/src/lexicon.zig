@@ -213,6 +213,12 @@ pub const Lexicon = struct {
     /// Decode-time entries per node for clean toneless single syllables when a
     /// word model is active (6 balances toneless homophone recall and latency).
     decode_clean_toneless_cap: usize = 6,
+    slip_slots: u8 = 2,
+    slip_weight: f64 = 0.5,
+    slip_margin: f64 = 3,
+    slip_lane: bool = false,
+    slip_right: []const Span = &.{},
+    fill_slot: bool = false,
     /// Extra nats above the best clean candidate required for a same-length
     /// single-repair recovery candidate to promote to top-1 when a word model
     /// is active (runs of >= 3 syllables; +4.0 when any syllable is toneless).
@@ -1101,7 +1107,7 @@ pub const Lexicon = struct {
             }
         }
         // Dropped key that still spells a valid reading (toned only).
-        if (!no_base and !toneless_probe) {
+        if (!no_base and (!toneless_probe or self.fill_slot)) {
             for (try keyboard.slotCompletions(arena, base)) |completed| {
                 try r.consider(completed, 6, true, true, false);
             }
@@ -1465,6 +1471,7 @@ pub const Lexicon = struct {
         before: Before = .start,
         after: After = .none,
         recover: bool = true,
+        pure_run: bool = true,
         rerank_neural: bool = true,
     };
 
@@ -1547,7 +1554,7 @@ pub const Lexicon = struct {
         const out = merger.finish();
         self.rerankTrigrams(out, opts.before, opts.after);
         if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
-        self.finalizeRecovered(out);
+        self.finalizeRecovered(out, self.protect(merger.plain_split, opts));
         return out;
     }
 
@@ -1727,10 +1734,25 @@ pub const Lexicon = struct {
     /// below it, the lane shifted as a block to keep its order), rank among
     /// the rest by their own score, and come with room of their own
     /// (`recovery_room`), so no candidate of the decoder drops out.
+    fn protect(self: *const Lexicon, split: []const Syllable, opts: DecodeOptions) bool {
+        if (self.slip_slots == 0 or self.word_model == null or self.word_model_weight <= 0 or
+            !opts.pure_run or !opts.recover or !opts.fuzzy or opts.before == .latin or opts.after == .latin or
+            split.len < 5) return false;
+        var tones: usize = 0;
+        for (split) |s| {
+            tones += @intFromBool(s.tone != null);
+            if (tones > 1) return false;
+        }
+        return true;
+    }
+
     fn recover(self: *const Lexicon, arena: Allocator, merger: *Merger, tone_tolerance: bool) !void {
         const top = merger.best() orelse return;
         const split = merger.plain_split;
         var lane_lexicon = self.*;
+        const active = self.protect(split, merger.opts);
+        lane_lexicon.slip_lane = active;
+        if (active and Merger.sameSplit(top.syllables, split)) lane_lexicon.slip_right = top.alignment;
         lane_lexicon.repair_valid_readings = true;
         lane_lexicon.max_alternatives = recovery_alternatives;
         lane_lexicon.decode_clean_toneless_cap = decode_entries_per_node;
@@ -1777,7 +1799,8 @@ pub const Lexicon = struct {
         var any_non_promo = false;
         for (found) |c| {
             const promo = promote_mode and c.unresolved == 0 and c.repairs <= top.repairs + 1 and
-                c.syllables.len == top.syllables.len and c.utf16_len == top.utf16_len;
+                ((c.syllables.len == top.syllables.len and c.utf16_len == top.utf16_len) or
+                    (active and c.syllables.len + 1 == top.syllables.len and c.utf16_len + 1 == top.utf16_len));
             if (!promo) {
                 any_non_promo = true;
                 if (c.score > max_non_promo) max_non_promo = c.score;
@@ -1794,7 +1817,8 @@ pub const Lexicon = struct {
                 hasText(added.items, added_stable[0..added.items.len], c.text, c_stable)) continue;
             var moved = c;
             const promo = promote_mode and c.unresolved == 0 and c.repairs <= top.repairs + 1 and
-                c.syllables.len == top.syllables.len and c.utf16_len == top.utf16_len;
+                ((c.syllables.len == top.syllables.len and c.utf16_len == top.utf16_len) or
+                    (active and c.syllables.len + 1 == top.syllables.len and c.utf16_len + 1 == top.utf16_len));
             moved.recovered = true;
             moved.promotable = promo;
             if (!promo) moved.score -= shift;
@@ -1808,7 +1832,7 @@ pub const Lexicon = struct {
     /// Resolve promotable recovery candidates after trigram and neural reranking:
     /// promote when the full LM score clears `best_clean + recover_promote_margin`,
     /// otherwise clamp below `best_clean` preserving the recovery-lane invariant.
-    fn finalizeRecovered(self: *const Lexicon, out: []Candidate) void {
+    fn finalizeRecovered(self: *const Lexicon, out: []Candidate, active: bool) void {
         var any_promotable = false;
         var best_clean: f64 = -std.math.inf(f64);
         var any_clean = false;
@@ -1831,7 +1855,7 @@ pub const Lexicon = struct {
                 } else true;
             }
         } else true;
-        const margin = self.recover_promote_margin + if (all_toned) @as(f64, 0.0) else @as(f64, 4.0);
+        const margin = if (active) self.slip_margin else self.recover_promote_margin + if (all_toned) @as(f64, 0.0) else @as(f64, 4.0);
         var max_unpromoted: f64 = -std.math.inf(f64);
         var any_unpromoted = false;
         var promoted_flags: [beam_width + recovery_room]bool = @splat(false);
@@ -1904,6 +1928,7 @@ pub const Lexicon = struct {
         for (runs.items, 0..) |run, index| {
             const trailing = index == runs.items.len - 1;
             var run_opts = opts;
+            run_opts.pure_run = seps.items.len == 0;
             run_opts.before = if (index == 0) opts.before else if (latin_before.items[index]) .latin else .start;
             run_opts.after = if (trailing) opts.after else latin_after.items[index];
             var pins: ?UserLexicon = null;
@@ -1994,8 +2019,15 @@ pub const Lexicon = struct {
     fn decodeRaw(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, opts: DecodeOptions) ![]Candidate {
         if (syllables.len == 0) return &.{};
         const options = try arena.alloc([]Option, syllables.len);
-        for (syllables, options) |syllable, *out| out.* = try self.alternatives(arena, syllable, opts.fuzzy, opts.tone_tolerance);
-        return self.decodeOptions(arena, syllables, options, opts.user_lexicon, opts.locked, opts.before);
+        var search = self.*;
+        if (!self.protect(syllables, opts)) search.slip_slots = 0;
+        for (syllables, options, 0..) |syllable, *out, i| {
+            // A missing key may itself leave a valid bare reading. Only
+            // probe slot completions on isolated words in the winning split.
+            search.fill_slot = self.slip_lane and loneWord(self.slip_right, i) and syllable.keys.len < 3;
+            out.* = try search.alternatives(arena, syllable, opts.fuzzy, opts.tone_tolerance);
+        }
+        return search.searchOptions(arena, syllables, options, opts.user_lexicon, opts.locked, opts.before);
     }
 
     /// Top candidates for syllables, best first.
@@ -2026,7 +2058,71 @@ pub const Lexicon = struct {
         return unicode.equal(a, b);
     }
 
+    // Use the aligned next word on the recovery pass, otherwise the
+    // highest lexical single at the next clean syllable. No assumed
+    // continuation at the end of a live run.
+    fn rightWord(self: *const Lexicon, options: []const []Option, i: usize) u32 {
+        for (self.slip_right) |span| if (span.syllables.start == i and span.lm != Span.no_lm) return span.lm;
+        var best: f64 = -std.math.inf(f64);
+        var lm = Span.no_lm;
+        for (options[i]) |o| {
+            if (o.correction != 0) continue;
+            const node = self.child(0, o.reading) orelse continue;
+            const entries = self.nodeEntries(node, true);
+            if (entries.len() == 0) continue;
+            const e = entries.get(self, 0);
+            if (e.score <= best or e.lm == Entry.no_lm_id) continue;
+            best = e.score;
+            lm = e.lm;
+        }
+        return lm;
+    }
+
     const Beam = struct {
+        right: u32 = Span.no_lm,
+
+        fn cutoff(beam: *const Beam, score: f64) bool {
+            return beam.admits(score + if (beam.right != Span.no_lm) @as(f64, 3) else 0);
+        }
+
+        fn projected(beam: *const Beam, lex: *const Lexicon, history: u32, score: f64) f64 {
+            const model = lex.word_model.?;
+            const logp = if (lex.word_model_cache) |cache|
+                cache.logConditional(model, history, beam.right)
+            else
+                @log(model.conditional(history, beam.right));
+            return score + lex.slip_weight * logp;
+        }
+
+        // The leading 16-k always compete on the true score. Of the rest,
+        // evict the worst projected path. Keep the array sorted by true
+        // score for prefix bounds and never propagate lookahead as evidence.
+        fn victim(beam: *const Beam, lex: *const Lexicon, h: u32, score: f64) ?usize {
+            const first = beam_width - @as(usize, lex.slip_slots);
+            const forced = score > beam.items[first-1].score;
+            var low = if (forced) std.math.inf(f64) else beam.projected(lex,h,score);
+            var worst: ?usize = null;
+            for (first - @as(usize,@intFromBool(forced))..beam_width) |i| {
+                const c = beam.items[i];
+                const value = if (c.unresolved > 0) -std.math.inf(f64) else beam.projected(lex,c.lm_history,c.score);
+                if (value < low) {
+                    low = value;
+                    worst = i;
+                }
+            }
+            return worst;
+        }
+
+        fn replace(beam: *Beam, c: Candidate, stable: bool, index: usize) void {
+            for (beam.slice(),0..) |other,i| {
+                if (sameText(c.text,stable,other.text,beam.stable[i])) return beam.add(c,stable);
+            }
+            std.mem.copyForwards(Candidate,beam.items[index..beam_width-1],beam.items[index+1..]);
+            std.mem.copyForwards(bool,beam.stable[index..beam_width-1],beam.stable[index+1..]);
+            beam.len -= 1;
+            beam.add(c, stable);
+        }
+
         items: [beam_width]Candidate = undefined,
         /// Per item: its text is canonically stable (see `sameText`).
         stable: [beam_width]bool = undefined,
@@ -2235,6 +2331,12 @@ pub const Lexicon = struct {
 
     /// Decode with caller-supplied reading options per syllable.
     pub fn decodeOptions(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, options: []const []Option, user_lexicon_: ?*const UserLexicon, locked: ?*const UserLexicon, before: Before) ![]Candidate {
+        var plain = self.*;
+        plain.slip_slots = 0;
+        return plain.searchOptions(arena,syllables,options,user_lexicon_,locked,before);
+    }
+
+    fn searchOptions(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, options: []const []Option, user_lexicon_: ?*const UserLexicon, locked: ?*const UserLexicon, before: Before) ![]Candidate {
         if (syllables.len == 0 or options.len != syllables.len) return &.{};
         const context_rules = if (user_lexicon_) |u| try u.contextRules(arena) else null;
         const settled_units = if (locked) |l| try l.settledUnits(arena) else null;
@@ -2247,6 +2349,9 @@ pub const Lexicon = struct {
         var single_index: std.StringHashMapUnmanaged(usize) = .empty;
         const paths = try arena.alloc(Beam, syllables.len + 1);
         for (paths) |*beam| beam.* = .{};
+        if (self.slip_slots > 0) {
+            for (1..syllables.len) |i| paths[i].right = self.rightWord(options, i);
+        }
         paths[0].add(Candidate.empty(), true);
         var states: std.ArrayList(State) = .empty;
         var next: std.ArrayList(State) = .empty;
@@ -2279,20 +2384,6 @@ pub const Lexicon = struct {
             if (paths[start].len == 0) continue;
             const prefixes = paths[start].items;
             const prefix_count = paths[start].len;
-            // Unresolved: the raw reading stands in, at a heavy cost.
-            var raw_buf: [Syllable.max_reading_bytes]u8 = undefined;
-            const raw = syllables[start].reading(&raw_buf);
-            const raw_stable = unicode.canonicalStable(raw);
-            const raw_history: u32 = if (model) |m| m.history(raw) else 0;
-            for (prefixes[0..prefix_count], paths[start].stable[0..prefix_count]) |prefix, prefix_stable| {
-                if (single) {
-                    try addUnbounded(arena, &single_items, &single_index, try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node, Span.no_lm));
-                } else if (paths[start + 1].admits(prefix.score - 100)) {
-                    var raw_candidate = try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node, Span.no_lm);
-                    raw_candidate.lm_history = raw_history;
-                    paths[start + 1].add(raw_candidate, prefix_stable and raw_stable);
-                }
-            }
             if (context_rules != null or self.homophoneInSearch()) {
                 for (prefixes[0..prefix_count], 0..) |prefix, i| {
                     previous_words[i] = "";
@@ -2338,6 +2429,7 @@ pub const Lexicon = struct {
                 for (states.items) |state| {
                     if (!self.hasChildren(state.node)) continue;
                     for (options[end]) |option| {
+                        if (self.slip_lane and state.repairs + option.correction > 1) continue;
                         const child_node = self.child(state.node, option.reading) orelse continue;
                         var grown = State{ .node = child_node, .penalty = state.penalty + option.cost, .repairs = state.repairs + option.correction, .depth = state.depth + 1, .readings = state.readings };
                         grown.learning_tones_match = state.learning_tones_match and learningToneMatches(syllables[end], self.readingName(option.reading));
@@ -2385,9 +2477,9 @@ pub const Lexicon = struct {
                                     @max(entry.score, (1 - self.word_model_weight) * entry.score) + 1e-9
                                 else
                                     entry.score;
-                                if (!paths[end + 1].admits(max_prefix_score + mono_upper - edge_penalty)) break;
+                                if (!paths[end + 1].cutoff(max_prefix_score + mono_upper - edge_penalty)) break;
                                 if (model != null and entry.lm == unk_id and
-                                    !paths[end + 1].admits(max_prefix_score + entry.score + 1e-9 - edge_penalty)) continue;
+                                    !paths[end + 1].cutoff(max_prefix_score + entry.score + 1e-9 - edge_penalty)) continue;
                             }
                             const legacy_pinned = if (span_pins_active) (if (pins.?.exact) |t| t.contains(entry.text) else false) else false;
                             const learned: f64 = if (user_nonempty and grown.learning_tones_match and (end > start or syllables.len == 1))
@@ -2406,6 +2498,7 @@ pub const Lexicon = struct {
                             else
                                 entry.score;
                             for (prefixes[0..prefix_count], 0..) |prefix, index| {
+                                if (self.slip_lane and prefix.repairs + grown.repairs > 1) continue;
                                 var boost: f64 = 0;
                                 if (!span_no_boost) {
                                     var pinned = legacy_pinned;
@@ -2449,7 +2542,7 @@ pub const Lexicon = struct {
                                     boost = self.learned_scale * (learned + contextual) + pin_term + settled_hits * user_lexicon.pin_bonus;
                                 }
                                 if (!single and !self.homophoneInSearch() and
-                                    !paths[end + 1].admits(prefix.score + entry_ceiling - edge_penalty + boost))
+                                    !paths[end + 1].cutoff(prefix.score + entry_ceiling - edge_penalty + boost))
                                 {
                                     // `prefixes` is sorted by score descending; with zero boost, no later prefix can pass.
                                     if (span_no_boost) break;
@@ -2481,7 +2574,11 @@ pub const Lexicon = struct {
                                 if (self.homophoneInSearch() and previous_words[index].len > 0)
                                     language_score += self.homophone_in_search * self.homophone.?.bonus(previous_words[index], entry.text);
                                 const score = prefix.score + language_score - edge_penalty + boost;
-                                if (!single and !paths[end + 1].admits(score)) continue;
+                                const beam = &paths[end + 1];
+                                if (!single and !beam.cutoff(score)) continue;
+                                var replace: ?usize = null;
+                                if (beam.right != Span.no_lm and beam.len == beam_width and prefix.unresolved == 0)
+                                    replace = beam.victim(self, target_id.?, score) orelse continue;
                                 var grown_candidate = try extend(arena, prefix, entry.text, score, prefix.repairs + state.repairs + option.correction, prefix.unresolved, start, end + 1, child_node, target_id orelse Span.no_lm);
                                 grown_candidate.learned = prefix.learned + learned;
                                 if (model) |m| {
@@ -2491,7 +2588,8 @@ pub const Lexicon = struct {
                                     try addUnbounded(arena, &single_items, &single_index, grown_candidate);
                                 } else {
                                     if (entry_stable == null) entry_stable = unicode.canonicalStable(entry.text);
-                                    paths[end + 1].add(grown_candidate, paths[start].stable[index] and entry_stable.?);
+                                    const stable = paths[start].stable[index] and entry_stable.?;
+                                    if (replace) |v| beam.replace(grown_candidate,stable,v) else beam.add(grown_candidate,stable);
                                 }
                             }
                         }
@@ -2506,6 +2604,22 @@ pub const Lexicon = struct {
                 std.mem.swap(std.ArrayList(State), &states, &next);
                 states.shrinkRetainingCapacity(@min(states.items.len, max_states));
                 if (states.items.len == 0) break;
+            }
+            // Defer raw fallback allocation until the actual words have
+            // filled the beam. This avoids copying dead prefix alignments.
+            // Unresolved: the raw reading stands in, at a heavy cost.
+            var raw_buf: [Syllable.max_reading_bytes]u8 = undefined;
+            const raw = syllables[start].reading(&raw_buf);
+            const raw_stable = unicode.canonicalStable(raw);
+            const raw_history: u32 = if (model) |m| m.history(raw) else 0;
+            for (prefixes[0..prefix_count], paths[start].stable[0..prefix_count]) |prefix, prefix_stable| {
+                if (single) {
+                    try addUnbounded(arena, &single_items, &single_index, try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node, Span.no_lm));
+                } else if (paths[start + 1].admits(prefix.score - 100)) {
+                    var raw_candidate = try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node, Span.no_lm);
+                    raw_candidate.lm_history = raw_history;
+                    paths[start + 1].add(raw_candidate, prefix_stable and raw_stable);
+                }
             }
         }
         const final = if (single) blk: {
