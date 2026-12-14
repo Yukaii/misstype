@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from compact_offsets import FLAG, transcode
 from mix_word_lm import Q_BITS, Q_MASK, load_base_mstl, quantize_q14
 
 
@@ -24,6 +25,15 @@ def select(gains, k):
 
 
 def prune(src, out, bi, tri, neural=None):
+    with src.open("rb") as f:
+        header = f.read(8)
+    if struct.unpack_from("<I", header, 4)[0] & FLAG:
+        # Pruning changes row boundaries. Rebuild flat, then compact separately.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            flat = Path(tmp) / "flat.bin"
+            flat.write_bytes(transcode(src.read_bytes(), expand=True))
+            return prune(flat, out, bi, tri, neural)
     base = load_base_mstl(src)
     vf, n, nc, nt, tokens, disc = base["header_fields"]
     h, w, d = (base[k] for k in ("h_H", "w_H", "d_H"))
