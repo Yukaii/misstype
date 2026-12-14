@@ -1,0 +1,145 @@
+diff --git a/src/dev.zig b/src/dev.zig
+index e3d5074..8378fb9 100644
+--- a/src/dev.zig
++++ b/src/dev.zig
+@@ -217,6 +217,16 @@ const Cli = struct {
+         if (std.c.getenv("MISSTYPE_TONELESS_CAP")) |n| {
+             lexicon.decode_clean_toneless_cap = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+         }
++        if (std.c.getenv("MISSTYPE_TONELESS_LM")) |v| {
++            const s = std.mem.span(v);
++            if (std.mem.eql(u8, s, "0")) {
++                lexicon.toneless_lm_weight = 0;
++            } else if (std.mem.eql(u8, s, "base")) {
++                lexicon.toneless_lm_cap = 0;
++                lexicon.toneless_neural_max_cands = 0;
++                lexicon.toneless_neural_margin = 0;
++            }
++        }
+         return lexicon;
+     }
+ 
+diff --git a/src/lexicon.zig b/src/lexicon.zig
+index 9df2436..384c75e 100644
+--- a/src/lexicon.zig
++++ b/src/lexicon.zig
+@@ -213,6 +213,19 @@ pub const Lexicon = struct {
+     /// Decode-time entries per node for clean toneless single syllables when a
+     /// word model is active (6 balances toneless homophone recall and latency).
+     decode_clean_toneless_cap: usize = 6,
++    /// Balanced lattice/trigram word-LM weight for purely toneless runs
++    /// (>= 2 syllables, zero explicit tones, word model active, `opts.recover`).
++    /// `0` disables toneless LM calibration (byte-identical to baseline).
++    toneless_lm_weight: f64 = 0,
++    /// Main-pass clean toneless single-char cap when `toneless_lm_weight` is
++    /// active (`0` keeps `decode_clean_toneless_cap`).
++    toneless_lm_cap: usize = 0,
++    /// Neural rerank candidate cap on purely toneless runs when
++    /// `toneless_lm_weight` is active (`0` keeps `neural_max_cands`).
++    toneless_neural_max_cands: usize = 0,
++    /// Neural rerank score margin (nats) on purely toneless runs when
++    /// `toneless_lm_weight` is active (`0` keeps `neural_margin`).
++    toneless_neural_margin: f64 = 0,
+     /// Calibrated toneless slip recovery on mostly-toneless pure runs (>= 5
+     /// syllables): 1-edit recovery cap, isolated-syllable slot completions,
+     /// and length-normalized recovery promotion.
+@@ -431,6 +444,8 @@ pub const Lexicon = struct {
+     pub const default_neural_eos_weight: f64 = 0.15;
+     pub const default_neural_margin: f64 = 3.2;
+     pub const default_neural_max_cands: usize = 5;
++    pub const default_toneless_lm_weight: f64 = 0.75;
++    pub const default_toneless_lm_cap: usize = 12;
+ 
+     /// Apply production scoring weights for an installed word model (and any
+     /// embedded trigram / neural reranker). When `weight == 0`, leaves rerank
+@@ -438,6 +453,8 @@ pub const Lexicon = struct {
+     pub fn applyDefaultModelWeights(self: *Lexicon, weight: f64) void {
+         self.word_model_weight = weight;
+         if (weight <= 0) return;
++        self.toneless_lm_weight = default_toneless_lm_weight;
++        self.toneless_lm_cap = default_toneless_lm_cap;
+         if (self.word_model) |wm| {
+             if (wm.trigramTable() != null) {
+                 self.rerank_eos_weight = default_rerank_eos_weight;
+@@ -1527,10 +1544,20 @@ pub const Lexicon = struct {
+             }
+         }
+         defer _ = self.decode_scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
+-        var merger: Merger = .{ .lexicon = self, .arena = arena, .scratch = self.decode_scratch, .opts = opts };
++        var run_lex = self.*;
++        const toneless_active = complete.len == 0 and segment_options.len > 0 and self.tonelessLmEligible(segment_options[0], opts);
++        if (toneless_active) run_lex.applyTonelessCalibration();
++        var merger: Merger = .{ .lexicon = &run_lex, .arena = arena, .scratch = self.decode_scratch, .opts = opts };
+         for (expanded.items) |prefix| {
+             for (segment_options) |segmentation| {
+                 if (merger.budget <= 0) break;
++                // Raise clean toneless single-char cap only on the primary split
++                // (budget == 12) so secondary splits do not multiply lattice latency.
++                const prev_cap = run_lex.decode_clean_toneless_cap;
++                if (toneless_active and self.toneless_lm_cap > 0 and merger.budget == 12) {
++                    run_lex.decode_clean_toneless_cap = self.toneless_lm_cap;
++                }
++                defer run_lex.decode_clean_toneless_cap = prev_cap;
+                 try merger.merge(try concat(arena, prefix, segmentation));
+             }
+         }
+@@ -1560,11 +1587,11 @@ pub const Lexicon = struct {
+         // The experimental gate keeps all repair search off while a clean
+         // candidate exists; the recovery lane is repair search too.
+         if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
+-            try self.recover(arena, &merger, tone_tolerance);
++            try run_lex.recover(arena, &merger, tone_tolerance);
+         const out = merger.finish();
+-        self.rerankTrigrams(out, opts.before, opts.after);
+-        if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
+-        self.finalizeRecovered(out, self.slipRecoveryEligible(merger.plain_split, opts));
++        run_lex.rerankTrigrams(out, opts.before, opts.after);
++        if (opts.rerank_neural) run_lex.rerankNeural(out, opts.before, opts.after);
++        run_lex.finalizeRecovered(out, run_lex.slipRecoveryEligible(merger.plain_split, opts));
+         return out;
+     }
+ 
+@@ -1744,6 +1771,25 @@ pub const Lexicon = struct {
+     /// below it, the lane shifted as a block to keep its order), rank among
+     /// the rest by their own score, and come with room of their own
+     /// (`recovery_room`), so no candidate of the decoder drops out.
++    fn tonelessLmEligible(self: *const Lexicon, syllables: []const Syllable, opts: DecodeOptions) bool {
++        if (self.toneless_lm_weight <= 0 or self.toneless_lm_weight <= self.word_model_weight or
++            self.word_model == null or self.word_model_weight <= 0 or
++            !opts.pure_run or !opts.recover or
++            opts.before == .latin or opts.after == .latin or
++            syllables.len < 4) return false;
++        for (syllables) |s| {
++            if (s.tone != null) return false;
++        }
++        return true;
++    }
++
++    fn applyTonelessCalibration(self: *Lexicon) void {
++        self.word_model_weight = self.toneless_lm_weight;
++        if (self.rerank_trigram_weight > 0) self.rerank_trigram_weight = self.toneless_lm_weight;
++        if (self.toneless_neural_max_cands > 0) self.neural_max_cands = self.toneless_neural_max_cands;
++        if (self.toneless_neural_margin > 0) self.neural_margin = self.toneless_neural_margin;
++    }
++
+     fn slipRecoveryEligible(self: *const Lexicon, split: []const Syllable, opts: DecodeOptions) bool {
+         if (!self.slip_recovery or self.word_model == null or self.word_model_weight <= 0 or
+             !opts.pure_run or !opts.recover or !opts.fuzzy or
+@@ -2053,9 +2099,14 @@ pub const Lexicon = struct {
+ 
+     /// Top candidates for syllables, best first.
+     pub fn decode(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, opts: DecodeOptions) ![]Candidate {
+-        const out = try self.decodeRaw(arena, syllables, opts);
+-        self.rerankTrigrams(out, opts.before, opts.after);
+-        if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
++        var run_lex = self.*;
++        if (self.tonelessLmEligible(syllables, opts)) {
++            run_lex.applyTonelessCalibration();
++            if (self.toneless_lm_cap > 0) run_lex.decode_clean_toneless_cap = self.toneless_lm_cap;
++        }
++        const out = try run_lex.decodeRaw(arena, syllables, opts);
++        run_lex.rerankTrigrams(out, opts.before, opts.after);
++        if (opts.rerank_neural) run_lex.rerankNeural(out, opts.before, opts.after);
+         return out;
+     }
+ 

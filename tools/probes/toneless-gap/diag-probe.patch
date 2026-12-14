@@ -1,0 +1,345 @@
+diff -ruN core-zig/src/dev.zig .cache/probe-src/core-zig/src/dev.zig
+--- core-zig/src/dev.zig	2026-12-14 15:13:58.751878543 +0800
++++ .cache/probe-src/core-zig/src/dev.zig	2026-12-14 15:19:42.996262320 +0800
+@@ -348,6 +348,10 @@
+     const lexicon = try cli.loadDecoder();
+     defer lexicon.destroy();
+     const want_align = cli.flag("--align");
++    const want_inv = cli.flag("--inventory");
++    const want_diag = cli.flag("--diag");
++    core.lexicon.inventory = want_inv;
++    core.lexicon.Diag.active = want_diag;
+     const ms = struct {
+         fn of(from: Io.Timestamp, to: Io.Timestamp) f64 {
+             return @as(f64, @floatFromInt(from.durationTo(to).nanoseconds)) / 1e6;
+@@ -357,8 +361,12 @@
+     defer arena.deinit();
+     var lines = std.mem.splitScalar(u8, data, '\n');
+     while (lines.next()) |raw_line| {
+-        const keys = std.mem.trimEnd(u8, raw_line, "\r");
+-        if (keys.len == 0) continue;
++        const trimmed = std.mem.trimEnd(u8, raw_line, "\r");
++        if (trimmed.len == 0) continue;
++        var fields = std.mem.splitScalar(u8, trimmed, '\t');
++        const keys = fields.next().?;
++        const tgt = if (want_diag) (fields.next() orelse "") else "";
++        if (want_diag) core.lexicon.Diag.reset(tgt);
+         _ = arena.reset(.{ .retain_with_limit = 256 * 1024 });
+         const a = arena.allocator();
+         const started = Io.Timestamp.now(cli.io, .awake);
+@@ -366,7 +374,51 @@
+         const parsed = try composition.parsed(a);
+         const segments = try composition.segments(a);
+         const results = try lexicon.decodeSegments(a, segments, parsed.pending, .{});
++        if (want_inv) {
++            var names: std.ArrayList([]const u8) = .empty;
++            for (results) |candidate| try names.append(a, candidate.text);
++            std.mem.sort([]const u8, names.items, {}, struct {
++                fn lt(_: void, x: []const u8, y: []const u8) bool {
++                    return std.mem.lessThan(u8, x, y);
++                }
++            }.lt);
++            for (names.items) |name| try cli.print("{s}\t", .{name});
++            try cli.print("\n", .{});
++            continue;
++        }
+         const done = Io.Timestamp.now(cli.io, .awake);
++        if (want_diag) {
++            const d = core.lexicon.Diag;
++            const fr = d.rank(results);
++            std.debug.print("audit\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d:.6}\t{d:.6}\t{d}\n", .{
++                d.coverage, d.search_rank, d.tri_rank, d.nn_elig,
++                @intFromBool(d.nn_scored), @intFromBool(d.nn_eos), fr,
++                d.tri_top_score, d.tri_ref_score, d.tri_ref_idx,
++            });
++            for (results, 1..) |c, rnk| {
++                const cd = d.findCand(c.text);
++                std.debug.print("cand\t{d}\t{s}\t{d}\t{d}\t{d}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.6}\t{d}\t{d}\t{d}\t{d}\t{d:.6}\t{d:.6}\t{d:.6}\t", .{
++                    rnk, c.text, @intFromBool(c.recovered), @intFromBool(c.promotable), c.repairs,
++                    if (cd) |x| x.lat_score else 0.0,
++                    if (cd) |x| x.s_lat else 0.0,
++                    if (cd) |x| x.s_tri else 0.0,
++                    if (cd) |x| x.s_tri_eos else 0.0,
++                    if (cd) |x| x.tri_score else 0.0,
++                    if (cd) |x| x.n_words else @as(u32, @intCast(c.alignment.len)),
++                    if (cd) |x| x.n_unk else @as(u32, 0),
++                    if (cd) |x| @intFromBool(x.nn_scored) else @as(u1, 0),
++                    if (cd) |x| @intFromBool(x.nn_eos) else @as(u1, 0),
++                    if (cd) |x| x.nn_body else 0.0,
++                    if (cd) |x| x.nn_right else 0.0,
++                    c.score,
++                });
++                for (c.alignment, 0..) |span, i| {
++                    std.debug.print("{s}{d}-{d}", .{ if (i == 0) "" else ",", span.syllables.start, span.syllables.end });
++                }
++                std.debug.print("\n", .{});
++            }
++            std.debug.print("end\n", .{});
++        }
+         try cli.print("entries={d} user=0 load_ms=0 decode_ms={d}\n", .{ lexicon.entry_count, ms.of(started, done) });
+         for (results) |candidate| {
+             try cli.print("{s}\t", .{candidate.text});
+diff -ruN core-zig/src/lexicon.zig .cache/probe-src/core-zig/src/lexicon.zig
+--- core-zig/src/lexicon.zig	2026-12-14 15:13:58.759856324 +0800
++++ .cache/probe-src/core-zig/src/lexicon.zig	2026-12-14 15:19:42.989485430 +0800
+@@ -25,6 +25,75 @@
+ const Segment = composition_mod.Segment;
+ const Allocator = std.mem.Allocator;
+ 
++pub var inventory = false;
++
++pub const Diag = struct {
++    pub var active = false;
++    pub var target: []const u8 = "";
++    pub var main_pass = false;
++    pub var coverage: u8 = 0;
++    pub var search_rank: usize = 0;
++    pub var tri_rank: usize = 0;
++    pub var nn_elig: usize = 0;
++    pub var nn_scored = false;
++    pub var nn_eos = false;
++    pub var tri_top_score: f64 = 0;
++    pub var tri_ref_score: f64 = -std.math.inf(f64);
++    pub var tri_ref_idx: usize = 0;
++
++    pub const CandDiag = struct {
++        text_hash: u64 = 0,
++        lat_score: f64 = 0,
++        s_lat: f64 = 0,
++        s_tri: f64 = 0,
++        s_tri_eos: f64 = 0,
++        tri_score: f64 = 0,
++        n_words: u32 = 0,
++        n_unk: u32 = 0,
++        tri_hits: u32 = 0,
++        bi_hits: u32 = 0,
++        nn_scored: bool = false,
++        nn_eos: bool = false,
++        nn_body: f64 = 0,
++        nn_right: f64 = 0,
++    };
++
++    pub var cands: [32]CandDiag = undefined;
++    pub var cand_count: usize = 0;
++
++    pub fn hashText(t: []const u8) u64 {
++        return std.hash.Wyhash.hash(0, t);
++    }
++
++    pub fn findCand(t: []const u8) ?*CandDiag {
++        const h = hashText(t);
++        for (cands[0..cand_count]) |*cd| {
++            if (cd.text_hash == h) return cd;
++        }
++        return null;
++    }
++
++    pub fn rank(out: []const Candidate) usize {
++        for (out, 1..) |c, i| if (std.mem.eql(u8, c.text, target)) return i;
++        return 0;
++    }
++
++    pub fn reset(tgt: []const u8) void {
++        target = tgt;
++        main_pass = false;
++        coverage = 0;
++        search_rank = 0;
++        tri_rank = 0;
++        nn_elig = 0;
++        nn_scored = false;
++        nn_eos = false;
++        tri_top_score = 0;
++        tri_ref_score = -std.math.inf(f64);
++        tri_ref_idx = 0;
++        cand_count = 0;
++    }
++};
++
+ pub const Entry = struct {
+     text: []const u8,
+     score: f64,
+@@ -1527,6 +1596,7 @@
+             }
+         }
+         defer _ = self.decode_scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
++        Diag.main_pass = Diag.active and Diag.target.len > 0;
+         var merger: Merger = .{ .lexicon = self, .arena = arena, .scratch = self.decode_scratch, .opts = opts };
+         for (expanded.items) |prefix| {
+             for (segment_options) |segmentation| {
+@@ -1557,14 +1627,61 @@
+                 }
+             }
+         }
++        Diag.main_pass = false;
+         // The experimental gate keeps all repair search off while a clean
+         // candidate exists; the recovery lane is repair search too.
+         if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
+             try self.recover(arena, &merger, tone_tolerance);
+         const out = merger.finish();
++        if (inventory) return out;
++        if (Diag.active) {
++            Diag.search_rank = Diag.rank(out);
++            Diag.cand_count = @min(out.len, Diag.cands.len);
++            for (out[0..Diag.cand_count], 0..) |c, i| {
++                Diag.cands[i] = .{
++                    .text_hash = Diag.hashText(c.text),
++                    .lat_score = c.score,
++                    .n_words = @intCast(c.alignment.len),
++                };
++            }
++        }
+         self.rerankTrigrams(out, opts.before, opts.after);
++        if (Diag.active) {
++            Diag.tri_rank = Diag.rank(out);
++            var clean_idx: usize = 0;
++            for (out) |c| {
++                if (!c.recovered) {
++                    if (clean_idx == 0) Diag.tri_top_score = c.score;
++                    clean_idx += 1;
++                }
++                if (Diag.findCand(c.text)) |cd| cd.tri_score = c.score;
++                if (std.mem.eql(u8, c.text, Diag.target)) {
++                    Diag.tri_ref_score = c.score;
++                    Diag.tri_ref_idx = clean_idx;
++                }
++            }
++        }
+         if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
+         self.finalizeRecovered(out, self.slipRecoveryEligible(merger.plain_split, opts));
++        if (Diag.active) {
++            // Side-effect-free neural score fill for unscored candidates so we can diagnose gating.
++            if (self.neural_model) |table| if (self.neural_eval) |eval| {
++                var prefix_buf: [16]u16 = undefined;
++                prefix_buf[0] = neural_lm.bos_id;
++                const prefix_len: usize = 1;
++                var cand_buf: [neural_lm.max_seq]u16 = undefined;
++                for (out) |c| {
++                    if (Diag.findCand(c.text)) |cd| {
++                        const c_len = eval.encodeUtf8(c.text, cand_buf[0 .. neural_lm.max_seq - prefix_len]);
++                        if (c_len > 0) {
++                            const res = eval.scoreSequence(table, prefix_buf[0..prefix_len], cand_buf[0..c_len], neural_lm.eos_id);
++                            cd.nn_body = res.body_logp;
++                            cd.nn_right = res.right_logp;
++                        }
++                    }
++                }
++            };
++        }
+         return out;
+     }
+ 
+@@ -2311,6 +2428,11 @@
+         // Word model: histories resolved once per span start, targets once per entry.
+         const model: ?word_model.Table = if (self.word_model != null and self.word_model_weight > 0) self.word_model.? else null;
+         const unk_id: u32 = if (model) |m| m.unknownId() else Entry.no_lm_id;
++        const audit = Diag.main_pass and syllables.len <= 64 and Diag.target.len == syllables.len * 3;
++        var capped: [65]bool = @splat(false);
++        var uncapped: [65]bool = @splat(false);
++        capped[0] = true;
++        uncapped[0] = true;
+         var model_history: [beam_width]u32 = undefined;
+         // Models built with a `<latin>` symbol (tools/word_lm.py) start a run
+         // that follows English or digits there; older models keep sentence
+@@ -2411,6 +2533,15 @@
+                             (if (syllables[start].tone != null) decode_clean_single_cap else self.decode_clean_toneless_cap)
+                         else
+                             decode_entries_per_node;
++                        if (audit and grown.repairs == 0 and uncapped[start]) {
++                            const wanted = Diag.target[start * 3 .. (end + 1) * 3];
++                            for (0..entry_len) |i| {
++                                if (!std.mem.eql(u8, entries.get(self, i).text, wanted)) continue;
++                                uncapped[end + 1] = true;
++                                if (i < cap and capped[start]) capped[end + 1] = true;
++                                break;
++                            }
++                        }
+                         if (start_need_span_key) {
+                             span_key.clearRetainingCapacity();
+                             for (grown.readings[0..grown.depth]) |id| {
+@@ -2571,6 +2702,10 @@
+             }.lt);
+             break :blk single_items.items;
+         } else paths[syllables.len].slice();
++        if (audit) {
++            const level: u8 = if (Diag.rank(final) > 0) 4 else if (capped[syllables.len]) 3 else if (uncapped[syllables.len]) 2 else 1;
++            Diag.coverage = @max(Diag.coverage, level);
++        }
+         const out = try arena.alloc(Candidate, final.len);
+         const runs = try arena.alloc(Range, 1);
+         runs[0] = Range.of(0, syllables.len);
+@@ -2670,6 +2805,7 @@
+                 var tri_prev1: u32 = tri_bos;
+                 var s_lat: f64 = 0;
+                 var s_tri: f64 = 0;
++                var n_unk: u32 = 0;
+                 var p0_same: f64 = 0;
+                 var p0_new: f64 = 0;
+                 var use_mix_second = false;
+@@ -2695,6 +2831,7 @@
+                     const tri_wid = if (same_bigram) lat_wid else tri.targetId(utf16SpanSlice(c.text, span.chars.start, span.chars.end, &cur_u16, &cur_byte));
+                     const empty_word = span.chars.isEmpty();
+                     if (lat_wid == lat_unk) {
++                        n_unk += 1;
+                         lat_h = if (empty_word) lat_start_h else lat_wid;
+                         if (wi == 0) {
+                             tri_prev1 = tri_wid;
+@@ -2746,16 +2883,26 @@
+                     extra_right += (w_tri - w) * s_tri;
+                     any_right = true;
+                 }
++                var eos_lp: f64 = 0;
+                 if (want_after_latin) {
+-                    extra_right += w_tri * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_latin));
++                    eos_lp = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_latin));
++                    extra_right += w_tri * eos_lp;
+                     any_right = true;
+                 } else if (want_after_punct) {
+-                    extra_right += w_tri * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    eos_lp = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    extra_right += w_tri * eos_lp;
+                     any_right = true;
+                 } else if (w_eos != 0) {
+-                    extra_right += w_eos * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    eos_lp = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    extra_right += w_eos * eos_lp;
+                     any_right = true;
+                 }
++                if (Diag.active) if (Diag.findCand(c.text)) |cd| {
++                    cd.s_lat = s_lat;
++                    cd.s_tri = s_tri;
++                    cd.s_tri_eos = eos_lp;
++                    cd.n_unk = n_unk;
++                };
+                 c.score = base_score + extra_right;
+             }
+             if (!c.recovered) {
+@@ -2849,6 +2996,7 @@
+             clean_seen += 1;
+             elig_count += 1;
+         }
++        if (Diag.active) Diag.nn_elig = elig_count;
+         if (elig_count < 2) return;
+ 
+         // Build left-context prefix tokens: [<bos>, ...before...]
+@@ -2916,6 +3064,10 @@
+             const res = eval.scoreSequence(table, prefix_buf[0..prefix_len], cand_buf[0..c_len], null);
+             if (!c.recovered and c.score > best_before) best_before = c.score;
+             c.score += w_nn * res.body_logp;
++            if (Diag.active) {
++                if (std.mem.eql(u8, c.text, Diag.target)) Diag.nn_scored = true;
++                if (Diag.findCand(c.text)) |cd| cd.nn_scored = true;
++            }
+             rescored_mask[idx] = true;
+             if (!c.recovered) {
+                 any_rescored = true;
+@@ -2946,6 +3098,10 @@
+                         const c_len = eval.encodeUtf8(c.text, cand_buf[0 .. neural_lm.max_seq - prefix_len]);
+                         const res = eval.scoreSequence(table, prefix_buf[0..prefix_len], cand_buf[0..c_len], rt);
+                         right_applied[idx] = true;
++                        if (Diag.active) {
++                            if (std.mem.eql(u8, c.text, Diag.target)) Diag.nn_eos = true;
++                            if (Diag.findCand(c.text)) |cd| cd.nn_eos = true;
++                        }
+                         right_lps[idx] = res.right_logp;
+                         if (res.right_logp > max_right_lp) max_right_lp = res.right_logp;
+                     }

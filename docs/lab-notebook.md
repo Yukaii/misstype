@@ -3763,3 +3763,41 @@ compact 56,345,056 B, weight `0.5`, offline, deterministic, no runtime LLM):
   `+0` model bytes.
 - **Verdict**: **Accepted** and shipped in `core-zig/src/lexicon.zig` (`slip_recovery = true`, `slip_promote_margin = 6.0`).
 
+### Toneless gap diagnosis and balanced toneless LM calibration (2026-12-14, rejected)
+
+See [`docs/toneless-gap.md`](toneless-gap.md). Paired toned-vs-bare diagnosis
+on `1,664` spent dev docs (`v1-val` 640 + `v2` 1,024) isolated `243` gap rows
+(`139` in `@16`, `6` in recovery `17–19`, `98` absent: `69` beam-pruned inside
+caps, `23` cut by entry caps, `6` lost in merge; `43/139` never scored by MSNM).
+Exact MSTL v2 lookup showed `78.7%–79.6%` bigram/trigram coverage (`0%` OOV),
+indicating static `0.50 * entry.score` unigram double-counting in the lattice
+rather than missing word-model context.
+
+Pre-registered `<= 2` configs (`af3ba2e`), refined on dev (`38d9ac8`) to guard
+`pure_run`, non-Latin boundaries, `len >= 4`, and primary-split-only `cap = 12`,
+verified `MISSTYPE_TONELESS_LM=0` byte-identical on `29,952` dev decodes and
+`3,328` sessions, locked `tlm-cap12` on dev (`+52` vs `+40` `bare/clean @1`,
+`+58` vs `+36` `@16`), and evaluated once on a new sealed `v3` split (`1,024`
+docs, `753` domains, unused HPLT shard `01651`, seed `501216`, SHA-256
+`a10262e5...`):
+
+- **Sealed `v3` confirmation (`N = 1,024`)**:
+  - `bare/clean @1`: `713 -> 727` (`+14`, `+1.37%`, `26W/12L`, `p = 0.03355`) —
+    **missed** pre-registered `>= +21` (`>= +2.0%`) and `p < 0.01`.
+  - `bare/clean @16`: `879 -> 905` (`+26`, `28W/2L`, `p = 8.68e-7`).
+  - Bare slips `@1`: `neighbor` `+38` (`50W/12L`, `p = 1.21e-6`), `transpose`
+    `+19` (`37W/18L`), `delete` `+8` (`11W/3L`), `insert` `+11` (`31W/20L`).
+  - All 12 `toned/*` and `partial/*` rows: `0W/0L`.
+  - v3 sessions (`2,048`): unreachable `379 -> 373` (`-6`), picks `1,064 -> 963`
+    (`-101`), fix keys `16,474 -> 13,983` (`-2,491`), switches `12 -> 12` (`+0`).
+- **`typing_eval` (`12,600`, model on)**: `zh` `7,645 -> 7,674` (`49W/20L`,
+  `p = 0.000636`, unreachable `566 -> 557`), `mixed` `0W/0L`, all 18 personas
+  `wins >= losses`.
+- **`typo_reach` (`2,800`)**: `0` losses (`stray` `2W/0L`).
+- **Interleaved A/B (`bench_zh`, `5` reps, ReleaseFast arm64)**: median p95
+  `+43.4 us` (`+3.38%`) mixed off / `+108.6 us` (`+6.93%`) mixed on; peak
+  `+0.00 / -0.18 MB`; `+0` model bytes.
+- **Verdict**: **Rejected** under pre-registered stop rules. Reverted
+  `core-zig/` to baseline and preserved patch/scripts under
+  `tools/probes/toneless-gap/`.
+
