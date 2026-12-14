@@ -1,0 +1,8 @@
+{
+  "repository": "https://codeberg.org/chewing/libchewing-data",
+  "tag": "v2026.12.10",
+  "license": "CC-BY-4.0",
+  "files": {
+    "dict/chewing_v4/static_lm.arpa": "36c920d9cc0b936c50208d1df764abec6cf7aa10e6507a28b5c7e7d115047b30"
+  }
+}
