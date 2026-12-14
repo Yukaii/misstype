@@ -335,3 +335,149 @@ pre-registered dev selection rule, **`tlm-cap12` locks** (`+52` vs `+40`
 combined dev `bare/clean @1`, `+58` vs `+36` `@16`) for the single sealed `v3`
 confirmation run.
 
+---
+
+## Step 3: Once-only sealed v3 confirmation and disposition
+
+**Disposition: REJECT and revert production code (`core-zig/` and
+`Resources/word_model.bin` unchanged).** The replayable patch is retained at
+`tools/probes/toneless-gap/toneless-lm.patch` alongside all diagnostic and
+evaluation scripts under `tools/probes/toneless-gap/`.
+
+- Pre-registration commit: `af3ba2e4aea1c566663cf0e35ad6a857f57b0f5c`
+- Pre-v3 dev-lock commit: `38d9ac8c8629eaea46d6cfb6dcd7c0e5c5c51690`
+
+### Primary gate summary (`v3`, `N = 1,024`, locked `tlm-cap12`)
+
+| Gate | Pre-registered threshold | Observed (`tlm-cap12`) | Result |
+|---|---|---|---|
+| **`bare/clean @1`** | **`>= +21` (`>= +2.0%`) and `p < 0.01`** | **`+14` (`+1.37%`, `26W/12L`, `p = 0.03355`)** | **FAIL** |
+| `bare/clean @16` | `>= 0` (no net loss) | **`+26`** (`28W/2L`, `p = 8.68e-7`) | PASS |
+| `bare/neighbor @1` | `>= 0` (no net loss) | **`+38`** (`50W/12L`, `p = 1.21e-6`) | PASS |
+| `bare/transpose @1` | `>= 0` (no net loss) | **`+19`** (`37W/18L`, `p = 0.0145`) | PASS |
+| `bare/delete @1` | `>= 0` (no net loss) | **`+8`** (`11W/3L`, `p = 0.0574`) | PASS |
+| `bare/insert @1` | `>= 0` (no net loss) | **`+11`** (`31W/20L`, `p = 0.161`) | PASS |
+| `toned/*` and `partial/*` (12 rows) | `>= 0` net and `<= 3` (`0.3%`) lost/row | **`0W/0L`** across all 12 rows | PASS |
+| `typing_eval` per-persona exact | `wins >= losses` per persona | `zh` `49W/20L` (`p = 0.000636`), `mixed` `0W/0L`, all 18 personas `>= 0` | PASS |
+| False English switches | `+0` | v3 sessions `12 -> 12` (`+0`); `mixed` `0W/0L` | PASS |
+| Overall `unreachable` | not increased | `typing_eval` `566 -> 557` (`-9`); v3 sessions `379 -> 373` (`-6`) | PASS |
+| `typo_reach` (`2,800` cases) | `0` losses | **`0` losses** (`2W/0L` on `stray`) | PASS |
+| Model bytes | `<= +1,048,576` B | `56,345,056` B (`+0` B) | PASS |
+| Interleaved A/B p95 (`5` reps) | `<= +10.0%` | `+3.38%` (`+43.4 us`) off / `+6.93%` (`+108.6 us`) on | PASS |
+| Interleaved A/B peak memory (`5` reps) | `<= +2.0 MB` | `+0.00 MB` med (`-1.26 MB` max) off / `-0.18 MB` med (`-0.15 MB` max) on | PASS |
+| Off-switch parity (`MISSTYPE_TONELESS_LM=0`) | byte-identical on dev | `29,952` dev decodes + `3,328` dev sessions byte-identical | PASS |
+
+Under the pre-registered stop rule, failing the primary `bare/clean @1` bar
+(`+14` vs `>= +21`, `p = 0.03355` vs `p < 0.01`) rejects shipping despite every
+other gate passing cleanly.
+
+### Once-only sealed v3 confirmation detail (`1,024` docs, `753` domains, seed `501216`)
+
+Strict `@1 / @4 / @16`; paired `W/L` and exact two-sided McNemar `p` on `@1`
+and `@16`. Guarded by `.cache/ranking-v3/v3.started`.
+
+| Mode | Edit | Base (`@1/@4/@16`) | `tlm-cap12` (`@1/@4/@16`) | W/L `@1` (`p`) | W/L `@16` (`p`) |
+|---|---|---:|---:|---:|---:|
+| Toned | clean | 878 / 954 / 980 | 878 / 954 / 980 | 0/0 (1) | 0/0 (1) |
+| Toned | neighbor | 744 / 858 / 884 | 744 / 858 / 884 | 0/0 (1) | 0/0 (1) |
+| Toned | transpose | 872 / 951 / 973 | 872 / 951 / 973 | 0/0 (1) | 0/0 (1) |
+| Toned | delete | 603 / 736 / 772 | 603 / 736 / 772 | 0/0 (1) | 0/0 (1) |
+| Toned | insert | 638 / 852 / 876 | 638 / 852 / 876 | 0/0 (1) | 0/0 (1) |
+| Toned | wrong | 774 / 911 / 942 | 774 / 911 / 942 | 0/0 (1) | 0/0 (1) |
+| Partial | clean | 751 / 859 / 903 | 751 / 859 / 903 | 0/0 (1) | 0/0 (1) |
+| Partial | neighbor | 256 / 520 / 559 | 256 / 520 / 559 | 0/0 (1) | 0/0 (1) |
+| Partial | transpose | 243 / 464 / 490 | 243 / 464 / 490 | 0/0 (1) | 0/0 (1) |
+| Partial | delete | 126 / 172 / 192 | 126 / 172 / 192 | 0/0 (1) | 0/0 (1) |
+| Partial | insert | 137 / 511 / 548 | 137 / 511 / 548 | 0/0 (1) | 0/0 (1) |
+| Partial | wrong | 628 / 777 / 839 | 628 / 777 / 839 | 0/0 (1) | 0/0 (1) |
+| Bare | clean | 713 / 827 / 879 | **727 / 850 / 905** | **26/12 (0.03355)** | **28/2 (8.68e-07)** |
+| Bare | neighbor | 425 / 575 / 606 | **463 / 622 / 654** | **50/12 (1.21e-06)** | **60/12 (8.06e-09)** |
+| Bare | transpose | 509 / 607 / 647 | **528 / 631 / 676** | **37/18 (0.01445)** | **41/12 (8.17e-05)** |
+| Bare | delete | 81 / 110 / 120 | **89 / 124 / 131** | **11/3 (0.05737)** | **13/2 (0.007385)** |
+| Bare | insert | 457 / 612 / 634 | **468 / 628 / 657** | **31/20 (0.1608)** | **39/16 (0.002667)** |
+| Bare | wrong | 596 / 749 / 814 | 596 / 749 / 814 | 0/0 (1) | 0/0 (1) |
+
+v3 sessions (`2,048` mixed-enabled bare clean + neighbor): unreachable
+`379 -> 373` (`-6`), picks `1,064 -> 963` (`-101`), fix keys
+`16,474 -> 13,983` (`-2,491`), false English switches `12 -> 12` (`+0`).
+
+### `typing_eval`, `typo_reach`, historical checks, and A/B cost
+
+#### `typing_eval` (`12,600` cases, 2 seeds, compact model on)
+
+| Group | N | Base (`exact, picks/100, fix, unr`) | `tlm-cap12` (`exact, picks/100, fix, unr`) | W/L (`p`) |
+|---|---:|---|---|---:|
+| `mixed` (all 9 personas / 3 methods) | 3,888 | 2307, 1.043, 0.438, 1334 | 2307, 1.043, 0.436, 1334 | 0/0 (1) |
+| `zh` | 8,712 | 7645, 0.914, 0.250, 566 | **7674, 0.897, 0.284, 557** | **49/20 (0.0006362)** |
+| `zh/average` | 968 | 869, 0.998, 0.430, 43 | 869, 0.998, 0.430, 43 | 0/0 (1) |
+| `zh/careful` | 968 | 919, 0.602, 0.160, 13 | 919, 0.602, 0.160, 13 | 0/0 (1) |
+| `zh/clean` | 968 | 938, 0.444, 0.122, 0 | 938, 0.444, 0.122, 0 | 0/0 (1) |
+| `zh/clean-partial-tones` | 968 | 924, 0.624, 0.160, 2 | 924, 0.624, 0.160, 2 | 0/0 (1) |
+| `zh/clean-toneless` | 968 | 892, 1.044, 0.256, 6 | **898, 1.042, 0.363, 4** | 12/6 (0.2379) |
+| `zh/measured` | 968 | 913, 0.660, 0.172, 11 | **914, 0.690, 0.218, 10** | 1/0 (1) |
+| `zh/partial-tones` | 968 | 811, 1.060, 0.295, 94 | 811, 1.060, 0.295, 94 | 0/0 (1) |
+| `zh/sloppy` | 968 | 572, 2.028, 0.446, 309 | **585, 1.838, 0.520, 307** | **18/5 (0.01062)** |
+| `zh/toneless` | 968 | 807, 1.206, 0.286, 88 | **816, 1.151, 0.374, 84** | 18/9 (0.1221) |
+
+Total reached `zh` picks fell `515 -> 506` (`44` fewer / `22` more on
+both-reached; `12` newly reachable / `3` lost), `mixed` stayed `252 -> 252`.
+`zh` dev exact `88.5 -> 88.6%`, holdout `87.1 -> 87.6%`, `mixed-dev`
+`61.7 -> 61.7%`, `mixed-holdout` `56.7 -> 56.7%`.
+
+#### `typo_reach` (`2,800` cases) and historical checks
+
+- `typo_reach`: `0` losses across all 7 classes; `stray` unreachable improved
+  `56 -> 54` (`2W/0L`, `p = 0.5`), all other 6 classes `0W/0L`.
+- Historical checks (report-only): `toned` `0W/0L`, `typo_sub1` / `typo_mixed1`
+  / `typo_tone1` `0W/0L`, `partial_25` `4W/2L`, `toneless` `1,987 -> 1,996`
+  (`40W/31L @1`, `34W/11L @16`, `p = 0.00082`, `cv-legacy` `@1 +7 / @16 +23`,
+  `corpus:holdout +3`, `corpus:dev -1`), `bare_typo_sub1` `803 -> 822`
+  (`43W/24L`, `@16 +29`), `bare_typo_mixed1` `773 -> 793` (`47W/27L`, `@16 +18`).
+
+#### Latency and peak memory (`5` interleaved fresh-process reps, ReleaseFast arm64)
+
+| Config | Mode | Median p95 (ms) | Delta (`us`, `%`) | Paired med (`us`) | Median peak (MB) | Max peak (MB) |
+|---|---|---:|---:|---:|---:|---:|
+| `tlm-base` | mixed off | `1.2827 -> 1.3202` | `+37.5` (`+2.92%`) | `+35.2` | `26.74 -> 26.72` (`-0.02`) | `28.07 -> 28.03` (`-0.03`) |
+| `tlm-base` | mixed on | `1.5631 -> 1.6533` | `+90.2` (`+5.77%`) | `+89.6` | `34.08 -> 33.75` (`-0.33`) | `34.92 -> 34.82` (`-0.10`) |
+| `tlm-cap12` | mixed off | `1.2848 -> 1.3282` | `+43.4` (`+3.38%`) | `+44.1` | `26.72 -> 26.72` (`+0.00`) | `28.87 -> 27.61` (`-1.26`) |
+| `tlm-cap12` | mixed on | `1.5664 -> 1.6750` | `+108.6` (`+6.93%`) | `+114.1` | `34.08 -> 33.90` (`-0.18`) | `36.14 -> 36.00` (`-0.15`) |
+
+### Takeaway for follow-up work
+
+Toneless lattice/trigram LM rebalancing (`w = w_tri = 0.75`) plus primary-split
+`cap = 12` consistently lifts toneless recall `@16` (`+24` on `v1-val`, `+34` on
+`v2`, `+26` on sealed `v3`, all `p < 1e-5`) and bare-slip `@1` (`+38` neighbor,
+`+19` transpose, `+8` delete, `+11` insert on `v3`) with `-101` session picks
+and `-2,491` fix keys, at `+0` model bytes and `+3.4% / +6.9%` p95. Converting
+more of that `+26 @16` gain into `@1` (`+14`, `26W/12L` on `v3`) without the
+`12` polyphonic/reading-prior losses requires either a polyphony-aware reading
+prior or reranker training matched to the `w = 0.75` candidate distribution.
+
+## Replay
+
+Offline, deterministic, no runtime LLM. Apply
+`tools/probes/toneless-gap/toneless-lm.patch` to a copy of `core-zig/`, build
+`misstype-dev` with `-Doptimize=ReleaseFast`, and run the scripts in
+`tools/probes/toneless-gap/` with `MISSTYPE_WORD_LM=$PWD/Resources/word_model.bin`,
+`MISSTYPE_WORD_LM_WEIGHT=0.5`, and `dist/MisstypeIME.app/Contents/Resources`.
+
+```sh
+zig_bin=$(script/zig/bootstrap.sh)
+(cd core-zig && "$zig_bin" build dev -Doptimize=ReleaseFast)
+cp core-zig/zig-out/bin/misstype-dev .cache/base-dev
+mkdir -p .cache/tlm-src/core-zig
+cp -R core-zig/build.zig core-zig/build.zig.zon core-zig/src .cache/tlm-src/core-zig/
+ln -s "$PWD/third_party" .cache/tlm-src/third_party
+patch -d .cache/tlm-src/core-zig -p1 < tools/probes/toneless-gap/toneless-lm.patch
+(cd .cache/tlm-src/core-zig && "$zig_bin" build dev -Doptimize=ReleaseFast)
+cp .cache/tlm-src/core-zig/zig-out/bin/misstype-dev .cache/tlm-dev
+p=tools/probes/toneless-gap
+python3 $p/eval_toneless.py v1-val --bin .cache/tlm-dev --base-cache .cache/v1_val_base.json --env MISSTYPE_TONELESS_LM=0 --check-parity
+python3 $p/eval_toneless.py v2 --bin .cache/tlm-dev --base-cache .cache/v2_base.json --env MISSTYPE_TONELESS_LM=0 --check-parity
+python3 $p/eval_toneless.py v3 --bin .cache/tlm-dev --base-cache .cache/ranking-v3/v3_base.json
+python3 $p/run_regressions.py --label tlm-cap12
+python3 $p/run_ab_bench.py --label tlm-cap12 --reps 5
+```
+
+

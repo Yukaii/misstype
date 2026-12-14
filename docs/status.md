@@ -197,6 +197,30 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   both-reached picks, unreachable `601 -> 566`), `mixed` `0W/0L`, `typo_reach`
   `0W/0L`, interleaved A/B p95 `-40.2 us` off / `-12.1 us` on (batch 2, 5 reps),
   peak steady, `+0` model bytes.
+- **Toneless LM weight & cap calibration trial (2026-12-14, rejected)**.
+  [Toneless-gap trial](toneless-gap.md) diagnosed the `243` paired
+  toned-right / bare-wrong gap rows across spent dev splits (`v1-val` + `v2`,
+  `1,664` docs): `139` (`57.2%`) were in `@16`, `98` (`40.3%`) absent (`69`
+  beam-pruned in caps, `23` cut by entry caps), and MSTL v2 already had
+  `78.7%–79.6%` exact bigram/trigram hits (`0%` OOV), with `0.50 * entry.score`
+  double-counting static unigram frequency against Taiwan context. Locked
+  `tlm-cap12` on dev (pure toneless runs `>= 4` syllables, `pure_run`,
+  non-Latin boundaries, balanced `w = w_tri = 0.75`, primary-split `cap = 12`,
+  off-switch `MISSTYPE_TONELESS_LM=0` verified byte-identical on `29,952` dev
+  decodes and `3,328` sessions; dev `+52` `bare/clean @1`, `+58 @16`) and
+  evaluated once on a new sealed `v3` split (`1,024` docs, `753` domains,
+  unused HPLT shard `01651`, seed `501216`): `bare/clean @1` rose `713 -> 727`
+  (`+14`, `+1.37%`, `26W/12L`, McNemar `p = 0.03355`), missing the
+  pre-registered `>= +21` (`>= +2.0%`) and `p < 0.01` primary bar despite
+  passing every other gate (`bare/clean @16` `+26` [`28W/2L`, `p = 8.68e-7`],
+  `bare/neighbor @1` `+38` [`p = 1.21e-6`], `bare/transpose` `+19`,
+  `bare/delete` `+8`, `bare/insert` `+11`, all 12 `toned`/`partial` rows
+  `0W/0L`, v3 sessions `-6` unreachable / `-101` picks / `-2,491` fix keys /
+  `+0` switches, `typing_eval` `zh` `49W/20L` / `mixed` `0W/0L`, `typo_reach`
+  `2W/0L`, 5-rep A/B p95 `+3.38%` off / `+6.93%` on, peak `+0.00 / -0.18 MB`,
+  `+0` model bytes). Rejected under pre-registered stop rules; production code
+  and model reverted to baseline and replayable patch preserved at
+  `tools/probes/toneless-gap/toneless-lm.patch`.
 - **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
   toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
   paths within the entry caps but failed word beam search. Raising the cap
