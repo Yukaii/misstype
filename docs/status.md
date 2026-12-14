@@ -244,6 +244,22 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   `toned`/`partial` rows. Rejected under pre-registered stop rules; production
   code and model reverted to baseline and replayable patch preserved at
   `tools/probes/toneless-search/toneless-search.patch`.
+- **Confirmatory v5 replication of `h1h2-fast` (2026-12-14, rejected)**.
+  [Toneless-confirm replication](toneless-confirm.md) tested Part 9's locked
+  `h1h2-fast` patch byte-for-byte (zero tuning) once on a larger sealed `v5`
+  split (`2,048` docs, `509` domains, cap `170` / max `134`, seed `701219`,
+  unused HPLT shards `01670` + `01675`, domain-disjoint from `v1`–`v4`,
+  SHA-256 `c50d530e...`): `bare/clean @1` rose `1,375 -> 1,397` (`+22`,
+  `+1.07%`, `51W/29L`, McNemar `p = 0.01832`), failing the pre-registered
+  primary bar (`>= +31` / `>= 1.5%` and `p < 0.01`) even though every other
+  guard passed (`bare/clean @4` `+54`, `bare/clean @16` `+73` [`82W/9L`,
+  `p = 7.09e-16`], bare slips `+29/+13/+10/+74`, all 12 `toned`/`partial` rows
+  `0W/0L`, v5 sessions `unreach -9` / `picks -120` / `fix -1,120` / `switches
+  +0`, `typing_eval` model-off `0W/0L` vs baseline and model-on `zh 51W/12L` /
+  `mixed 0W/0L`, `typo_reach 0W/0L`, 5-rep A/B p95 `+7.94%` off / `+7.03%` on,
+  peak `-0.97 / +0.97 MB`). Rejected under the pre-registered stop rule;
+  production `core-zig/` reverted to `e463141` and scripts preserved under
+  `tools/probes/toneless-confirm/`.
 - **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
   toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
   paths within the entry caps but failed word beam search. Raising the cap
