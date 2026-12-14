@@ -70,9 +70,6 @@ pub const Candidate = struct {
     /// Word-model ID of the last word, set and read only inside one
     /// `Lexicon.decodeOptions` (its history for the next word).
     lm_history: u32 = 0,
-    /// Word-model path score used for beam pruning during LM-scored toneless
-    /// search (`decodeOptions` / `Merger`); unused when pruning is off.
-    prune_score: f64 = 0,
     alignment: []const Span = &.{},
     syllables: []const Syllable = &.{},
     runs: []const Range = &.{},

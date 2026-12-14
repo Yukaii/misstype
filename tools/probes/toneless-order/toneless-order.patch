@@ -1,0 +1,1621 @@
+diff --git a/src/candidate.zig b/src/candidate.zig
+index 1572995..863d073 100644
+--- a/src/candidate.zig
++++ b/src/candidate.zig
+@@ -70,6 +70,9 @@ pub const Candidate = struct {
+     /// Word-model ID of the last word, set and read only inside one
+     /// `Lexicon.decodeOptions` (its history for the next word).
+     lm_history: u32 = 0,
++    /// Word-model path score used for beam pruning during LM-scored toneless
++    /// search (`decodeOptions` / `Merger`); unused when pruning is off.
++    prune_score: f64 = 0,
+     alignment: []const Span = &.{},
+     syllables: []const Syllable = &.{},
+     runs: []const Range = &.{},
+diff --git a/src/capi.zig b/src/capi.zig
+index 2746163..81267fa 100644
+--- a/src/capi.zig
++++ b/src/capi.zig
+@@ -183,6 +183,24 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
+         };
+         if (adopted) |_| {
+             decoder.applyDefaultModelWeights(core.Lexicon.default_word_model_weight);
++            if (std.c.getenv("MISSTYPE_TONELESS_SEARCH")) |v| {
++                if (std.mem.eql(u8, std.mem.span(v), "0")) {
++                    decoder.toneless_prune_lm = 0;
++                    decoder.toneless_prune_trigram = false;
++                    decoder.toneless_prune_cap = 0;
++                    decoder.toneless_neural_max_cands = 0;
++                    decoder.toneless_neural_margin = 0;
++                    decoder.toneless_neural_right_margin = 0;
++                    decoder.toneless_neural_weight = 0;
++                    decoder.toneless_neural_eos_weight = 0;
++                    decoder.toneless_order_enabled = false;
++                }
++            }
++            if (std.c.getenv("MISSTYPE_TONELESS_ORDER")) |v| {
++                if (std.mem.eql(u8, std.mem.span(v), "0")) {
++                    decoder.toneless_order_enabled = false;
++                }
++            }
+         } else |_| {}
+     }
+     if (decoder.word_model == null) {
+diff --git a/src/dev.zig b/src/dev.zig
+index e3d5074..4699b14 100644
+--- a/src/dev.zig
++++ b/src/dev.zig
+@@ -217,6 +217,66 @@ const Cli = struct {
+         if (std.c.getenv("MISSTYPE_TONELESS_CAP")) |n| {
+             lexicon.decode_clean_toneless_cap = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+         }
++        if (std.c.getenv("MISSTYPE_TONELESS_SEARCH")) |v| {
++            if (std.mem.eql(u8, std.mem.span(v), "0")) {
++                lexicon.toneless_prune_lm = 0;
++                lexicon.toneless_prune_trigram = false;
++                lexicon.toneless_prune_cap = 0;
++                lexicon.toneless_neural_max_cands = 0;
++                lexicon.toneless_neural_margin = 0;
++                lexicon.toneless_neural_right_margin = 0;
++                lexicon.toneless_neural_weight = 0;
++                lexicon.toneless_neural_eos_weight = 0;
++                lexicon.toneless_order_enabled = false;
++            }
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_ORDER")) |v| {
++            if (std.mem.eql(u8, std.mem.span(v), "0")) {
++                lexicon.toneless_order_enabled = false;
++            }
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_ORDER_UNI")) |v| {
++            lexicon.toneless_order_uni = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_ORDER_RP")) |v| {
++            lexicon.toneless_order_rp = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_ORDER_TRI")) |v| {
++            lexicon.toneless_order_tri = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_ORDER_NN")) |v| {
++            lexicon.toneless_order_nn_weight = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_ORDER_NEOS")) |v| {
++            lexicon.toneless_order_nn_eos = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_ORDER_REC")) |v| {
++            lexicon.toneless_order_apply_recovered = !std.mem.eql(u8, std.mem.span(v), "0");
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_PRUNE_LM")) |v| {
++            lexicon.toneless_prune_lm = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_PRUNE_TRI")) |v| {
++            lexicon.toneless_prune_trigram = !std.mem.eql(u8, std.mem.span(v), "0");
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_PRUNE_CAP")) |v| {
++            lexicon.toneless_prune_cap = try std.fmt.parseInt(usize, std.mem.span(v), 10);
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_NN_MAX")) |v| {
++            lexicon.toneless_neural_max_cands = try std.fmt.parseInt(usize, std.mem.span(v), 10);
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_NN_MARGIN")) |v| {
++            lexicon.toneless_neural_margin = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_NN_RM")) |v| {
++            lexicon.toneless_neural_right_margin = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_NN_WEIGHT")) |v| {
++            lexicon.toneless_neural_weight = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
++        if (std.c.getenv("MISSTYPE_TONELESS_NN_EOS")) |v| {
++            lexicon.toneless_neural_eos_weight = try std.fmt.parseFloat(f64, std.mem.span(v));
++        }
+         return lexicon;
+     }
+ 
+diff --git a/src/lexicon.zig b/src/lexicon.zig
+index 9df2436..b27e341 100644
+--- a/src/lexicon.zig
++++ b/src/lexicon.zig
+@@ -210,9 +210,41 @@ pub const Lexicon = struct {
+     neural_eos_weight: f64 = 0,
+     neural_margin: f64 = 8.0,
+     neural_max_cands: usize = 12,
++    neural_right_margin: f64 = 1.5,
+     /// Decode-time entries per node for clean toneless single syllables when a
+     /// word model is active (6 balances toneless homophone recall and latency).
+     decode_clean_toneless_cap: usize = 6,
++    /// H2: LM-scored beam pruning weight on eligible pure toneless runs
++    /// (`0` = off, byte-identical to baseline; `1.0` = pure word-model path score).
++    toneless_prune_lm: f64 = 0,
++    /// H2: use pre-resolved MSTL v2 trigrams (instead of bigrams) in `prune_score`.
++    toneless_prune_trigram: bool = false,
++    /// Optional primary-split clean toneless single-char cap when H2 pruning is active (`0` = default 6).
++    toneless_prune_cap: usize = 0,
++    /// H1: wider neural rerank candidate cap on eligible pure toneless runs (`0` = default 5).
++    toneless_neural_max_cands: usize = 0,
++    /// H1: wider neural rerank margin (nats) on eligible pure toneless runs (`0` = default 3.2).
++    toneless_neural_margin: f64 = 0,
++    /// H1: optional Pass-2 EOS margin (nats) on eligible pure toneless runs (`0` = default 1.5).
++    toneless_neural_right_margin: f64 = 0,
++    /// Optional neural weight overrides on eligible pure toneless runs (`0` = default 0.40 / 0.15).
++    toneless_neural_weight: f64 = 0,
++    toneless_neural_eos_weight: f64 = 0,
++    /// Part 11: polyphone-preserving final top-K ordering on eligible pure toneless runs.
++    toneless_order_enabled: bool = false,
++    toneless_order_uni: f64 = default_toneless_order_uni,
++    toneless_order_rp: f64 = default_toneless_order_rp,
++    toneless_order_tri: f64 = default_toneless_order_tri,
++    toneless_order_nn_weight: f64 = default_toneless_order_nn_weight,
++    toneless_order_nn_eos: f64 = default_toneless_order_nn_eos,
++    toneless_order_apply_recovered: bool = false,
++    /// Sorted table of polyphonic lexicon words (`max_score - min_score > 1e-4`),
++    /// storing each word's highest static lexicon score across all readings (~82 KB).
++    poly_best: []PolyBest = &.{},
++    /// Internal per-call flag: active LM-scored beam pruning in `decodeOptions`/`Merger`.
++    prune_active: bool = false,
++    /// Internal per-call flag: active Part 11 toneless final ordering in `rerankTrigrams`.
++    toneless_order_active: bool = false,
+     /// Calibrated toneless slip recovery on mostly-toneless pure runs (>= 5
+     /// syllables): 1-edit recovery cap, isolated-syllable slot completions,
+     /// and length-normalized recovery promotion.
+@@ -424,6 +456,11 @@ pub const Lexicon = struct {
+         self.installWordModel(table, cache, null, mapped);
+     }
+ 
++    const PolyBest = struct {
++        hash: u64,
++        best: f32,
++    };
++
+     pub const default_word_model_weight: f64 = 0.5;
+     pub const default_rerank_eos_weight: f64 = 0.35;
+     pub const default_rerank_trigram_weight: f64 = 0.58;
+@@ -431,6 +468,18 @@ pub const Lexicon = struct {
+     pub const default_neural_eos_weight: f64 = 0.15;
+     pub const default_neural_margin: f64 = 3.2;
+     pub const default_neural_max_cands: usize = 5;
++    pub const default_toneless_prune_lm: f64 = 0.90;
++    pub const default_toneless_prune_cap: usize = 10;
++    pub const default_toneless_neural_max_cands: usize = 10;
++    pub const default_toneless_neural_margin: f64 = 6.0;
++    pub const default_toneless_neural_right_margin: f64 = 2.0;
++    pub const default_toneless_neural_weight: f64 = 0.55;
++    pub const default_toneless_neural_eos_weight: f64 = 0.20;
++    pub const default_toneless_order_uni: f64 = 0.15;
++    pub const default_toneless_order_rp: f64 = 0.75;
++    pub const default_toneless_order_tri: f64 = 0.58;
++    pub const default_toneless_order_nn_weight: f64 = 0.40;
++    pub const default_toneless_order_nn_eos: f64 = 0.15;
+ 
+     /// Apply production scoring weights for an installed word model (and any
+     /// embedded trigram / neural reranker). When `weight == 0`, leaves rerank
+@@ -438,6 +487,15 @@ pub const Lexicon = struct {
+     pub fn applyDefaultModelWeights(self: *Lexicon, weight: f64) void {
+         self.word_model_weight = weight;
+         if (weight <= 0) return;
++        self.toneless_prune_lm = default_toneless_prune_lm;
++        self.toneless_prune_trigram = true;
++        self.toneless_prune_cap = default_toneless_prune_cap;
++        self.toneless_order_enabled = true;
++        self.toneless_order_uni = default_toneless_order_uni;
++        self.toneless_order_rp = default_toneless_order_rp;
++        self.toneless_order_tri = default_toneless_order_tri;
++        self.toneless_order_nn_weight = default_toneless_order_nn_weight;
++        self.toneless_order_nn_eos = default_toneless_order_nn_eos;
+         if (self.word_model) |wm| {
+             if (wm.trigramTable() != null) {
+                 self.rerank_eos_weight = default_rerank_eos_weight;
+@@ -449,6 +507,11 @@ pub const Lexicon = struct {
+             self.neural_eos_weight = default_neural_eos_weight;
+             self.neural_margin = default_neural_margin;
+             self.neural_max_cands = default_neural_max_cands;
++            self.toneless_neural_max_cands = default_toneless_neural_max_cands;
++            self.toneless_neural_margin = default_toneless_neural_margin;
++            self.toneless_neural_right_margin = default_toneless_neural_right_margin;
++            self.toneless_neural_weight = default_toneless_neural_weight;
++            self.toneless_neural_eos_weight = default_toneless_neural_eos_weight;
+         }
+     }
+ 
+@@ -565,6 +628,91 @@ pub const Lexicon = struct {
+                 };
+             }
+         }
++        if (self.poly_best.len == 0 and self.entry_count > 0) {
++            self.buildPolyphoneBest(gpa);
++        }
++    }
++
++    fn buildPolyphoneBest(self: *Lexicon, gpa: Allocator) void {
++        const MinMax = struct { min: f32, max: f32 };
++        var map: std.AutoHashMapUnmanaged(u64, MinMax) = .empty;
++        defer map.deinit(gpa);
++        map.ensureTotalCapacity(gpa, @intCast(self.entry_count)) catch return;
++        for (0..self.entry_count) |i| {
++            const text = self.baseEntryText(@intCast(i));
++            const h = std.hash.Wyhash.hash(0, text);
++            const sc: f32 = @floatCast(self.entry_score[i]);
++            const gop = map.getOrPutAssumeCapacity(h);
++            if (!gop.found_existing) {
++                gop.value_ptr.* = .{ .min = sc, .max = sc };
++            } else {
++                if (sc < gop.value_ptr.min) gop.value_ptr.min = sc;
++                if (sc > gop.value_ptr.max) gop.value_ptr.max = sc;
++            }
++        }
++        for (self.toneless_score, self.toneless_entry) |sc64, ei| {
++            const text = self.baseEntryText(ei);
++            const h = std.hash.Wyhash.hash(0, text);
++            const sc: f32 = @floatCast(sc64);
++            const gop = map.getOrPut(gpa, h) catch return;
++            if (!gop.found_existing) {
++                gop.value_ptr.* = .{ .min = sc, .max = sc };
++            } else {
++                if (sc < gop.value_ptr.min) gop.value_ptr.min = sc;
++                if (sc > gop.value_ptr.max) gop.value_ptr.max = sc;
++            }
++        }
++        var count: usize = 0;
++        var it = map.iterator();
++        while (it.next()) |kv| {
++            if (kv.value_ptr.max - kv.value_ptr.min > 1e-4) count += 1;
++        }
++        if (count == 0) return;
++        const buf = gpa.alloc(PolyBest, count) catch return;
++        var idx: usize = 0;
++        var it2 = map.iterator();
++        while (it2.next()) |kv| {
++            if (kv.value_ptr.max - kv.value_ptr.min > 1e-4) {
++                buf[idx] = .{ .hash = kv.key_ptr.*, .best = kv.value_ptr.max };
++                idx += 1;
++            }
++        }
++        std.mem.sort(PolyBest, buf, {}, struct {
++            fn lt(_: void, a: PolyBest, b: PolyBest) bool {
++                return a.hash < b.hash;
++            }
++        }.lt);
++        self.poly_best = buf;
++    }
++
++    fn bestWordScore(self: *const Lexicon, text: []const u8, e_score: f64) f64 {
++        if (self.poly_best.len == 0) return e_score;
++        const h = std.hash.Wyhash.hash(0, text);
++        var lo: usize = 0;
++        var hi: usize = self.poly_best.len;
++        while (lo < hi) {
++            const mid = lo + (hi - lo) / 2;
++            const cur = self.poly_best[mid].hash;
++            if (cur == h) return @max(e_score, @as(f64, self.poly_best[mid].best));
++            if (cur < h) lo = mid + 1 else hi = mid;
++        }
++        return e_score;
++    }
++
++    fn spanEntryScore(self: *const Lexicon, node: u32, is_single_toneless: bool, word_text: []const u8) ?f64 {
++        const entries = self.nodeEntries(node, is_single_toneless);
++        for (0..entries.len()) |i| {
++            const e = entries.get(self, i);
++            if (std.mem.eql(u8, e.text, word_text)) return e.score;
++        }
++        if (is_single_toneless) {
++            const fallback = self.nodeEntries(node, false);
++            for (0..fallback.len()) |i| {
++                const e = fallback.get(self, i);
++                if (std.mem.eql(u8, e.text, word_text)) return e.score;
++            }
++        }
++        return null;
+     }
+ 
+     fn modelId(self: *const Lexicon, text: []const u8) u32 {
+@@ -582,6 +730,7 @@ pub const Lexicon = struct {
+         if (self.rerank_model_owned) |bytes| gpa.free(bytes);
+         if (self.rerank_model_mapped) |bytes| storage.unmap(bytes);
+         if (self.entry_lm) |lms| gpa.free(lms);
++        if (self.poly_best.len > 0) gpa.free(self.poly_best);
+         gpa.free(self.child_start);
+         gpa.free(self.node_reading);
+         gpa.free(self.root_child);
+@@ -1527,10 +1676,35 @@ pub const Lexicon = struct {
+             }
+         }
+         defer _ = self.decode_scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
+-        var merger: Merger = .{ .lexicon = self, .arena = arena, .scratch = self.decode_scratch, .opts = opts };
++        var run_lex = self.*;
++        const ts_active = complete.len == 0 and segment_options.len > 0 and self.tonelessSearchEligible(segment_options[0], opts);
++        if (ts_active) run_lex.applyTonelessSearch();
++        var merger: Merger = .{ .lexicon = &run_lex, .arena = arena, .scratch = self.decode_scratch, .opts = opts, .by_prune = run_lex.prune_active };
+         for (expanded.items) |prefix| {
+             for (segment_options) |segmentation| {
+                 if (merger.budget <= 0) break;
++                if (merger.by_prune and merger.budget <= 10) {
++                    merger.by_prune = false;
++                    std.mem.sort(Candidate, merger.merged.items, {}, struct {
++                        fn lt(_: void, a: Candidate, b: Candidate) bool {
++                            return candidate_mod.better(a, b);
++                        }
++                    }.lt);
++                    run_lex.prune_active = false;
++                }
++                const prev_cap = run_lex.decode_clean_toneless_cap;
++                const prev_tri = run_lex.toneless_prune_trigram;
++                if (ts_active and merger.budget == 12) {
++                    if (self.toneless_prune_cap > 0) run_lex.decode_clean_toneless_cap = self.toneless_prune_cap;
++                } else {
++                    // Trigram pruning runs on the primary split only so secondary
++                    // splits keep fast cached bigram pruning.
++                    run_lex.toneless_prune_trigram = false;
++                }
++                defer {
++                    run_lex.decode_clean_toneless_cap = prev_cap;
++                    run_lex.toneless_prune_trigram = prev_tri;
++                }
+                 try merger.merge(try concat(arena, prefix, segmentation));
+             }
+         }
+@@ -1557,14 +1731,23 @@ pub const Lexicon = struct {
+                 }
+             }
+         }
++        if (merger.by_prune) {
++            merger.by_prune = false;
++            std.mem.sort(Candidate, merger.merged.items, {}, struct {
++                fn lt(_: void, a: Candidate, b: Candidate) bool {
++                    return candidate_mod.better(a, b);
++                }
++            }.lt);
++        }
++        run_lex.prune_active = false;
+         // The experimental gate keeps all repair search off while a clean
+         // candidate exists; the recovery lane is repair search too.
+         if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
+-            try self.recover(arena, &merger, tone_tolerance);
++            try run_lex.recover(arena, &merger, tone_tolerance);
+         const out = merger.finish();
+-        self.rerankTrigrams(out, opts.before, opts.after);
+-        if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
+-        self.finalizeRecovered(out, self.slipRecoveryEligible(merger.plain_split, opts));
++        run_lex.rerankTrigrams(out, opts.before, opts.after);
++        if (opts.rerank_neural) run_lex.rerankNeural(out, opts.before, opts.after);
++        run_lex.finalizeRecovered(out, run_lex.slipRecoveryEligible(merger.plain_split, opts));
+         return out;
+     }
+ 
+@@ -1597,6 +1780,7 @@ pub const Lexicon = struct {
+         merged: std.ArrayList(Candidate) = .empty,
+         by_text: std.StringHashMapUnmanaged(usize) = .empty,
+         unbounded: bool = false,
++        by_prune: bool = false,
+         budget: i32 = 12,
+         /// Best score without learned picks, and the split it came from.
+         plain_best: ?f64 = null,
+@@ -1605,7 +1789,7 @@ pub const Lexicon = struct {
+         fn best(m: *const Merger) ?Candidate {
+             const items = m.merged.items;
+             if (items.len == 0) return null;
+-            if (!m.unbounded) return items[0];
++            if (!m.unbounded and !m.by_prune) return items[0];
+             var winner = items[0];
+             for (items[1..]) |c| {
+                 if (candidate_mod.better(c, winner)) winner = c;
+@@ -1697,15 +1881,18 @@ pub const Lexicon = struct {
+                 const cutoff: ?Candidate = if (m.merged.items.len >= cap) m.merged.items[cap - 1] else null;
+                 var stable: std.ArrayList(bool) = .empty;
+                 for (m.merged.items) |existing| try stable.append(m.arena, unicode.canonicalStable(existing.text));
++                const bp = m.by_prune;
+                 for (decoded) |c| {
+                     if (cutoff) |cut| {
+-                        if (!candidate_mod.better(c, cut)) continue;
++                        if (!candBetter(c, cut, bp)) continue;
+                     }
+                     const c_stable = unicode.canonicalStable(c.text);
+                     var skip = false;
+                     for (m.merged.items, 0..) |existing, i| {
+                         if (!sameText(existing.text, stable.items[i], c.text, c_stable)) continue;
+-                        if (existing.score >= c.score) {
++                        const exist_key = if (bp) existing.prune_score else existing.score;
++                        const c_key = if (bp) c.prune_score else c.score;
++                        if (exist_key > c_key or (exist_key == c_key and existing.score >= c.score)) {
+                             skip = true;
+                         } else {
+                             _ = m.merged.orderedRemove(i);
+@@ -1718,11 +1905,19 @@ pub const Lexicon = struct {
+                     try m.merged.append(m.arena, kept);
+                     try stable.append(m.arena, c_stable);
+                 }
+-                std.mem.sort(Candidate, m.merged.items, {}, struct {
+-                    fn lt(_: void, a: Candidate, b: Candidate) bool {
+-                        return candidate_mod.better(a, b);
+-                    }
+-                }.lt);
++                if (bp) {
++                    std.mem.sort(Candidate, m.merged.items, {}, struct {
++                        fn lt(_: void, a: Candidate, b: Candidate) bool {
++                            return candBetter(a, b, true);
++                        }
++                    }.lt);
++                } else {
++                    std.mem.sort(Candidate, m.merged.items, {}, struct {
++                        fn lt(_: void, a: Candidate, b: Candidate) bool {
++                            return candidate_mod.better(a, b);
++                        }
++                    }.lt);
++                }
+                 m.merged.shrinkRetainingCapacity(@min(m.merged.items.len, cap));
+             }
+         }
+@@ -1744,6 +1939,35 @@ pub const Lexicon = struct {
+     /// below it, the lane shifted as a block to keep its order), rank among
+     /// the rest by their own score, and come with room of their own
+     /// (`recovery_room`), so no candidate of the decoder drops out.
++    fn tonelessSearchEligible(self: *const Lexicon, syllables: []const Syllable, opts: DecodeOptions) bool {
++        if (self.toneless_prune_lm <= 0 and self.toneless_neural_max_cands == 0 and self.toneless_neural_margin <= 0) return false;
++        if (self.word_model == null or self.word_model_weight <= 0 or
++            !opts.pure_run or !opts.recover or
++            opts.before == .latin or opts.after == .latin or
++            syllables.len < 4) return false;
++        for (syllables) |s| {
++            if (s.tone != null) return false;
++        }
++        return true;
++    }
++
++    fn applyTonelessSearch(self: *Lexicon) void {
++        if (self.toneless_prune_lm > 0) self.prune_active = true;
++        if (self.toneless_order_enabled) self.toneless_order_active = true;
++        if (self.neural_weight > 0) {
++            if (self.toneless_neural_max_cands > 0) self.neural_max_cands = self.toneless_neural_max_cands;
++            if (self.toneless_neural_margin > 0) self.neural_margin = self.toneless_neural_margin;
++            if (self.toneless_neural_right_margin > 0) self.neural_right_margin = self.toneless_neural_right_margin;
++            if (self.toneless_order_active) {
++                if (self.toneless_order_nn_weight > 0) self.neural_weight = self.toneless_order_nn_weight else if (self.toneless_neural_weight > 0) self.neural_weight = self.toneless_neural_weight;
++                if (self.toneless_order_nn_eos > 0) self.neural_eos_weight = self.toneless_order_nn_eos else if (self.toneless_neural_eos_weight > 0) self.neural_eos_weight = self.toneless_neural_eos_weight;
++            } else {
++                if (self.toneless_neural_weight > 0) self.neural_weight = self.toneless_neural_weight;
++                if (self.toneless_neural_eos_weight > 0) self.neural_eos_weight = self.toneless_neural_eos_weight;
++            }
++        }
++    }
++
+     fn slipRecoveryEligible(self: *const Lexicon, split: []const Syllable, opts: DecodeOptions) bool {
+         if (!self.slip_recovery or self.word_model == null or self.word_model_weight <= 0 or
+             !opts.pure_run or !opts.recover or !opts.fuzzy or
+@@ -2053,9 +2277,23 @@ pub const Lexicon = struct {
+ 
+     /// Top candidates for syllables, best first.
+     pub fn decode(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, opts: DecodeOptions) ![]Candidate {
+-        const out = try self.decodeRaw(arena, syllables, opts);
+-        self.rerankTrigrams(out, opts.before, opts.after);
+-        if (opts.rerank_neural) self.rerankNeural(out, opts.before, opts.after);
++        var run_lex = self.*;
++        const ts_active = self.tonelessSearchEligible(syllables, opts);
++        if (ts_active) {
++            run_lex.applyTonelessSearch();
++            if (self.toneless_prune_cap > 0) run_lex.decode_clean_toneless_cap = self.toneless_prune_cap;
++        }
++        const out = try run_lex.decodeRaw(arena, syllables, opts);
++        if (run_lex.prune_active) {
++            std.mem.sort(Candidate, out, {}, struct {
++                fn lt(_: void, a: Candidate, b: Candidate) bool {
++                    return candidate_mod.better(a, b);
++                }
++            }.lt);
++            run_lex.prune_active = false;
++        }
++        run_lex.rerankTrigrams(out, opts.before, opts.after);
++        if (opts.rerank_neural) run_lex.rerankNeural(out, opts.before, opts.after);
+         return out;
+     }
+ 
+@@ -2079,24 +2317,36 @@ pub const Lexicon = struct {
+         return unicode.equal(a, b);
+     }
+ 
++    fn candBetter(a: Candidate, b: Candidate, by_prune: bool) bool {
++        if (!by_prune) return candidate_mod.better(a, b);
++        if (a.prune_score != b.prune_score) return a.prune_score > b.prune_score;
++        return candidate_mod.better(a, b);
++    }
++
+     const Beam = struct {
+         items: [beam_width]Candidate = undefined,
+         /// Per item: its text is canonically stable (see `sameText`).
+         stable: [beam_width]bool = undefined,
+         len: usize = 0,
++        by_prune: bool = false,
+ 
+         fn slice(beam: *const Beam) []const Candidate {
+             return beam.items[0..beam.len];
+         }
+ 
+         fn admits(beam: *const Beam, score: f64) bool {
+-            return beam.len < beam_width or score >= beam.items[beam_width - 1].score;
++            if (beam.len < beam_width) return true;
++            const last = beam.items[beam_width - 1];
++            return score >= if (beam.by_prune) last.prune_score else last.score;
+         }
+ 
+         fn add(beam: *Beam, candidate: Candidate, stable: bool) void {
++            const bp = beam.by_prune;
+             for (beam.slice(), 0..) |existing, i| {
+                 if (!sameText(existing.text, beam.stable[i], candidate.text, stable)) continue;
+-                if (existing.score >= candidate.score) return;
++                const exist_key = if (bp) existing.prune_score else existing.score;
++                const cand_key = if (bp) candidate.prune_score else candidate.score;
++                if (exist_key > cand_key or (exist_key == cand_key and existing.score >= candidate.score)) return;
+                 std.mem.copyForwards(Candidate, beam.items[i .. beam.len - 1], beam.items[i + 1 .. beam.len]);
+                 std.mem.copyForwards(bool, beam.stable[i .. beam.len - 1], beam.stable[i + 1 .. beam.len]);
+                 beam.len -= 1;
+@@ -2104,7 +2354,7 @@ pub const Lexicon = struct {
+             }
+             var position = beam.len;
+             for (beam.slice(), 0..) |existing, i| {
+-                if (candidate_mod.better(candidate, existing)) {
++                if (candBetter(candidate, existing, bp)) {
+                     position = i;
+                     break;
+                 }
+@@ -2298,8 +2548,16 @@ pub const Lexicon = struct {
+         const single = syllables.len == 1;
+         var single_items: std.ArrayList(Candidate) = .empty;
+         var single_index: std.StringHashMapUnmanaged(usize) = .empty;
++        // Word model: histories resolved once per span start, targets once per entry.
++        const model: ?word_model.Table = if (self.word_model != null and self.word_model_weight > 0) self.word_model.? else null;
++        const use_prune = !single and self.prune_active and model != null and self.toneless_prune_lm > 0;
++        const prune_alpha: f64 = if (use_prune) self.toneless_prune_lm else self.word_model_weight;
++        const prune_tri: ?trigram_lm.Table = if (use_prune and self.toneless_prune_trigram and self.rerank_model == null)
++            model.?.trigramTable()
++        else
++            null;
+         const paths = try arena.alloc(Beam, syllables.len + 1);
+-        for (paths) |*beam| beam.* = .{};
++        for (paths) |*beam| beam.* = .{ .by_prune = use_prune };
+         paths[0].add(Candidate.empty(), true);
+         var states: std.ArrayList(State) = .empty;
+         var next: std.ArrayList(State) = .empty;
+@@ -2308,10 +2566,9 @@ pub const Lexicon = struct {
+         var input_key: std.ArrayList(u8) = .empty;
+         var pins: ?PinLookup = if (locked) |l| try PinLookup.init(arena, l) else null;
+         var previous_words: [beam_width][]const u8 = undefined;
+-        // Word model: histories resolved once per span start, targets once per entry.
+-        const model: ?word_model.Table = if (self.word_model != null and self.word_model_weight > 0) self.word_model.? else null;
+         const unk_id: u32 = if (model) |m| m.unknownId() else Entry.no_lm_id;
+         var model_history: [beam_width]u32 = undefined;
++        var tri_ctx: [beam_width]?trigram_lm.Table.CtxHandle = @splat(null);
+         // Models built with a `<latin>` symbol (tools/word_lm.py) start a run
+         // that follows English or digits there; older models keep sentence
+         // start. A committed word the model has no record of keeps sentence
+@@ -2338,11 +2595,13 @@ pub const Lexicon = struct {
+             const raw_stable = unicode.canonicalStable(raw);
+             const raw_history: u32 = if (model) |m| m.history(raw) else 0;
+             for (prefixes[0..prefix_count], paths[start].stable[0..prefix_count]) |prefix, prefix_stable| {
++                const raw_key = (if (use_prune) prefix.prune_score else prefix.score) - 100;
+                 if (single) {
+                     try addUnbounded(arena, &single_items, &single_index, try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node, Span.no_lm));
+-                } else if (paths[start + 1].admits(prefix.score - 100)) {
++                } else if (paths[start + 1].admits(raw_key)) {
+                     var raw_candidate = try extend(arena, prefix, raw, prefix.score - 100, prefix.repairs, prefix.unresolved + 1, start, start + 1, Span.no_node, Span.no_lm);
+                     raw_candidate.lm_history = raw_history;
++                    raw_candidate.prune_score = prefix.prune_score - 100;
+                     paths[start + 1].add(raw_candidate, prefix_stable and raw_stable);
+                 }
+             }
+@@ -2362,7 +2621,8 @@ pub const Lexicon = struct {
+             var max_prefix_score: f64 = -std.math.inf(f64);
+             var min_prefix_u16: u32 = std.math.maxInt(u32);
+             for (prefixes[0..prefix_count]) |prefix| {
+-                if (prefix.score > max_prefix_score) max_prefix_score = prefix.score;
++                const pkey = if (use_prune) prefix.prune_score else prefix.score;
++                if (pkey > max_prefix_score) max_prefix_score = pkey;
+                 if (prefix.utf16_len < min_prefix_u16) min_prefix_u16 = prefix.utf16_len;
+             }
+             const pins_active = locked_nonempty and if (pins) |*p| p.canMatchFrom(min_prefix_u16) else false;
+@@ -2379,6 +2639,20 @@ pub const Lexicon = struct {
+                     m.history("")
+                 else
+                     prefix.lm_history;
++                if (prune_tri) |tri| {
++                    if (first) {
++                        tri_ctx[i] = null;
++                    } else {
++                        const spans = prefix.alignment;
++                        const h2: u32 = if (spans.len == 1)
++                            (first_history orelse start_history)
++                        else blk: {
++                            const prev = spans[spans.len - 2].lm;
++                            break :blk if (prev == Span.no_lm) unk_id else prev;
++                        };
++                        tri_ctx[i] = tri.resolveCtx(h2, model_history[i]);
++                    }
++                }
+             };
+             states.clearRetainingCapacity();
+             try states.append(arena, .{ .node = 0, .penalty = 0, .repairs = 0, .depth = 0, .readings = undefined });
+@@ -2436,7 +2710,7 @@ pub const Lexicon = struct {
+                             if (rank >= cap and !pins.?.anyBeyond(entry.text)) continue;
+                             if (span_no_boost and !single and !self.homophoneInSearch()) {
+                                 const mono_upper = if (model != null)
+-                                    @max(entry.score, (1 - self.word_model_weight) * entry.score) + 1e-9
++                                    @max(entry.score, (1 - prune_alpha) * entry.score) + 1e-9
+                                 else
+                                     entry.score;
+                                 if (!paths[end + 1].admits(max_prefix_score + mono_upper - edge_penalty)) break;
+@@ -2456,7 +2730,7 @@ pub const Lexicon = struct {
+                                 (if (entry.lm == unk_id)
+                                     entry.score
+                                 else
+-                                    @max(entry.score, (1 - self.word_model_weight) * entry.score)) + 1e-9
++                                    @max(entry.score, (1 - prune_alpha) * entry.score)) + 1e-9
+                             else
+                                 entry.score;
+                             for (prefixes[0..prefix_count], 0..) |prefix, index| {
+@@ -2503,18 +2777,21 @@ pub const Lexicon = struct {
+                                     const pin_term: f64 = if (pinned) user_lexicon.pin_bonus else 0;
+                                     boost = self.learned_scale * (learned + contextual) + pin_term + settled_hits * user_lexicon.pin_bonus;
+                                 }
++                                const pkey = if (use_prune) prefix.prune_score else prefix.score;
+                                 if (!single and !self.homophoneInSearch() and
+-                                    !paths[end + 1].admits(prefix.score + entry_ceiling - edge_penalty + boost))
++                                    !paths[end + 1].admits(pkey + entry_ceiling - edge_penalty + boost))
+                                 {
+-                                    // `prefixes` is sorted by score descending; with zero boost, no later prefix can pass.
++                                    // `prefixes` is sorted by key descending; with zero boost, no later prefix can pass.
+                                     if (span_no_boost) break;
+                                     continue;
+                                 }
+                                 var language_score = entry.score;
++                                var prune_lang = entry.score;
+                                 if (model) |m| {
+                                     if (target_id == null) target_id = if (entry.lm != Entry.no_lm_id) entry.lm else m.target(entry.text);
+                                     if (target_id.? == unk_id) {
+                                         language_score = entry.score;
++                                        prune_lang = entry.score;
+                                     } else {
+                                         const h_id = model_history[index];
+                                         const log_p = if (h_id == cached_h)
+@@ -2531,14 +2808,23 @@ pub const Lexicon = struct {
+                                             break :blk lp;
+                                         };
+                                         language_score = entry.score + self.word_model_weight * (log_p - entry.score);
++                                        if (use_prune) {
++                                            const lm_lp = if (prune_tri) |tri|
++                                                tri.logTriWithCtx(tri_ctx[index], target_id.?, log_p)
++                                            else
++                                                log_p;
++                                            prune_lang = entry.score + prune_alpha * (lm_lp - entry.score);
++                                        }
+                                     }
+                                 }
+                                 if (self.homophoneInSearch() and previous_words[index].len > 0)
+                                     language_score += self.homophone_in_search * self.homophone.?.bonus(previous_words[index], entry.text);
+                                 const score = prefix.score + language_score - edge_penalty + boost;
+-                                if (!single and !paths[end + 1].admits(score)) continue;
++                                const prune_score = if (use_prune) prefix.prune_score + prune_lang - edge_penalty + boost else score;
++                                if (!single and !paths[end + 1].admits(if (use_prune) prune_score else score)) continue;
+                                 var grown_candidate = try extend(arena, prefix, entry.text, score, prefix.repairs + state.repairs + option.correction, prefix.unresolved, start, end + 1, child_node, target_id orelse Span.no_lm);
+                                 grown_candidate.learned = prefix.learned + learned;
++                                grown_candidate.prune_score = prune_score;
+                                 if (model) |m| {
+                                     grown_candidate.lm_history = if (entry.text.len == 0) m.history("") else target_id.?;
+                                 }
+@@ -2648,6 +2934,8 @@ pub const Lexicon = struct {
+         var any_guarded = false;
+         var max_tail: f64 = -std.math.inf(f64);
+         var any_tail = false;
++        var best_orig_eligible: f64 = -std.math.inf(f64);
++        const separate_rec_lift = self.toneless_order_active and !self.toneless_order_apply_recovered;
+ 
+         for (out, 0..) |*c, idx| {
+             const guarded = (c.recovered and !c.promotable) or (!c.recovered and c.repairs > top_rep);
+@@ -2664,12 +2952,18 @@ pub const Lexicon = struct {
+             if (!c.recovered) any_eligible = true;
+             const spans = c.alignment;
+             var base_score = c.score;
+-            if (spans.len > 0 and !(same_bigram and w_eos == 0 and !want_after_latin and !want_after_punct and spans.len == 1)) {
++            var orig_score = c.score;
++            const order_adj = self.toneless_order_active and (!c.recovered or self.toneless_order_apply_recovered);
++            if (spans.len > 0 and !(same_bigram and w_eos == 0 and !want_after_latin and !want_after_punct and !order_adj and spans.len == 1)) {
+                 var lat_h: u32 = lat_first_h orelse lat_start_h;
+                 var tri_prev2: u32 = tri_first_h orelse tri_bos;
+                 var tri_prev1: u32 = tri_bos;
+                 var s_lat: f64 = 0;
+                 var s_tri: f64 = 0;
++                var s_entry_adj: f64 = 0;
++                const w_lat_e = 1.0 - w;
++                const d_uni = self.toneless_order_uni - w_lat_e;
++                const d_rp = self.toneless_order_rp - w_lat_e;
+                 var p0_same: f64 = 0;
+                 var p0_new: f64 = 0;
+                 var use_mix_second = false;
+@@ -2691,8 +2985,10 @@ pub const Lexicon = struct {
+                         }
+                         continue;
+                     }
+-                    const lat_wid = if (span.lm != Span.no_lm) span.lm else lat.target(utf16SpanSlice(c.text, span.chars.start, span.chars.end, &cur_u16, &cur_byte));
+-                    const tri_wid = if (same_bigram) lat_wid else tri.targetId(utf16SpanSlice(c.text, span.chars.start, span.chars.end, &cur_u16, &cur_byte));
++                    const need_text = order_adj or span.lm == Span.no_lm or !same_bigram;
++                    const word_text = if (need_text) utf16SpanSlice(c.text, span.chars.start, span.chars.end, &cur_u16, &cur_byte) else "";
++                    const lat_wid = if (span.lm != Span.no_lm) span.lm else lat.target(word_text);
++                    const tri_wid = if (same_bigram) lat_wid else tri.targetId(word_text);
+                     const empty_word = span.chars.isEmpty();
+                     if (lat_wid == lat_unk) {
+                         lat_h = if (empty_word) lat_start_h else lat_wid;
+@@ -2705,6 +3001,17 @@ pub const Lexicon = struct {
+                         }
+                         continue;
+                     }
++                    if (order_adj and !empty_word) {
++                        if (self.spanEntryScore(span.node, span.syllables.len() == 1, word_text)) |e_sc| {
++                            if (d_uni == d_rp) {
++                                s_entry_adj += d_uni * e_sc;
++                            } else {
++                                const best_u = self.bestWordScore(word_text, e_sc);
++                                const rp = e_sc - best_u;
++                                s_entry_adj += d_uni * best_u + d_rp * rp;
++                            }
++                        }
++                    }
+                     const lat_lp = if (wi == 0 and lat_boundary != null)
+                         @log(lat.conditional(lat_first_h.?, lat_wid) + lat_boundary.? * lat.conditional(lat_start_h, lat_wid))
+                     else if (self.word_model_cache) |cache|
+@@ -2739,27 +3046,45 @@ pub const Lexicon = struct {
+                     };
+                     s_tri += tri_lp;
+                 }
+-                const w_tri = if (self.rerank_trigram_weight > 0 and before != .latin) self.rerank_trigram_weight else w;
++                const w_tri_orig = if (self.rerank_trigram_weight > 0 and before != .latin) self.rerank_trigram_weight else w;
++                const base_w_tri = if (order_adj and self.toneless_order_tri > 0) self.toneless_order_tri else self.rerank_trigram_weight;
++                const w_tri = if (base_w_tri > 0 and before != .latin) base_w_tri else w;
+                 base_score += w * (s_tri - s_lat);
+                 var extra_right: f64 = 0;
++                var orig_extra: f64 = 0;
++                if (s_entry_adj != 0) {
++                    extra_right += s_entry_adj;
++                    any_right = true;
++                }
+                 if (w_tri != w) {
+                     extra_right += (w_tri - w) * s_tri;
+                     any_right = true;
+                 }
++                if (w_tri_orig != w) {
++                    orig_extra += (w_tri_orig - w) * s_tri;
++                }
+                 if (want_after_latin) {
+-                    extra_right += w_tri * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_latin));
++                    const lp_lat = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_latin));
++                    extra_right += w_tri * lp_lat;
++                    orig_extra += w_tri_orig * lp_lat;
+                     any_right = true;
+                 } else if (want_after_punct) {
+-                    extra_right += w_tri * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    const lp_eos = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    extra_right += w_tri * lp_eos;
++                    orig_extra += w_tri_orig * lp_eos;
+                     any_right = true;
+                 } else if (w_eos != 0) {
+-                    extra_right += w_eos * @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    const lp_eos = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
++                    extra_right += w_eos * lp_eos;
++                    orig_extra += w_eos * lp_eos;
+                     any_right = true;
+                 }
++                orig_score = base_score + orig_extra;
+                 c.score = base_score + extra_right;
+             }
+             if (!c.recovered) {
+                 if (base_score > best_before_right) best_before_right = base_score;
++                if (orig_score > best_orig_eligible) best_orig_eligible = orig_score;
+                 if (c.score > best_eligible) best_eligible = c.score;
+                 if (c.score < min_eligible) min_eligible = c.score;
+             }
+@@ -2771,11 +3096,12 @@ pub const Lexicon = struct {
+         // English segmentations (which pay no extra boundary term).
+         if (any_right) {
+             const lift = best_before_right - best_eligible;
+-            if (lift != 0) {
++            const rec_lift = if (separate_rec_lift) (best_before_right - best_orig_eligible) else lift;
++            if (lift != 0 or rec_lift != 0) {
+                 for (out, 0..) |*c, idx| {
+                     const guarded = (c.recovered and !c.promotable) or (!c.recovered and c.repairs > top_rep);
+                     if (guarded or (!c.promotable and idx >= beam_width)) continue;
+-                    c.score += lift;
++                    c.score += if (c.promotable) rec_lift else lift;
+                 }
+                 best_eligible += lift;
+                 min_eligible += lift;
+@@ -2890,11 +3216,14 @@ pub const Lexicon = struct {
+         var max_tail: f64 = -std.math.inf(f64);
+         var any_tail = false;
+ 
+-        // Pass 1: score body log-probs with `right_tok = null` (avoids running
+-        // a Transformer forward pass on every candidate's leaf character).
+-        var cand_buf: [neural_lm.max_seq]u16 = undefined;
++        // Pass 1: score body log-probs in a batched prefix-trie pass (`right_tok = null`,
++        // avoiding Transformer forward passes on candidate leaf characters).
++        var cand_bufs: [max_mask][neural_lm.max_seq]u16 = undefined;
++        var cand_slices: [max_mask][]const u16 = undefined;
++        var batch_idxs: [max_mask]usize = undefined;
++        var batch_n: usize = 0;
+         clean_seen = 0;
+-        for (out, 0..) |*c, idx| {
++        for (out, 0..) |c, idx| {
+             const guarded = (c.recovered and !c.promotable) or (!c.recovered and c.repairs > top_rep);
+             if (guarded) {
+                 any_guarded = true;
+@@ -2911,11 +3240,20 @@ pub const Lexicon = struct {
+                 }
+                 clean_seen += 1;
+             }
+-            const c_len = eval.encodeUtf8(c.text, cand_buf[0 .. neural_lm.max_seq - prefix_len]);
++            const c_len = eval.encodeUtf8(c.text, cand_bufs[batch_n][0 .. neural_lm.max_seq - prefix_len]);
+             if (c_len == 0) continue;
+-            const res = eval.scoreSequence(table, prefix_buf[0..prefix_len], cand_buf[0..c_len], null);
++            cand_slices[batch_n] = cand_bufs[batch_n][0..c_len];
++            batch_idxs[batch_n] = idx;
++            batch_n += 1;
++        }
++        if (batch_n == 0) return;
++        var batch_res: [max_mask]neural_lm.Evaluator.ScoreResult = undefined;
++        eval.scoreBatch(table, prefix_buf[0..prefix_len], cand_slices[0..batch_n], null, batch_res[0..batch_n]);
++        for (0..batch_n) |bi| {
++            const idx = batch_idxs[bi];
++            const c = &out[idx];
+             if (!c.recovered and c.score > best_before) best_before = c.score;
+-            c.score += w_nn * res.body_logp;
++            c.score += w_nn * batch_res[bi].body_logp;
+             rescored_mask[idx] = true;
+             if (!c.recovered) {
+                 any_rescored = true;
+@@ -2929,11 +3267,18 @@ pub const Lexicon = struct {
+         // two rescored candidates remain competitive after Pass 1.
+         if (right_tok) |rt| {
+             if (right_w > 0) {
+-                const right_margin: f64 = if (after == .none) 1.5 else 3.0;
++                const right_margin: f64 = if (after == .none) self.neural_right_margin else 3.0;
+                 const floor = best_after - right_margin;
++                var close_slices: [max_mask][]const u16 = undefined;
++                var close_idxs: [max_mask]usize = undefined;
+                 var close_n: usize = 0;
+-                for (out[0..scan_len], 0..) |c, idx| {
+-                    if (rescored_mask[idx] and c.score >= floor) close_n += 1;
++                for (0..batch_n) |bi| {
++                    const idx = batch_idxs[bi];
++                    if (rescored_mask[idx] and out[idx].score >= floor) {
++                        close_slices[close_n] = cand_slices[bi];
++                        close_idxs[close_n] = idx;
++                        close_n += 1;
++                    }
+                 }
+                 if (close_n >= 2) {
+                     var best2: f64 = -std.math.inf(f64);
+@@ -2941,13 +3286,13 @@ pub const Lexicon = struct {
+                     var max_right_lp: f64 = -std.math.inf(f64);
+                     var right_applied: [max_mask]bool = @splat(false);
+                     var right_lps: [max_mask]f64 = @splat(0);
+-                    for (out[0..scan_len], 0..) |c, idx| {
+-                        if (!rescored_mask[idx] or c.score < floor) continue;
+-                        const c_len = eval.encodeUtf8(c.text, cand_buf[0 .. neural_lm.max_seq - prefix_len]);
+-                        const res = eval.scoreSequence(table, prefix_buf[0..prefix_len], cand_buf[0..c_len], rt);
++                    var close_res: [max_mask]neural_lm.Evaluator.ScoreResult = undefined;
++                    eval.scoreBatch(table, prefix_buf[0..prefix_len], close_slices[0..close_n], rt, close_res[0..close_n]);
++                    for (0..close_n) |ci| {
++                        const idx = close_idxs[ci];
+                         right_applied[idx] = true;
+-                        right_lps[idx] = res.right_logp;
+-                        if (res.right_logp > max_right_lp) max_right_lp = res.right_logp;
++                        right_lps[idx] = close_res[ci].right_logp;
++                        if (close_res[ci].right_logp > max_right_lp) max_right_lp = close_res[ci].right_logp;
+                     }
+                     // Shift right terms relative to max_right_lp so un-evaluated
+                     // far-behind candidates cannot overtake close candidates.
+diff --git a/src/neural_lm.zig b/src/neural_lm.zig
+index ecbc654..3846287 100644
+--- a/src/neural_lm.zig
++++ b/src/neural_lm.zig
+@@ -639,6 +639,489 @@ pub const Evaluator = struct {
+             0;
+         return .{ .body_logp = body, .right_logp = right };
+     }
++
++    const PendingStep = struct {
++        parent_opt: ?u16,
++        token: u16,
++    };
++
++    fn ensureTopLogitsBatch(self: *Evaluator, table: Table, node_ids: []const u16) void {
++        var todo: [24]u16 = undefined;
++        var todo_n: usize = 0;
++        for (node_ids) |nid| {
++            if (self.nodes[nid].top_ready) continue;
++            var dup = false;
++            for (todo[0..todo_n]) |prev| {
++                if (prev == nid) {
++                    dup = true;
++                    break;
++                }
++            }
++            if (!dup and todo_n < todo.len) {
++                todo[todo_n] = nid;
++                todo_n += 1;
++            }
++        }
++        if (todo_n == 0) return;
++        const d = table.d;
++        var off: usize = 0;
++        while (off < todo_n) {
++            const rem = todo_n - off;
++            if (rem == 1) {
++                self.ensureTopLogits(table, todo[off]);
++                off += 1;
++                continue;
++            }
++            const chunk = @min(rem, 4);
++            var x_qs: [4][max_d]i8 = undefined;
++            var x_scales: [4]f32 = undefined;
++            for (0..chunk) |b| {
++                x_scales[b] = quantizeAct(self.hFinalSlice(todo[off + b]), x_qs[b][0..d]);
++            }
++            switch (chunk) {
++                2 => self.finishTopLogitsBatch(2, table, todo[off..][0..2], &x_qs, &x_scales),
++                3 => self.finishTopLogitsBatch(3, table, todo[off..][0..3], &x_qs, &x_scales),
++                4 => self.finishTopLogitsBatch(4, table, todo[off..][0..4], &x_qs, &x_scales),
++                else => unreachable,
++            }
++            off += chunk;
++        }
++    }
++
++    fn finishTopLogitsBatch(
++        self: *Evaluator,
++        comptime B: usize,
++        table: Table,
++        nids: []const u16,
++        x_qs: *const [4][max_d]i8,
++        x_scales: *const [4]f32,
++    ) void {
++        const d = table.d;
++        var outs_head: [B][]f32 = undefined;
++        var outs_cls: [B][]f32 = undefined;
++        var xs: [B][]const i8 = undefined;
++        var scales: [B]f32 = undefined;
++        inline for (0..B) |b| {
++            const out = self.topLogitsSlice(nids[b]);
++            outs_head[b] = out[0..table.head_size];
++            outs_cls[b] = out[table.head_size .. table.head_size + table.n_clusters];
++            xs[b] = x_qs[b][0..d];
++            scales[b] = x_scales[b];
++        }
++        matmatI8(B, outs_head, table.i8Slice(table.off_emb_q, table.head_size * d), table.bytes[table.off_emb_s..], xs, scales, table.head_size, d);
++        matmatI8(B, outs_cls, table.i8Slice(table.off_cls_q, table.n_clusters * d), table.bytes[table.off_cls_s..], xs, scales, table.n_clusters, d);
++        inline for (0..B) |b| {
++            const out = self.topLogitsSlice(nids[b]);
++            for (0..table.head_size) |i| out[i] += table.f32At(table.off_b_tok, i);
++            for (0..table.n_clusters) |c| out[table.head_size + c] += table.f32At(table.off_b_cls, c);
++            self.nodes[nids[b]].log_z_top = logSumExp(out[0..self.head_total]);
++            self.nodes[nids[b]].top_ready = true;
++        }
++    }
++
++    /// Batched Transformer forward pass for `B` (`2..4`) independent sibling trie
++    /// nodes at the same depth, sharing one weight-matrix read per layer.
++    /// Produces bit-identical K/V, hidden states, and edge log-probs to `stepNode`.
++    fn stepNodesChunk(self: *Evaluator, comptime B: usize, table: Table, steps: []const PendingStep) void {
++        const d = table.d;
++        const d_ff = table.d_ff;
++        const n_heads = table.n_heads;
++        const head_dim = table.head_dim;
++        const half = head_dim / 2;
++
++        var idxs: [B]u16 = undefined;
++        var parent_keys: [B]u16 = undefined;
++        var positions: [B]usize = undefined;
++        var edge_lps: [B]f32 = undefined;
++        var chains: [B][max_seq]u16 = undefined;
++        var xs_f: [B][max_d]f32 = undefined;
++
++        inline for (0..B) |b| {
++            const st = steps[b];
++            const parent_key: u16 = st.parent_opt orelse std.math.maxInt(u16);
++            parent_keys[b] = parent_key;
++            const pos: usize = if (st.parent_opt) |p| self.nodes[p].pos + 1 else 0;
++            positions[b] = pos;
++            edge_lps[b] = if (st.parent_opt) |p| self.scoreNext(table, p, st.token) else 0;
++            if (st.parent_opt) |p0| {
++                var cur = p0;
++                var k = pos;
++                while (k > 0) {
++                    k -= 1;
++                    chains[b][k] = cur;
++                    cur = self.nodes[cur].parent;
++                }
++            }
++            const idx: u16 = @intCast(self.node_count);
++            self.node_count += 1;
++            idxs[b] = idx;
++            chains[b][pos] = idx;
++
++            const e_scale = table.f32At(table.off_emb_s, st.token);
++            const e_row = table.i8Slice(table.off_emb_q + @as(usize, st.token) * d, d);
++            for (0..d) |i| xs_f[b][i] = @as(f32, @floatFromInt(e_row[i])) * e_scale;
++        }
++
++        var g_buf: [max_d]f32 = undefined;
++        var norm_buf: [max_d]f32 = undefined;
++        var x_qs: [B][max_d]i8 = undefined;
++        var x_scales: [B]f32 = undefined;
++        var qkvs: [B][3 * max_d]f32 = undefined;
++        var attn_outs: [B][max_d]f32 = undefined;
++        var proj_bufs: [B][max_d]f32 = undefined;
++        var ff_bufs: [B][max_ff]f32 = undefined;
++        var ff_qs: [B][max_ff]i8 = undefined;
++        var scores: [max_seq]f32 = undefined;
++
++        const inv_sqrt_hd: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
++        const VF8 = @Vector(8, f32);
++        const VH8 = @Vector(8, f16);
++
++        for (0..table.n_layers) |l| {
++            const lo = table.layers[l];
++            table.readF32Slice(lo.g_attn, g_buf[0..d]);
++            var x_slices: [B][]const i8 = undefined;
++            var qkv_slices: [B][]f32 = undefined;
++            inline for (0..B) |b| {
++                rmsNorm(norm_buf[0..d], xs_f[b][0..d], g_buf[0..d]);
++                x_scales[b] = quantizeAct(norm_buf[0..d], x_qs[b][0..d]);
++                x_slices[b] = x_qs[b][0..d];
++                qkv_slices[b] = qkvs[b][0 .. 3 * d];
++            }
++            matmatI8(B, qkv_slices, table.i8Slice(lo.w_qkv_q, 3 * d * d), table.bytes[lo.w_qkv_s..], x_slices, x_scales, 3 * d, d);
++
++            inline for (0..B) |b| {
++                const pos = positions[b];
++                const idx = idxs[b];
++                const cos_row = self.rope_cos[pos * half ..][0..half];
++                const sin_row = self.rope_sin[pos * half ..][0..half];
++                const q = qkvs[b][0..d];
++                const k_cur = qkvs[b][d .. 2 * d];
++                const v_cur = qkvs[b][2 * d .. 3 * d];
++
++                for (0..n_heads) |h| {
++                    const base = h * head_dim;
++                    for (0..half) |i| {
++                        const c = cos_row[i];
++                        const s = sin_row[i];
++                        const q0 = q[base + 2 * i];
++                        const q1 = q[base + 2 * i + 1];
++                        q[base + 2 * i] = q0 * c - q1 * s;
++                        q[base + 2 * i + 1] = q0 * s + q1 * c;
++                        const k0 = k_cur[base + 2 * i];
++                        const k1 = k_cur[base + 2 * i + 1];
++                        k_cur[base + 2 * i] = k0 * c - k1 * s;
++                        k_cur[base + 2 * i + 1] = k0 * s + k1 * c;
++                    }
++                }
++                const k_dst = self.kvSlice(idx, l, 0);
++                const v_dst = self.kvSlice(idx, l, 1);
++                for (0..d) |i| {
++                    k_dst[i] = @floatCast(k_cur[i]);
++                    v_dst[i] = @floatCast(v_cur[i]);
++                }
++
++                const seq_n = pos + 1;
++                for (0..n_heads) |h| {
++                    const base = h * head_dim;
++                    const qh = q[base..][0..head_dim];
++                    var max_s: f32 = -std.math.inf(f32);
++                    for (0..seq_n) |t| {
++                        const kt = self.kvSlice(chains[b][t], l, 0)[base..][0..head_dim];
++                        var dot_v: VF8 = @splat(0);
++                        var i: usize = 0;
++                        while (i + 8 <= head_dim) : (i += 8) {
++                            const qv: VF8 = qh[i..][0..8].*;
++                            const kv: VF8 = @floatCast(@as(VH8, kt[i..][0..8].*));
++                            dot_v += qv * kv;
++                        }
++                        var dot = @reduce(.Add, dot_v);
++                        while (i < head_dim) : (i += 1) dot += qh[i] * @as(f32, @floatCast(kt[i]));
++                        const sc = dot * inv_sqrt_hd;
++                        scores[t] = sc;
++                        if (sc > max_s) max_s = sc;
++                    }
++                    var sum_exp: f32 = 0;
++                    for (0..seq_n) |t| {
++                        const e = @exp(scores[t] - max_s);
++                        scores[t] = e;
++                        sum_exp += e;
++                    }
++                    const inv_sum = 1.0 / sum_exp;
++                    const out_h = attn_outs[b][base..][0..head_dim];
++                    @memset(out_h, 0);
++                    for (0..seq_n) |t| {
++                        const w = scores[t] * inv_sum;
++                        const wv: VF8 = @splat(w);
++                        const vt = self.kvSlice(chains[b][t], l, 1)[base..][0..head_dim];
++                        var i: usize = 0;
++                        while (i + 8 <= head_dim) : (i += 8) {
++                            var ov: VF8 = out_h[i..][0..8].*;
++                            const vv: VF8 = @floatCast(@as(VH8, vt[i..][0..8].*));
++                            ov += wv * vv;
++                            out_h[i..][0..8].* = ov;
++                        }
++                        while (i < head_dim) : (i += 1) out_h[i] += w * @as(f32, @floatCast(vt[i]));
++                    }
++                }
++            }
++
++            var proj_slices: [B][]f32 = undefined;
++            inline for (0..B) |b| {
++                x_scales[b] = quantizeAct(attn_outs[b][0..d], x_qs[b][0..d]);
++                x_slices[b] = x_qs[b][0..d];
++                proj_slices[b] = proj_bufs[b][0..d];
++            }
++            matmatI8(B, proj_slices, table.i8Slice(lo.w_o_q, d * d), table.bytes[lo.w_o_s..], x_slices, x_scales, d, d);
++            table.readF32Slice(lo.g_ffn, g_buf[0..d]);
++            var ff_slices: [B][]f32 = undefined;
++            inline for (0..B) |b| {
++                for (0..d) |i| xs_f[b][i] += proj_bufs[b][i];
++                rmsNorm(norm_buf[0..d], xs_f[b][0..d], g_buf[0..d]);
++                x_scales[b] = quantizeAct(norm_buf[0..d], x_qs[b][0..d]);
++                x_slices[b] = x_qs[b][0..d];
++                ff_slices[b] = ff_bufs[b][0..d_ff];
++            }
++            matmatI8(B, ff_slices, table.i8Slice(lo.w_f1_q, d_ff * d), table.bytes[lo.w_f1_s..], x_slices, x_scales, d_ff, d);
++            var ff_q_slices: [B][]const i8 = undefined;
++            inline for (0..B) |b| {
++                for (0..d_ff) |i| {
++                    const v = ff_bufs[b][i];
++                    ff_bufs[b][i] = if (v > 0) v * v else 0;
++                }
++                x_scales[b] = quantizeAct(ff_bufs[b][0..d_ff], ff_qs[b][0..d_ff]);
++                ff_q_slices[b] = ff_qs[b][0..d_ff];
++            }
++            matmatI8(B, proj_slices, table.i8Slice(lo.w_f2_q, d * d_ff), table.bytes[lo.w_f2_s..], ff_q_slices, x_scales, d, d_ff);
++            inline for (0..B) |b| {
++                for (0..d) |i| xs_f[b][i] += proj_bufs[b][i];
++            }
++        }
++
++        table.readF32Slice(table.off_g_final, g_buf[0..d]);
++        inline for (0..B) |b| {
++            const idx = idxs[b];
++            self.nodes[idx] = .{
++                .parent = parent_keys[b],
++                .token = steps[b].token,
++                .pos = @intCast(positions[b]),
++                .edge_logp = edge_lps[b],
++                .top_ready = false,
++                .log_z_top = 0,
++            };
++            rmsNorm(self.hFinalSlice(idx), xs_f[b][0..d], g_buf[0..d]);
++            self.putChild(parent_keys[b], steps[b].token, idx);
++        }
++    }
++
++    fn stepNodesBatch(self: *Evaluator, table: Table, pending: []const PendingStep) void {
++        var off: usize = 0;
++        while (off < pending.len) {
++            const rem = pending.len - off;
++            if (rem == 1) {
++                _ = self.stepNode(table, pending[off].parent_opt, pending[off].token, true);
++                off += 1;
++            } else {
++                const chunk = @min(rem, 4);
++                switch (chunk) {
++                    2 => self.stepNodesChunk(2, table, pending[off..][0..2]),
++                    3 => self.stepNodesChunk(3, table, pending[off..][0..3]),
++                    4 => self.stepNodesChunk(4, table, pending[off..][0..4]),
++                    else => unreachable,
++                }
++                off += chunk;
++            }
++        }
++    }
++
++    /// Score multiple candidates sharing `prefix_tokens` level-by-level with
++    /// batched int8 matmul (up to 4 sibling nodes per weight read) and a single
++    /// upfront cache check. Output is bit-identical to sequential `scoreSequence`.
++    pub fn scoreBatch(
++        self: *Evaluator,
++        table: Table,
++        prefix_tokens: []const u16,
++        cands: []const []const u16,
++        right_tok: ?u16,
++        out: []ScoreResult,
++    ) void {
++        const max_batch: usize = 24;
++        if (cands.len == 0) return;
++        if (cands.len == 1 or cands.len > max_batch) {
++            for (cands, out) |cand, *res| {
++                res.* = self.scoreSequence(table, prefix_tokens, cand, right_tok);
++            }
++            return;
++        }
++        // Count uncached nodes needed across the batch (excluding leaves when right_tok == null)
++        // so already-cached live-typing prefixes do not trigger unnecessary cache clears.
++        var max_len: usize = 0;
++        var worst_cold: usize = prefix_tokens.len;
++        var new_nodes: usize = 0;
++        var p_cur: ?u16 = null;
++        var p_miss = false;
++        for (prefix_tokens) |tok| {
++            if (!p_miss) {
++                const pk: u16 = p_cur orelse std.math.maxInt(u16);
++                if (self.findChild(pk, tok)) |hit| {
++                    p_cur = hit;
++                } else {
++                    p_miss = true;
++                    new_nodes += 1;
++                }
++            } else {
++                new_nodes += 1;
++            }
++        }
++        for (cands) |cand| {
++            const needed = prefix_tokens.len + cand.len;
++            if (needed == 0 or needed > max_seq) continue;
++            if (cand.len > max_len) max_len = cand.len;
++            const steps = if (right_tok == null and cand.len > 0) cand.len - 1 else cand.len;
++            worst_cold += steps;
++            if (p_miss) {
++                new_nodes += steps;
++            } else {
++                var cur = p_cur;
++                for (cand[0..steps], 0..) |tok, si| {
++                    const pk: u16 = cur orelse std.math.maxInt(u16);
++                    if (self.findChild(pk, tok)) |hit| {
++                        cur = hit;
++                    } else {
++                        new_nodes += steps - si;
++                        break;
++                    }
++                }
++            }
++        }
++        if (worst_cold + 2 >= cache_cap) {
++            for (cands, out) |cand, *res| {
++                res.* = self.scoreSequence(table, prefix_tokens, cand, right_tok);
++            }
++            return;
++        }
++        if (self.node_count + new_nodes + 2 >= cache_cap) self.clearCache();
++
++        var root_cur: ?u16 = null;
++        for (prefix_tokens) |tok| {
++            root_cur = self.stepNode(table, root_cur, tok, false);
++        }
++
++        var curs: [max_batch]?u16 = undefined;
++        var active: [max_batch]bool = undefined;
++        var bodies: [max_batch]f64 = @splat(0);
++        for (cands, 0..) |cand, j| {
++            const needed = prefix_tokens.len + cand.len;
++            if (needed == 0 or needed > max_seq) {
++                active[j] = false;
++                curs[j] = null;
++                out[j] = .{ .body_logp = 0, .right_logp = 0 };
++            } else {
++                active[j] = true;
++                curs[j] = root_cur;
++            }
++        }
++
++        var parents_buf: [max_batch]u16 = undefined;
++        var pending_buf: [max_batch]PendingStep = undefined;
++
++        for (0..max_len) |ci| {
++            // 1. Batch-compute missing top-level adaptive softmax logits for all parents at this level.
++            var pn: usize = 0;
++            for (cands, 0..) |cand, j| {
++                if (!active[j] or ci >= cand.len) continue;
++                const p = curs[j] orelse continue;
++                const is_last = (ci + 1 == cand.len) and right_tok == null;
++                if (is_last) {
++                    if (!self.nodes[p].top_ready) {
++                        parents_buf[pn] = p;
++                        pn += 1;
++                    }
++                } else {
++                    if (self.findChild(p, cand[ci])) |hit| {
++                        if (std.math.isNan(self.nodes[hit].edge_logp) and !self.nodes[p].top_ready) {
++                            parents_buf[pn] = p;
++                            pn += 1;
++                        }
++                    } else if (!self.nodes[p].top_ready) {
++                        parents_buf[pn] = p;
++                        pn += 1;
++                    }
++                }
++            }
++            if (pn > 0) self.ensureTopLogitsBatch(table, parents_buf[0..pn]);
++
++            // 2. Collect unique uncached non-leaf transitions at this level and step them in a batch.
++            var sn: usize = 0;
++            for (cands, 0..) |cand, j| {
++                if (!active[j] or ci >= cand.len) continue;
++                const is_last = (ci + 1 == cand.len) and right_tok == null;
++                if (is_last and curs[j] != null) continue;
++                const parent_key: u16 = curs[j] orelse std.math.maxInt(u16);
++                const tok = cand[ci];
++                if (self.findChild(parent_key, tok) != null) continue;
++                var dup = false;
++                for (pending_buf[0..sn]) |prev| {
++                    const prev_key: u16 = prev.parent_opt orelse std.math.maxInt(u16);
++                    if (prev_key == parent_key and prev.token == tok) {
++                        dup = true;
++                        break;
++                    }
++                }
++                if (!dup) {
++                    pending_buf[sn] = .{ .parent_opt = curs[j], .token = tok };
++                    sn += 1;
++                }
++            }
++            if (sn > 0) self.stepNodesBatch(table, pending_buf[0..sn]);
++
++            // 3. Accumulate log-probs and advance each active candidate.
++            for (cands, 0..) |cand, j| {
++                if (!active[j] or ci >= cand.len) continue;
++                const tok = cand[ci];
++                const is_last = (ci + 1 == cand.len) and right_tok == null;
++                if (is_last and curs[j] != null) {
++                    var lp = self.scoreNext(table, curs[j].?, tok);
++                    if (tok == unk_id) lp -= 4.0;
++                    bodies[j] += lp;
++                } else {
++                    const parent_key: u16 = curs[j] orelse std.math.maxInt(u16);
++                    const next = self.findChild(parent_key, tok).?;
++                    if (curs[j] != null and std.math.isNan(self.nodes[next].edge_logp)) {
++                        self.nodes[next].edge_logp = self.scoreNext(table, curs[j].?, tok);
++                    }
++                    var lp = self.nodes[next].edge_logp;
++                    if (tok == unk_id) lp -= 4.0;
++                    bodies[j] += lp;
++                    curs[j] = next;
++                }
++            }
++        }
++
++        if (right_tok) |rt| {
++            var pn: usize = 0;
++            for (cands, 0..) |_, j| {
++                if (!active[j]) continue;
++                if (curs[j]) |c| {
++                    if (!self.nodes[c].top_ready) {
++                        parents_buf[pn] = c;
++                        pn += 1;
++                    }
++                }
++            }
++            if (pn > 0) self.ensureTopLogitsBatch(table, parents_buf[0..pn]);
++            for (cands, 0..) |_, j| {
++                if (!active[j]) continue;
++                const right: f64 = if (curs[j]) |c| self.scoreNext(table, c, rt) else 0;
++                out[j] = .{ .body_logp = bodies[j], .right_logp = right };
++            }
++        } else {
++            for (cands, 0..) |_, j| {
++                if (!active[j]) continue;
++                out[j] = .{ .body_logp = bodies[j], .right_logp = 0 };
++            }
++        }
++    }
+ };
+ 
+ fn rmsNorm(out: []f32, x: []const f32, weight: []const f32) void {
+@@ -822,6 +1305,115 @@ fn matvecI8(out: []f32, w: []const i8, scales_bytes: []const u8, x: []const i8,
+     }
+ }
+ 
++/// Batched int8 matrix-matrix multiply (`B` activation vectors against one
++/// shared weight matrix `w`): loads each weight row once across `B` inputs.
++/// Bit-identical to calling `matvecI8` independently for each input.
++fn matmatI8(
++    comptime B: usize,
++    outs: [B][]f32,
++    w: []const i8,
++    scales_bytes: []const u8,
++    xs: [B][]const i8,
++    x_scales: [B]f32,
++    rows: usize,
++    cols: usize,
++) void {
++    const V16i8 = @Vector(16, i8);
++    const V8i8 = @Vector(8, i8);
++    const V8i16 = @Vector(8, i16);
++    const V4i32 = @Vector(4, i32);
++    const even_idx = [4]i32{ 0, 2, 4, 6 };
++    const odd_idx = [4]i32{ 1, 3, 5, 7 };
++
++    var r: usize = 0;
++    while (r + 2 <= rows) : (r += 2) {
++        var a0: [B]V4i32 = @splat(@splat(0));
++        var a1: [B]V4i32 = @splat(@splat(0));
++        const r0 = w[r * cols ..];
++        const r1 = w[(r + 1) * cols ..];
++        var c: usize = 0;
++        if (comptime has_aarch64_dotprod) {
++            while (c + 16 <= cols) : (c += 16) {
++                const w0: V16i8 = r0[c..][0..16].*;
++                const w1: V16i8 = r1[c..][0..16].*;
++                inline for (0..B) |b| {
++                    const xv: V16i8 = xs[b][c..][0..16].*;
++                    a0[b] = sdot16(a0[b], w0, xv);
++                    a1[b] = sdot16(a1[b], w1, xv);
++                }
++            }
++        } else {
++            while (c + 16 <= cols) : (c += 16) {
++                const w0lo: V8i16 = @as(V8i8, r0[c..][0..8].*);
++                const w0hi: V8i16 = @as(V8i8, r0[c + 8 ..][0..8].*);
++                const w1lo: V8i16 = @as(V8i8, r1[c..][0..8].*);
++                const w1hi: V8i16 = @as(V8i8, r1[c + 8 ..][0..8].*);
++                inline for (0..B) |b| {
++                    const xlo: V8i16 = @as(V8i8, xs[b][c..][0..8].*);
++                    const xhi: V8i16 = @as(V8i8, xs[b][c + 8 ..][0..8].*);
++                    const s0: V8i16 = w0lo * xlo + w0hi * xhi;
++                    const s1: V8i16 = w1lo * xlo + w1hi * xhi;
++                    a0[b] += @as(V4i32, @shuffle(i16, s0, undefined, even_idx)) + @as(V4i32, @shuffle(i16, s0, undefined, odd_idx));
++                    a1[b] += @as(V4i32, @shuffle(i16, s1, undefined, even_idx)) + @as(V4i32, @shuffle(i16, s1, undefined, odd_idx));
++                }
++            }
++        }
++        while (c + 8 <= cols) : (c += 8) {
++            const w0v: V8i16 = @as(V8i8, r0[c..][0..8].*);
++            const w1v: V8i16 = @as(V8i8, r1[c..][0..8].*);
++            inline for (0..B) |b| {
++                const xv: V8i16 = @as(V8i8, xs[b][c..][0..8].*);
++                const s0: V8i16 = w0v * xv;
++                const s1: V8i16 = w1v * xv;
++                a0[b] += @as(V4i32, @shuffle(i16, s0, undefined, even_idx)) + @as(V4i32, @shuffle(i16, s0, undefined, odd_idx));
++                a1[b] += @as(V4i32, @shuffle(i16, s1, undefined, even_idx)) + @as(V4i32, @shuffle(i16, s1, undefined, odd_idx));
++            }
++        }
++        const s0 = f32AtBytes(scales_bytes, r);
++        const s1 = f32AtBytes(scales_bytes, r + 1);
++        inline for (0..B) |b| {
++            outs[b][r] = @as(f32, @floatFromInt(@reduce(.Add, a0[b]))) * s0 * x_scales[b];
++            outs[b][r + 1] = @as(f32, @floatFromInt(@reduce(.Add, a1[b]))) * s1 * x_scales[b];
++        }
++    }
++    while (r < rows) : (r += 1) {
++        var acc: [B]V4i32 = @splat(@splat(0));
++        const row = w[r * cols ..];
++        var c: usize = 0;
++        if (comptime has_aarch64_dotprod) {
++            while (c + 16 <= cols) : (c += 16) {
++                const wv: V16i8 = row[c..][0..16].*;
++                inline for (0..B) |b| {
++                    acc[b] = sdot16(acc[b], wv, xs[b][c..][0..16].*);
++                }
++            }
++        } else {
++            while (c + 16 <= cols) : (c += 16) {
++                const wlo: V8i16 = @as(V8i8, row[c..][0..8].*);
++                const whi: V8i16 = @as(V8i8, row[c + 8 ..][0..8].*);
++                inline for (0..B) |b| {
++                    const xlo: V8i16 = @as(V8i8, xs[b][c..][0..8].*);
++                    const xhi: V8i16 = @as(V8i8, xs[b][c + 8 ..][0..8].*);
++                    const s: V8i16 = wlo * xlo + whi * xhi;
++                    acc[b] += @as(V4i32, @shuffle(i16, s, undefined, even_idx)) + @as(V4i32, @shuffle(i16, s, undefined, odd_idx));
++                }
++            }
++        }
++        while (c + 8 <= cols) : (c += 8) {
++            const wv: V8i16 = @as(V8i8, row[c..][0..8].*);
++            inline for (0..B) |b| {
++                const xv: V8i16 = @as(V8i8, xs[b][c..][0..8].*);
++                const s: V8i16 = wv * xv;
++                acc[b] += @as(V4i32, @shuffle(i16, s, undefined, even_idx)) + @as(V4i32, @shuffle(i16, s, undefined, odd_idx));
++            }
++        }
++        const sr = f32AtBytes(scales_bytes, r);
++        inline for (0..B) |b| {
++            outs[b][r] = @as(f32, @floatFromInt(@reduce(.Add, acc[b]))) * sr * x_scales[b];
++        }
++    }
++}
++
+ test "MSNM v1 parse, normalize adaptive softmax, and prefix-cache parity" {
+     const gpa = std.testing.allocator;
+     const vocab: usize = 16;
+@@ -916,4 +1508,24 @@ test "MSNM v1 parse, normalize adaptive softmax, and prefix-cache parity" {
+     const cold = eval.scoreSequence(table, &pref, &seq, eos_id);
+     try std.testing.expectApproxEqAbs(cold.body_logp, warm.body_logp, 1e-6);
+     try std.testing.expectApproxEqAbs(cold.right_logp, warm.right_logp, 1e-6);
++
++    // Batched prefix-trie scoring must be bit-identical to sequential scoreSequence.
++    const c0 = [_]u16{ 4, 5, 6, 7 };
++    const c1 = [_]u16{ 4, 5, 8, 9 };
++    const c2 = [_]u16{ 4, 10, 11 };
++    const c3 = [_]u16{ 12, 13, 14, 15 };
++    const c4 = [_]u16{ 6, 7, 8, 9, 10 };
++    const batch_cands = [_][]const u16{ &c0, &c1, &c2, &c3, &c4 };
++    for ([_]?u16{ null, eos_id }) |rt| {
++        eval.clearCache();
++        var seq_res: [batch_cands.len]Evaluator.ScoreResult = undefined;
++        for (batch_cands, &seq_res) |cand, *r| r.* = eval.scoreSequence(table, &pref, cand, rt);
++        eval.clearCache();
++        var bat_res: [batch_cands.len]Evaluator.ScoreResult = undefined;
++        eval.scoreBatch(table, &pref, &batch_cands, rt, &bat_res);
++        for (seq_res, bat_res) |s, b| {
++            try std.testing.expectEqual(s.body_logp, b.body_logp);
++            try std.testing.expectEqual(s.right_logp, b.right_logp);
++        }
++    }
+ }
+diff --git a/src/trigram_lm.zig b/src/trigram_lm.zig
+index 83b7f8c..9fadde1 100644
+--- a/src/trigram_lm.zig
++++ b/src/trigram_lm.zig
+@@ -468,6 +468,49 @@ pub const Table = struct {
+         return .{ .idx = ctx, .bo = bo3 };
+     }
+ 
++    pub const CtxHandle = struct { lo: usize, hi: usize, bo: f64, log_bo: f64 };
++
++    /// Pre-resolve trigram context `(w1, w2)` once per beam prefix so inner
++    /// loops skip repeated 2-level context lookups.
++    pub fn resolveCtx(self: Table, w1: u32, w2: u32) ?CtxHandle {
++        const hit = self.findCtx(w1, w2) orelse return null;
++        return .{
++            .lo = self.ctxRowStart(hit.idx),
++            .hi = self.ctxRowStart(hit.idx + 1),
++            .bo = hit.bo,
++            .log_bo = @log(hit.bo),
++        };
++    }
++
++    /// Log trigram conditional `ln P_tri(w3 | ctx)` given pre-resolved `ctx`
++    /// and `log_bi = ln P_bi(w3 | w2)`. Avoids `@exp`/`@log` on backoff hits.
++    pub fn logTriWithCtx(self: Table, ctx_opt: ?CtxHandle, w3: u32, log_bi: f64) f64 {
++        const ctx = ctx_opt orelse return log_bi;
++        if (ctx.lo == ctx.hi) return ctx.log_bo + log_bi;
++        if (self.float32) {
++            var base = ctx.lo;
++            var len = ctx.hi - ctx.lo;
++            while (len > 1) {
++                const half = len >> 1;
++                if (u32at(self.tri_entries, (base + half) * 8) <= w3) base += half;
++                len -= half;
++            }
++            if (u32at(self.tri_entries, base * 8) == w3)
++                return @log(f32at(self.tri_entries, base * 8 + 4) + ctx.bo * @exp(log_bi));
++            return ctx.log_bo + log_bi;
++        }
++        var base = ctx.lo;
++        var len = ctx.hi - ctx.lo;
++        while (len > 1) {
++            const half = len >> 1;
++            if ((u32at(self.tri_entries, (base + half) * 4) >> q_bits) <= w3) base += half;
++            len -= half;
++        }
++        const val = u32at(self.tri_entries, base * 4);
++        if ((val >> q_bits) == w3) return @log(expQ(val & q_mask) + ctx.bo * @exp(log_bi));
++        return ctx.log_bo + log_bi;
++    }
++
+     /// Trigram conditional P_tri(w3 | w1, w2) backing off to `p_bi`.
+     pub fn triConditionalWithBi(self: Table, w1: u32, w2: u32, w3: u32, p_bi: f64) f64 {
+         const hit = self.findCtx(w1, w2) orelse return p_bi;
+@@ -779,6 +822,20 @@ test "MSTL v2 2-level CSR matches v1 scores and rejects malformed input" {
+     std.mem.writeInt(u32, copy[off + 4 ..][0..4], 1 << 16, .little);
+     const compact = try Table.parse(copy);
+     try std.testing.expectEqual(t2.triConditional(t2.targetId("我"), t2.targetId("去"), t2.targetId("打")), compact.triConditional(t2.targetId("我"), t2.targetId("去"), t2.targetId("打")));
++    // Pre-resolved context lookup matches triConditionalWithBi for both exact and backoff targets.
++    {
++        const w1 = compact.targetId("我");
++        const w2 = compact.targetId("去");
++        const ctx = compact.resolveCtx(w1, w2);
++        for ([_][]const u8{ "打", "我", "</s>" }) |w3_text| {
++            const w3 = compact.targetId(w3_text);
++            const bi = compact.biConditional(w2, w3);
++            try std.testing.expectApproxEqAbs(@log(compact.triConditionalWithBi(w1, w2, w3, bi)), compact.logTriWithCtx(ctx, w3, @log(bi)), 1e-12);
++        }
++        const miss_ctx = compact.resolveCtx(compact.targetId("打"), w1);
++        const bi = compact.biConditional(w1, w2);
++        try std.testing.expectEqual(@log(bi), compact.logTriWithCtx(miss_ctx, w2, @log(bi)));
++    }
+     try std.testing.expectError(error.BadTrigramModel, Table.parse(copy[0 .. copy.len - 1]));
+     for ([_]usize{ off, off + 4, off + 6, 7, 15, 19, 27 }) |at| {
+         copy[at] ^= 0xff;

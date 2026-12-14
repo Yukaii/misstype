@@ -274,3 +274,139 @@ Key findings from the 5 dev configs:
 Under the pre-registered dev selection rule, **`cfg3-clean-poly-prod` locks** into
 `core-zig/` (default-on with `MISSTYPE_TONELESS_ORDER=0` and
 `MISSTYPE_TONELESS_SEARCH=0` off switches) for the once-only sealed `v6` evaluation.
+
+---
+
+## Once-only sealed v6 confirmation and disposition
+
+- **Disposition: REJECT and revert `core-zig/` to byte-identical `e463141`**
+  (locked patch preserved at `tools/probes/toneless-order/toneless-order.patch`,
+  SHA-256 `16e81f7c8a317cc73458dba7acf8b6702292bf8c142581b78d7090b65aa1992d`).
+- **Audit trail:**
+  - Diagnosis commit: `49e81ccae46d14daec0c4d568407f29e5d555d7c` (`2026-12-14 20:59:50 +0800`)
+  - Pre-registration commit: `070009da47e663879cec83ecaf21cbc154555d28` (`2026-12-14 21:07:09 +0800`)
+  - Dev-lock commit: `07131cb96e2ab5042cc44bdcf9a194305afef959` (`2026-12-14 22:01:28 +0800`)
+  - Once-only lock file `.cache/ranking-v6/v6.started` mtime: `2026-12-14 22:01:36 +0800`
+  - Post-rejection revert: `git diff e463141 -- core-zig/ Resources/` = `0` bytes.
+
+### Pre-registered threshold scorecard (`locked-clean-poly-prod` vs production `e463141`)
+
+| # | Threshold | Observed | Verdict |
+|---|---|---|---|
+| 1 | Primary `bare/clean @1`: net `>= +31` (`>= +1.5%`) and exact McNemar `p < 0.01` | **`+58` (`+2.83%`, `90W/32L`, `p = 1.449e-7`)** | **PASS** |
+| 2 | All 12 `toned/*` and `partial/*` rows: net `@1 >= 0` each | **`0W/0L` across all 12 rows (`p = 1`)** | **PASS** |
+| 3 | v6 sessions (`4,096`): `unreachable <= +10`, false English switches `<= +0` | `unreachable` `777 -> 781` (`+4`), `picks` `-179`, `fix` `-2,539`, `switches` `16 -> 16` (`+0`) | **PASS** |
+| 4 | `typing_eval` (ReleaseFast, model on + baseline): no persona group with significant `@1` regression (`p < 0.05`); `mixed` unchanged or better | Model-off `0W/0L`; model-on paired `zh` `+4` (`47W/43L`, `p = 0.752`, zero regressions `p < 0.05`), `mixed` `0W/0L` (`fix 0.438 -> 0.436`); vs baseline `zh 1346W/74L`, `mixed 270W/33L` | **PASS** |
+| 5 | Interleaved fresh-process A/B (`>= 5` reps, `run_ab_bench.py`): median `p95 <= +10%` in both `mixed_off` and `mixed_on`; peak memory `<= +5 MB` | 5-rep confirm: `mixed_off` `+8.55%` (PASS), **`mixed_on` `+12.42%` (`+222.5 us`, paired `+219.8 us`) (FAIL)**; 7-rep confirm check: `mixed_off` `-1.43%`, **`mixed_on` `+32.97%` (`+576.5 us`, paired `+267.7 us`) (FAIL)**; peak memory `+0.98 / +0.10 MB` (PASS) | **FAIL** |
+
+Under the pre-registered stop rule, failing Threshold 5 (`mixed_on` p95 `> +10%`)
+rejects shipping with no second attempt on `v6`, despite clearing every accuracy,
+safety, session, and memory bar by a wide margin.
+
+### Once-only sealed v6 confirmation detail (`2,048` docs, `613` domains, seed `801223`, rule A)
+
+Strict `@1 / @4 / @16`; paired `W/L` and exact two-sided McNemar `p` on `@1`
+and `@16`. Guarded by `.cache/ranking-v6/v6.started`.
+
+| Mode | Edit | Base (`@1/@4/@16`) | `cfg3-clean-poly-prod` (`@1/@4/@16`) | Δ (`@1/@4/@16`) | W/L `@1` (`p`) | W/L `@16` (`p`) |
+|---|---|---:|---:|---:|---:|---:|
+| Toned | clean | 1703 / 1871 / 1960 | 1703 / 1871 / 1960 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Toned | neighbor | 1447 / 1688 / 1746 | 1447 / 1688 / 1746 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Toned | transpose | 1688 / 1863 / 1952 | 1688 / 1863 / 1952 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Toned | delete | 1154 / 1435 / 1509 | 1154 / 1435 / 1509 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Toned | insert | 1233 / 1675 / 1762 | 1233 / 1675 / 1762 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Toned | wrong | 1490 / 1776 / 1887 | 1490 / 1776 / 1887 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Partial | clean | 1471 / 1664 / 1779 | 1471 / 1664 / 1779 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Partial | neighbor | 558 / 1063 / 1133 | 558 / 1063 / 1133 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Partial | transpose | 493 / 917 / 988 | 493 / 917 / 988 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Partial | delete | 277 / 371 / 407 | 277 / 371 / 407 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Partial | insert | 274 / 1021 / 1129 | 274 / 1021 / 1129 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Partial | wrong | 1200 / 1475 / 1615 | 1200 / 1475 / 1615 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+| Bare | clean | 1391 / 1589 / 1702 | **1449 / 1675 / 1774** | **+58 / +86 / +72** | **90/32 (1.449e-07)** | **81/9 (1.279e-15)** |
+| Bare | neighbor | 852 / 1120 / 1182 | **870 / 1144 / 1199** | **+18 / +24 / +17** | **31/13 (0.00956)** | **23/6 (0.002316)** |
+| Bare | transpose | 1014 / 1188 / 1257 | **1061 / 1252 / 1292** | **+47 / +64 / +35** | **65/18 (2.105e-07)** | **44/9 (1.221e-06)** |
+| Bare | delete | 159 / 232 / 252 | **176 / 245 / 263** | **+17 / +13 / +11** | **21/4 (0.0009105)** | **13/2 (0.007385)** |
+| Bare | insert | 926 / 1199 / 1261 | **948 / 1241 / 1280** | **+22 / +42 / +19** | **40/18 (0.005355)** | **28/9 (0.002563)** |
+| Bare | wrong | 1146 / 1427 / 1564 | 1146 / 1427 / 1564 | +0 / +0 / +0 | 0/0 (1) | 0/0 (1) |
+
+v6 sessions (`4,096` mixed-enabled `bare/clean` + `bare/neighbor`): unreachable
+`777 -> 781` (`+4`), picks `2,208 -> 2,029` (`-179`), fix keys
+`32,813 -> 30,274` (`-2,539`), false English switches `16 -> 16` (`+0`).
+
+### `typing_eval`, `typo_reach`, historical checks, and A/B cost
+
+- **`typing_eval` (default / model-off vs `tools/baseline/typing_eval.json`,
+  `12,600` cases, ReleaseFast)**: `0W/0L` across every persona and split.
+- **`typing_eval` (model-on paired `cfg3-clean-poly-prod` vs `e463141`,
+  `12,600` cases)**: `zh` `7,645 -> 7,649` (`+4`, `47W/43L`, `p = 0.752`,
+  `picks/100 0.914 -> 0.912`, `fix 0.250 -> 0.280`, `unreachable 566 -> 567`):
+  `zh/sloppy` `14W/4L (p = 0.0309)`, `zh/clean-toneless` `16W/18L (p = 0.864)`,
+  `zh/toneless` `16W/18L (p = 0.864)`, `zh/measured` `1W/3L (p = 0.625)`, all
+  other `zh` personas `0/0 (p = 1)`. Zero persona groups with significant `@1`
+  regression (`p < 0.05`). `mixed` (`3,888` cases, all 9 personas × 3 methods):
+  `0W/0L` (`2,307 -> 2,307`, `fix 0.438 -> 0.436`). Model-on vs
+  `tools/baseline/typing_eval.json`: `zh 1346W/74L`, `mixed 270W/33L`.
+- **`typo_reach` (`2,800` cases, 7 classes)**: `0W/0L` across all 7 classes.
+- **Historical checks (report-only)**: `toned` / `typo_sub1` / `typo_mixed1` /
+  `typo_tone1` `0W/0L`, `partial_25` `3W/3L`, `toneless` `1,987 -> 2,009`
+  (`+22 @1`, `54W/32L`, `p = 0.0230`; `@4 +46`, `@16 +26`, `37W/11L`,
+  `p = 0.000222`; `cv-legacy +23/+27`, `corpus:holdout +3/-1`, `corpus:dev -4/+0`),
+  `bare_typo_sub1` `803 -> 799` (`14W/18L`), `bare_typo_mixed1` `773 -> 781`
+  (`21W/13L`, `@16 +10`).
+
+#### Interleaved fresh-process A/B (`42,620`-label `bench_zh`, ReleaseFast arm64)
+
+All three runs measured the exact same locked binary vs `e463141`:
+
+| Run | Mode | Median p95 (ms) | Delta (`us`, `%`) | Paired med (`us`) | Range (ms) | Median peak (MB) | Max peak (MB) |
+|---|---|---:|---:|---:|---|---:|---:|
+| Dev pre-lock (`5` reps) | `mixed_off` | `1.2987 -> 1.3943` | `+95.5` (`+7.36%`) | `+58.9` | base `[1.296, 2.040]`, cand `[1.356, 1.956]` | `28.459 -> 28.099` (`-0.360`) | `31.294 -> 29.066` (`-2.228`) |
+| Dev pre-lock (`5` reps) | `mixed_on` | `1.8169 -> 1.9016` | `+84.7` (`+4.66%`) | `+134.9` | base `[1.624, 2.896]`, cand `[1.759, 3.322]` | `36.160 -> 37.438` (`+1.278`) | `39.928 -> 39.158` (`-0.770`) |
+| **Confirm run 1 (`5` reps)** | `mixed_off` | `1.3775 -> 1.4953` | `+117.8` (`+8.55%`) | `+117.8` | base `[1.329, 1.394]`, cand `[1.424, 1.523]` | `26.985 -> 27.968` (`+0.983`) | `27.296 -> 28.132` (`+0.836`) |
+| **Confirm run 1 (`5` reps)** | **`mixed_on`** | **`1.7908 -> 2.0133`** | **`+222.5` (`+12.42%`)** | **`+219.8`** | base `[1.755, 1.862]`, cand `[1.870, 2.148]` | `35.324 -> 35.423` (`+0.098`) | `36.553 -> 38.323` (`+1.769`) |
+| Confirm check (`7` reps, noisy reps 1–4) | `mixed_off` | `1.7465 -> 1.7215` | `-24.9` (`-1.43%`) | `+12.8` | base `[1.307, 3.355]`, cand `[1.342, 3.818]` | `29.082 -> 29.459` (`+0.377`) | `34.866 -> 32.768` (`-2.097`) |
+| Confirm check (`7` reps, noisy reps 1–4) | **`mixed_on`** | **`1.7485 -> 2.3250`** | **`+576.5` (`+32.97%`)** | **`+267.7`** | base `[1.610, 6.454]`, cand `[1.710, 5.379]` | `36.488 -> 36.848` (`+0.360`) | `39.306 -> 39.568` (`+0.262`) |
+
+### Takeaway
+
+1. **Top-K ordering — specifically decomposing static `entry.score` into
+   `best_uni` + `reading_prior` — decisively solves the Part 10 `@16 -> @1`
+   conversion bottleneck**: on sealed `v6` (`2,048` docs), `cfg3-clean-poly-prod`
+   lifted `bare/clean @1` by **`+58` (`+2.83%`, `90W/32L`, `p = 1.449e-7`)** —
+   nearly double the `+31` (`+1.5%`) primary bar and `2.6x` Part 10's `+22` —
+   while also raising `@4 +86`, `@16 +72`, every bare slip row (`+18/+47/+17/+22`,
+   all `p < 0.01`), `0W/0L` across all 12 toned/partial rows, and cutting v6
+   session effort by `-179` picks and `-2,539` fix keys (`unreachable +4`,
+   `switches +0`) with zero model changes.
+2. **Exact root cause of the `mixed_on` p95 failure (`+12.42%` / `+222.5 us`)**:
+   Part 10's `h1h2-fast` alone already spent `+110 us` (`+7.03%`) in `mixed_on`.
+   Applying the `best_uni` down-weight (`0.50 -> 0.15`) inside `rerankTrigrams`
+   *before* `rerankNeural` compressed the clean trigram score spread by `~32%`
+   while leaving `toneless_neural_margin = 6.0` and
+   `toneless_neural_right_margin = 2.0` unscaled, causing `rerankNeural` Pass 1
+   and Pass 2 (`<eos>`) to score more candidates on the `mixed_on` p95 tail
+   (`~+100 us` additional cost, pushing the total to `+222.5 us` / `+12.42%`,
+   and `+15.8%`–`+23.3%` even on the quietest reps of the 7-rep check).
+3. **Next lever for a future fresh split (not re-tested on v6)**: scaling
+   `toneless_neural_margin` / `toneless_neural_right_margin` proportionally to
+   the compressed spread (e.g. `4.0` / `1.4`) or applying the `best_uni` /
+   `reading_prior` adjustment *after* `rerankNeural`'s margin gate should
+   eliminate the extra MSNM calls and bring `mixed_on` p95 back under `+10%`
+   while preserving the `+2.8%` `bare/clean @1` gain.
+
+## Replay
+
+Offline, deterministic, no runtime LLM.
+
+```sh
+zig_bin=$(script/zig/bootstrap.sh)
+(cd core-zig && "$zig_bin" build dev -Doptimize=ReleaseFast)
+cp core-zig/zig-out/bin/misstype-dev .cache/base-dev
+patch -d core-zig -p1 < tools/probes/toneless-order/toneless-order.patch
+(cd core-zig && "$zig_bin" build dev -Doptimize=ReleaseFast)
+cp core-zig/zig-out/bin/misstype-dev .cache/locked-dev
+p=tools/probes/toneless-order
+python3 $p/eval_v6.py --bin .cache/locked-dev --base-bin .cache/base-dev --base-cache .cache/ranking-v6/v6_base.json --save .cache/ranking-v6/v6_locked.json --once-lock .cache/ranking-v6/v6.started --label locked-clean-poly-prod
+python3 $p/run_regressions.py --bin .cache/locked-dev --base-bin .cache/base-dev --out-dir .cache/reg_v6 --label locked-clean-poly-prod
+python3 $p/run_ab_bench.py --bin .cache/locked-dev --base-bin .cache/base-dev --label locked-clean-poly-prod --reps 5 --out .cache/ab_latency_v6.json
+```

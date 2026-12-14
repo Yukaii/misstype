@@ -3888,5 +3888,67 @@ created `2026-12-14 18:32:21 +0800`):
   `bare/clean @16` (`+3.56%`, `p = 7.09e-16`), but frozen MSNM v1 over the
   wider window converts only `~30%` of that rescue into `@1` (`+1.07%`).
 
+### Toneless top-K candidate ordering on top of `h1h2-fast` (2026-12-14, rejected on latency)
+
+See [`docs/toneless-order.md`](toneless-order.md). Single-hypothesis trial
+targeting top-K candidate ordering (`K <= 10`) on top of Part 9/10's
+`h1h2-fast` search against production `e463141` with `Resources/word_model.bin`
+frozen. Component-score diagnosis (`49e81cc`) on combined spent dev (`v1-val`
+640 + rebuilt `v3-dev` 1,024 + rebuilt `v4-dev` 1,024 + `v5` 2,048 = `4,736`
+docs; `v2` absent offline) isolated two causes of Part 10's `@16 -> @1` gap:
+(1) `h1h2-fast`'s raised MSNM weights (`w_nn = 0.55`, `w_neos = 0.20`) drove
+`89.4%` (`42/47`) of its `@1` losses, and (2) `96.7%` of static `entry.score`'s
+drag on `@2..@4` references came from context-free unigram frequency
+(`best_uni_sum`), not polyphone reading priors (`reading_prior = entry.score -
+best_uni`).
+
+Pre-registered (`070009d`) on a new sealed `v6` split (`2,048` docs, `613`
+domains capped at `8`, rule A text-disjoint across HPLT 2.0 `zho_Hant` shards
+`01680` + `01685` [`01690` unused], seed `801223`, SHA-256 `d5531e42...`),
+explored 5 real Zig configs on dev, verified off-switch byte parity
+(`MISSTYPE_TONELESS_SEARCH=0` vs `e463141` across `85,248` dev decodes /
+`9,472` sessions; `MISSTYPE_TONELESS_ORDER=0` vs `h1h2-fast`), locked
+`cfg3-clean-poly-prod` (`07131cb`: clean-anchored dual lift `REC=0`, `best_uni`
+`0.50 -> 0.15`, `reading_prior` `0.50 -> 0.75`, production `w_tri = 0.58, w_nn
+= 0.40, w_neos = 0.15`; dev `bare/clean @1 +137`, `185W/48L`, `p = 3.69e-20`),
+created `.cache/ranking-v6/v6.started` (`2026-12-14 22:01:36 +0800`), and
+evaluated sealed `v6` once:
+
+- **Sealed `v6` confirmation (`N = 2,048`, `36,864` decodes, `4,096` sessions)**:
+  - `bare/clean @1`: `1,391 -> 1,449` (**`+58`**, `+2.83%`, `90W/32L`, McNemar
+    `p = 1.449e-7`) — **PASS** primary bar (`>= +31`, `p < 0.01`).
+  - `bare/clean @4 / @16`: `1,589 -> 1,675` (`+86`, `+4.20%`) / `1,702 -> 1,774`
+    (`+72`, `+3.52%`, `81W/9L`, `p = 1.279e-15`).
+  - Bare slips `@1`: `neighbor` `+18` (`31W/13L`, `p = 0.00956`), `transpose`
+    `+47` (`65W/18L`, `p = 2.105e-7`), `delete` `+17` (`21W/4L`,
+    `p = 0.0009105`), `insert` `+22` (`40W/18L`, `p = 0.005355`), `wrong` `0/0`.
+  - All 12 `toned/*` and `partial/*` rows: `0W/0L` — **PASS**.
+  - v6 sessions (`4,096`): unreachable `777 -> 781` (`+4 <= +10`), picks
+    `2,208 -> 2,029` (`-179`), fix keys `32,813 -> 30,274` (`-2,539`), false
+    English switches `16 -> 16` (`+0`) — **PASS**.
+- **`typing_eval` (`12,600`, ReleaseFast)**: default/model-off `0W/0L` vs
+  `tools/baseline/typing_eval.json`; model-on paired `zh` `7,645 -> 7,649`
+  (`47W/43L`, `p = 0.752`, zero persona regressions `p < 0.05`, `zh/sloppy`
+  `14W/4L` `p = 0.0309`), `mixed` `0W/0L` (`fix 0.438 -> 0.436`) — **PASS**.
+- **`typo_reach` (`2,800`)**: `0W/0L` across all 7 classes.
+- **Interleaved A/B (`bench_zh`, ReleaseFast arm64) — FAIL Threshold 5**:
+  - Dev pre-lock (`5` reps): `mixed_off` `+7.36%` (`+95.5 us`), `mixed_on`
+    `+4.66%` (`+84.7 us`, paired `+134.9 us`), peak `-0.36 / +1.28 MB`.
+  - Confirm run 1 (`5` reps): `mixed_off` `1.3775 -> 1.4953 ms` (`+117.8 us`,
+    `+8.55%`), **`mixed_on` `1.7908 -> 2.0133 ms` (`+222.5 us`, `+12.42%` >
+    `+10%`, paired `+219.8 us`)**, peak `+0.98 / +0.10 MB`.
+  - Confirm check (`7` reps, noisy reps 1–4): `mixed_off` `-1.43%` (paired
+    `+12.8 us`), **`mixed_on` `+32.97%` (`+576.5 us`, paired `+267.7 us`;
+    quiet reps 0 & 6 still `+23.3%` and `+15.8%`)**, peak `+0.38 / +0.36 MB`.
+- **Verdict**: **Rejected** under the pre-registered stop rule (Threshold 5).
+  Reverted `core-zig/` byte-identical to `e463141` and preserved the locked
+  patch at `tools/probes/toneless-order/toneless-order.patch` (SHA-256
+  `16e81f7c...`). Root cause of the `mixed_on` p95 overrun: compressing
+  `best_uni` (`0.50 -> 0.15`) inside `rerankTrigrams` shrank clean score
+  margins without scaling `toneless_neural_margin = 6.0` / `right_margin = 2.0`,
+  admitting extra MSNM evaluations on the p95 tail. Scaling those margins or
+  applying the `best_uni`/`reading_prior` adjustment after the MSNM gate is the
+  clear follow-up for a fresh evaluation split.
+
 
 

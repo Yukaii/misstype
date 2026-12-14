@@ -260,6 +260,31 @@ Last reviewed: 2026-12-14 (latest release v0.6.4, 2026-12-02).
   peak `-0.97 / +0.97 MB`). Rejected under the pre-registered stop rule;
   production `core-zig/` reverted to `e463141` and scripts preserved under
   `tools/probes/toneless-confirm/`.
+- **Toneless top-K candidate ordering on top of `h1h2-fast` (2026-12-14,
+  rejected on latency)**. [Toneless top-K ordering](toneless-order.md)
+  diagnosed Part 9/10's `@16 -> @1` bottleneck on combined spent dev (`v1-val`
+  + rebuilt `v3-dev`/`v4-dev` + `v5`, `4,736` docs; `v2` absent offline) and
+  tested 5 real Zig configs. Locked `cfg3-clean-poly-prod` — decomposing static
+  `entry.score` into context-free `best_uni` (`0.50 -> 0.15`) + polyphone
+  `reading_prior` (`0.50 -> 0.75`, `~62 KB` table, `+0` `Resources/` bytes)
+  with clean-anchored dual lift (`REC=0`) and production LM weights (`w_tri =
+  0.58, w_nn = 0.40, w_neos = 0.15`) on top of `h1h2-fast`, with
+  `MISSTYPE_TONELESS_SEARCH=0` and `MISSTYPE_TONELESS_ORDER=0` byte-identical
+  off switches — and evaluated once on sealed `v6` (`2,048` docs, `613` domains
+  capped at `8`, text-disjoint rule A from HPLT shards `01680` + `01685`, seed
+  `801223`, SHA-256 `d5531e42...`): **passed Thresholds 1–4** (`bare/clean @1`
+  `1,391 -> 1,449`, `+58`, `+2.83%`, `90W/32L`, `p = 1.449e-7`; `@4 +86`,
+  `@16 +72` [`81W/9L`, `p = 1.28e-15`]; all 4 bare slips `+18/+47/+17/+22`, all
+  `p < 0.01`; all 12 `toned`/`partial` rows `0W/0L`; v6 sessions `unreach +4` /
+  `picks -179` / `fix -2,539` / `switches +0`; `typing_eval` model-off `0W/0L`
+  and model-on `zh +4` [`47W/43L`, zero regressions `p < 0.05`] / `mixed 0W/0L`;
+  `typo_reach 0W/0L`; peak memory `+0.98 / +0.10 MB`), **failed Threshold 5** on
+  interleaved fresh-process A/B `mixed_on` p95 (`+12.42%` / `+222.5 us` in
+  5-rep confirm and `+32.97%` / paired `+267.7 us` in 7-rep check vs `<= +10%`
+  budget, because unscaled `neural_margin = 6.0` admits more MSNM calls after
+  `best_uni` compression). Rejected under the pre-registered stop rule;
+  production `core-zig/` reverted byte-identical to `e463141` and replayable
+  patch preserved at `tools/probes/toneless-order/toneless-order.patch`.
 - **Pipeline audit (2026-12-14, research only)**. On `963d42e`, of 473
   toneless first-choice misses, 313 were at ranks 2–16 and 125 had clean
   paths within the entry caps but failed word beam search. Raising the cap
