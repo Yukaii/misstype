@@ -149,31 +149,61 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     const toneless = storage.TextFile.open(io(), gpa, toneless_path);
     defer if (toneless) |t| t.release(gpa);
     // Optional word-pair model and the place names it was trained with
-    // (place_names.tsv): the names load only with a usable model, since
-    // without its counts obscure place stems outrank everyday words
-    // (docs/lab-notebook.md, 2026-11-21). MISSTYPE_NO_WORD_MODEL skips both.
+    // (place_names.tsv). MISSTYPE_NO_WORD_MODEL skips both.
     const model_path = try joinPath(dir, "word_model.bin");
     defer gpa.free(model_path);
-    // Validated once here; the decoder then adopts the bytes (no copy),
-    // mapped from the file where the host allows it.
-    var model: ?ModelBytes = if (std.c.getenv("MISSTYPE_NO_WORD_MODEL") == null) ModelBytes.load(model_path) else null;
-    defer if (model) |m| m.release();
-    const model_table: ?core.word_model.Table = if (model) |m| acceptableWordModel(m.bytes()) else null;
+    const model: ?ModelBytes = if (std.c.getenv("MISSTYPE_NO_WORD_MODEL") == null) ModelBytes.load(model_path) else null;
     const places_path = try joinPath(dir, "place_names.tsv");
     defer gpa.free(places_path);
-    const places: ?storage.TextFile = if (model_table != null) storage.TextFile.open(io(), gpa, places_path) else null;
+    const places = storage.TextFile.open(io(), gpa, places_path);
     defer if (places) |p| p.release(gpa);
+    const decoder = try buildDecoder(.{
+        .lexicon = tsv.slice(),
+        .supplement = if (supplement) |s| s.slice() else "",
+        .places = if (places) |p| p.slice() else "",
+        .toneless = if (toneless) |t| t.slice() else "",
+    }, model);
+    // The word model replaces the homophone rerank; skip loading homophone.bin
+    // (2.4 MB heap) when a usable word model is installed.
+    if (decoder.word_model == null) {
+        const homophone_path = try joinPath(dir, "homophone.bin");
+        defer gpa.free(homophone_path);
+        if (storage.readBytes(io(), gpa, homophone_path)) |bytes| {
+            defer gpa.free(bytes);
+            decoder.setHomophoneTable(bytes) catch {};
+        }
+    }
+    return decoder;
+}
+
+/// The resource files a decoder is built from, as bytes.
+const DecoderInputs = struct {
+    lexicon: []const u8,
+    supplement: []const u8 = "",
+    /// Used only with a usable word model: without its counts obscure place
+    /// stems outrank everyday words (docs/lab-notebook.md, 2026-11-21).
+    places: []const u8 = "",
+    toneless: []const u8 = "",
+};
+
+/// The one decoder setup behind `misstype_engine_new` (files) and
+/// `misstype_engine_new_from_resources` (bytes), so every platform, the
+/// browser included, decodes the same way. Takes `model`: the decoder adopts
+/// the bytes (no copy) or releases them, even on failure.
+fn buildDecoder(inputs: DecoderInputs, model_in: ?ModelBytes) !*core.Lexicon {
+    var model = model_in;
+    defer if (model) |m| m.release();
+    // Validated once here; the decoder then adopts the bytes.
+    const model_table: ?core.word_model.Table = if (model) |m| acceptableWordModel(m.bytes()) else null;
     const decoder = try core.Lexicon.create(gpa, &.{
-        tsv.slice(),
-        if (supplement) |s| s.slice() else "",
-        if (places) |p| p.slice() else "",
-    }, if (toneless) |t| t.slice() else "");
+        inputs.lexicon,
+        inputs.supplement,
+        if (model_table != null) inputs.places else "",
+    }, inputs.toneless);
     decoder.word_penalty = 0.5;
     if (std.c.getenv("MISSTYPE_WORD_PENALTY")) |value| {
         decoder.word_penalty = std.fmt.parseFloat(f64, std.mem.span(value)) catch 0.5;
     }
-    // The word model replaces the homophone rerank; skip loading homophone.bin
-    // (2.4 MB heap) when a usable word model is installed.
     if (model_table) |table| {
         const bytes = model.?;
         model = null; // the decoder owns it now, even if adopting fails
@@ -202,14 +232,6 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
                 }
             }
         } else |_| {}
-    }
-    if (decoder.word_model == null) {
-        const homophone_path = try joinPath(dir, "homophone.bin");
-        defer gpa.free(homophone_path);
-        if (storage.readBytes(io(), gpa, homophone_path)) |bytes| {
-            defer gpa.free(bytes);
-            decoder.setHomophoneTable(bytes) catch {};
-        }
     }
     return decoder;
 }
@@ -858,6 +880,53 @@ export fn misstype_engine_new_from_data(lexicon: ?[*]const u8, lexicon_len: usiz
         return null;
     };
     return engine;
+}
+
+/// The engine `misstype_engine_new` builds from a resource directory, from
+/// bytes instead: lexicon.tsv, local_phrases.tsv, place_names.tsv,
+/// toneless.tsv (any but the lexicon may be empty) and word_model.bin. The
+/// model must come from `misstype_alloc`; the engine takes it over without a
+/// copy and frees it, also on failure or when the model is refused. Load
+/// homophone.bin only when `misstype_engine_has_word_model` is 0, and
+/// english.tsv with `misstype_engine_load_english`, as the native loader does.
+export fn misstype_engine_new_from_resources(
+    lexicon: ?[*]const u8,
+    lexicon_len: usize,
+    supplement: ?[*]const u8,
+    supplement_len: usize,
+    places: ?[*]const u8,
+    places_len: usize,
+    toneless: ?[*]const u8,
+    toneless_len: usize,
+    model: ?[*]u8,
+    model_len: usize,
+) callconv(.c) ?*Engine {
+    const owned: ?ModelBytes = if (model) |m| .{ .heap = m[0..model_len] } else null;
+    if (lexicon_len == 0) {
+        if (owned) |o| o.release();
+        return null;
+    }
+    const decoder = buildDecoder(.{
+        .lexicon = bytesOf(lexicon, lexicon_len),
+        .supplement = bytesOf(supplement, supplement_len),
+        .places = bytesOf(places, places_len),
+        .toneless = bytesOf(toneless, toneless_len),
+    }, owned) catch return null;
+    const engine = Engine.create(gpa, io(), decoder) catch {
+        decoder.destroy();
+        return null;
+    };
+    engine.setUserDictionary(core.user_dictionary.UserDictionary.init(gpa), false) catch {
+        engine.release();
+        return null;
+    };
+    return engine;
+}
+
+/// 1 when the engine decodes with a word model (and its embedded reranker).
+export fn misstype_engine_has_word_model(engine_: ?*const Engine) callconv(.c) i32 {
+    const engine = engine_ orelse return 0;
+    return @intFromBool(engine.decoder.word_model != null);
 }
 
 /// english.tsv; replaces any loaded list. 1 on success.
