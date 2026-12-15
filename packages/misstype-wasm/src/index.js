@@ -22,6 +22,44 @@ const NO_RESULT = { consumed: false, beep: false, modeChanged: false, latinToggl
 
 export const ABI_VERSION = 3;
 
+/**
+ * URLs of the native resource set under one base, for `MisstypeWasm.load`:
+ * `at(name)` maps a file name to its URL. With these files the browser engine
+ * decodes exactly as the desktop IMEs (tools/web_parity checks it).
+ */
+export function nativeAssets(at) {
+  return {
+    wasmUrl: at("misstype.wasm"),
+    lexiconUrl: at("lexicon.tsv"),
+    supplementUrl: at("local_phrases.tsv"),
+    placesUrl: at("place_names.tsv"),
+    tonelessUrl: at("toneless.tsv"),
+    englishUrl: at("english.tsv"),
+    wordModelUrl: at("word_model.bin"),
+    homophoneUrl: at("homophone.bin"),
+  };
+}
+
+/** Reads a response body, reporting (loaded, total) bytes when asked. */
+async function readWithProgress(response, onProgress) {
+  const total = Number(response.headers.get("content-length")) || 0;
+  if (!onProgress || !response.body) return new Uint8Array(await response.arrayBuffer());
+  const chunks = [];
+  let loaded = 0;
+  const reader = response.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.length;
+    onProgress(loaded, total);
+  }
+  const out = new Uint8Array(loaded);
+  let at = 0;
+  for (const c of chunks) { out.set(c, at); at += c.length; }
+  return out;
+}
+
 export class MisstypeWasm {
   constructor(instance, wasi) {
     this.instance = instance;
@@ -41,57 +79,62 @@ export class MisstypeWasm {
     this.scratch = this.exports.misstype_alloc(EVENT_SIZE + RESULT_SIZE + 16);
   }
 
-  static async load({ wasmUrl, lexiconUrl, tonelessUrl = null, englishUrl = null, homophoneUrl = null, wordModelUrl = null, wordModelWeight = 0.5 } = {}) {
+  /**
+   * Fetches the assets and builds the engine the native IMEs build from their
+   * resource folder: lexicon.tsv, local_phrases.tsv, place_names.tsv,
+   * toneless.tsv, word_model.bin (word model + neural reranker) and
+   * english.tsv. homophone.bin is fetched only when no word model loads, as
+   * natively. Every URL but `wasmUrl` and `lexiconUrl` is optional; a missing
+   * file leaves the engine as the native one is without it.
+   */
+  static async load({ wasmUrl, lexiconUrl, supplementUrl = null, placesUrl = null, tonelessUrl = null, englishUrl = null, homophoneUrl = null, wordModelUrl = null, onProgress = null } = {}) {
     if (!wasmUrl || !lexiconUrl) throw new TypeError("wasmUrl and lexiconUrl are required");
-    const [wasmResponse, lexResponse, toneResponse] = await Promise.all([
+    const optional = (url, read) => url
+      ? fetch(url).then((r) => (r.ok ? read(r) : null)).catch(() => null)
+      : Promise.resolve(null);
+    const text = (r) => r.text();
+    const bytes = async (r) => new Uint8Array(await r.arrayBuffer());
+    const [wasmResponse, lexResponse, supplement, places, toneless, english, wordModel] = await Promise.all([
       fetch(wasmUrl),
       fetch(lexiconUrl),
-      tonelessUrl ? fetch(tonelessUrl) : Promise.resolve({ ok: false }),
+      optional(supplementUrl, text),
+      optional(placesUrl, text),
+      optional(tonelessUrl, text),
+      optional(englishUrl, text),
+      optional(wordModelUrl, (r) => readWithProgress(r, onProgress)),
     ]);
     if (!wasmResponse.ok) throw new Error(`Failed to load Misstype wasm: HTTP ${wasmResponse.status}`);
     if (!lexResponse.ok) throw new Error(`Failed to load Misstype lexicon: HTTP ${lexResponse.status}`);
     const api = await MisstypeWasm.fromBytes({
       wasm: await wasmResponse.arrayBuffer(),
       lexicon: await lexResponse.text(),
-      toneless: toneResponse.ok ? await toneResponse.text() : "",
+      supplement: supplement ?? "",
+      places: places ?? "",
+      toneless: toneless ?? "",
+      english: english ?? "",
+      wordModel,
     });
-    if (englishUrl) {
-      const englishResponse = await fetch(englishUrl);
-      if (englishResponse.ok) api.loadEnglish(await englishResponse.text());
-    }
-    // Experimental sparse model is opt-in. It replaces the homophone table;
-    // don't fetch both when the model succeeds.
-    if (wordModelUrl && wordModelWeight > 0) {
-      try {
-        const response = await fetch(wordModelUrl);
-        if (response.ok) api.loadWordModel(new Uint8Array(await response.arrayBuffer()), wordModelWeight);
-      } catch { /* optional */ }
-    }
-    // Optional homophone word-bigram table; a missing or malformed file
-    // leaves decoding unchanged.
-    if (!api.wordModelLoaded && homophoneUrl) {
-      try {
-        const homophoneResponse = await fetch(homophoneUrl);
-        if (homophoneResponse.ok) api.loadHomophone(new Uint8Array(await homophoneResponse.arrayBuffer()));
-      } catch { /* optional */ }
+    if (!api.wordModelLoaded) {
+      const homophone = await optional(homophoneUrl, bytes);
+      if (homophone) api.loadHomophone(homophone);
     }
     return api;
   }
 
   /**
    * Same as `load`, from assets already in memory (an app that bundles them,
-   * such as the Obsidian plugin). `wasm` and `homophone` are bytes, the
-   * lexicons text; everything but `wasm` and `lexicon` is optional.
+   * such as the Obsidian plugin). `wasm`, `homophone` and `wordModel` are
+   * bytes, the rest text; everything but `wasm` and `lexicon` is optional.
    */
-  static async fromBytes({ wasm, lexicon, toneless = "", english = "", homophone = null } = {}) {
+  static async fromBytes({ wasm, lexicon, supplement = "", places = "", toneless = "", english = "", homophone = null, wordModel = null } = {}) {
     if (!wasm || !lexicon) throw new TypeError("wasm and lexicon are required");
     const wasi = new WASI([], [], []);
     const { instance } = await WebAssembly.instantiate(wasm, { wasi_snapshot_preview1: wasi.wasiImport });
     wasi.start(instance);
     const api = new MisstypeWasm(instance, wasi);
-    api.init(lexicon, toneless);
+    api.init(lexicon, toneless, { supplement, places, wordModel });
     if (english) api.loadEnglish(english);
-    if (homophone) api.loadHomophone(new Uint8Array(homophone));
+    if (homophone && !api.wordModelLoaded) api.loadHomophone(new Uint8Array(homophone));
     return api;
   }
 
@@ -147,10 +190,30 @@ export class MisstypeWasm {
 
   // ---- lifecycle and resources ----
 
-  init(lexicon, toneless = "") {
+  /**
+   * (Re)creates the engine. With the module's `misstype_engine_new_from_resources`
+   * this is the native engine setup; `wordModel` bytes are written straight
+   * into module memory and adopted there (one copy, freed with the engine).
+   */
+  init(lexicon, toneless = "", { supplement = "", places = "", wordModel = null } = {}) {
     this._free();
-    this.engine = this._with([lexicon, toneless], (lp, ll, tp, tl) =>
-      this.exports.misstype_engine_new_from_data(lp, ll, tp, toneless ? tl : 0));
+    const fromResources = this.exports.misstype_engine_new_from_resources;
+    if (fromResources) {
+      let model = { ptr: 0, len: 0 };
+      if (wordModel && wordModel.length) {
+        const ptr = this.exports.misstype_alloc(wordModel.length);
+        if (ptr) {
+          new Uint8Array(this.memory.buffer, ptr, wordModel.length).set(wordModel);
+          model = { ptr, len: wordModel.length };
+        }
+      }
+      // The engine owns `model` from here on, also when it refuses it.
+      this.engine = this._with([lexicon, supplement || null, places || null, toneless || null], (lp, ll, sp, sl, pp, pl, tp, tl) =>
+        fromResources(lp, ll, sp, sl, pp, pl, tp, tl, model.ptr, model.len));
+    } else {
+      this.engine = this._with([lexicon, toneless], (lp, ll, tp, tl) =>
+        this.exports.misstype_engine_new_from_data(lp, ll, tp, toneless ? tl : 0));
+    }
     if (!this.engine) throw new Error("Misstype wasm initialization failed");
     // Browser defaults (as the pre-v3 module set them): the panel opens on
     // Tab/arrows, Return confirms a pick before it sends, and a Shift tap may
@@ -161,7 +224,7 @@ export class MisstypeWasm {
     this.setSetting("shiftTapLimitMs", 350);
     this.session = this.exports.misstype_session_new(this.engine);
     if (!this.session) throw new Error("Misstype wasm session failed");
-    this.wordModelLoaded = false;
+    this.wordModelLoaded = fromResources ? this.exports.misstype_engine_has_word_model(this.engine) === 1 : false;
     this.last = NO_RESULT;
     this.committed = null;
     return this;

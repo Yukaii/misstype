@@ -31,6 +31,7 @@
 //!     quantized: m_tri * 4 bytes u32 ((w3 << 14) | q), direct3 = exp(-q / 512)
 //!     float32:   m_tri * 8 bytes (w3: u32, direct3: f32)
 const std = @import("std");
+const fmath = @import("fmath.zig");
 const full = @import("word_lm.zig");
 const neural_lm = @import("neural_lm.zig");
 
@@ -78,13 +79,15 @@ pub const Table = struct {
     // Split LUT: exp(-q/512) = exp_hi[q>>8] * exp_lo[q&255] for q < 2^14.
     // 320 f64s (2.5 KB): stays L1-resident and adds negligible binary size.
     const exp_lo: [256]f64 = blk: {
+        @setEvalBranchQuota(100_000);
         var t: [256]f64 = undefined;
-        for (&t, 0..) |*v, i| v.* = @exp(-@as(f64, @floatFromInt(i)) * q_step);
+        for (&t, 0..) |*v, i| v.* = fmath.exp(-@as(f64, @floatFromInt(i)) * q_step);
         break :blk t;
     };
     const exp_hi: [64]f64 = blk: {
+        @setEvalBranchQuota(100_000);
         var t: [64]f64 = undefined;
-        for (&t, 0..) |*v, i| v.* = @exp(-@as(f64, @floatFromInt(i * 256)) * q_step);
+        for (&t, 0..) |*v, i| v.* = fmath.exp(-@as(f64, @floatFromInt(i * 256)) * q_step);
         break :blk t;
     };
 
@@ -92,7 +95,7 @@ pub const Table = struct {
         return if (q < (@as(u32, 1) << q_bits))
             exp_hi[q >> 8] * exp_lo[q & 255]
         else
-            @exp(-@as(f64, @floatFromInt(q)) * q_step);
+            fmath.exp(-@as(f64, @floatFromInt(q)) * q_step);
     }
     fn word(self: Table, id: usize) []const u8 {
         return self.words[id * 16 ..][0..16];
@@ -478,7 +481,7 @@ pub const Table = struct {
             .lo = self.ctxRowStart(hit.idx),
             .hi = self.ctxRowStart(hit.idx + 1),
             .bo = hit.bo,
-            .log_bo = @log(hit.bo),
+            .log_bo = fmath.log(hit.bo),
         };
     }
 
@@ -496,7 +499,7 @@ pub const Table = struct {
                 len -= half;
             }
             if (u32at(self.tri_entries, base * 8) == w3)
-                return @log(f32at(self.tri_entries, base * 8 + 4) + ctx.bo * @exp(log_bi));
+                return fmath.log(f32at(self.tri_entries, base * 8 + 4) + ctx.bo * fmath.exp(log_bi));
             return ctx.log_bo + log_bi;
         }
         var base = ctx.lo;
@@ -507,7 +510,7 @@ pub const Table = struct {
             len -= half;
         }
         const val = u32at(self.tri_entries, base * 4);
-        if ((val >> q_bits) == w3) return @log(expQ(val & q_mask) + ctx.bo * @exp(log_bi));
+        if ((val >> q_bits) == w3) return fmath.log(expQ(val & q_mask) + ctx.bo * fmath.exp(log_bi));
         return ctx.log_bo + log_bi;
     }
 
@@ -705,11 +708,11 @@ pub fn buildTestFixture(
 }
 
 fn quantize14(v: f64) u32 {
-    const q = @round(-@log(@max(v, 1e-30)) * 512.0);
+    const q = @round(-fmath.log(@max(v, 1e-30)) * 512.0);
     return @intFromFloat(std.math.clamp(q, 0.0, @as(f64, @floatFromInt(q_mask))));
 }
 fn quantize16(v: f64) u16 {
-    const q = @round(-@log(@max(v, 1e-30)) * 512.0);
+    const q = @round(-fmath.log(@max(v, 1e-30)) * 512.0);
     return @intFromFloat(std.math.clamp(q, 0.0, 65535.0));
 }
 
@@ -830,11 +833,11 @@ test "MSTL v2 2-level CSR matches v1 scores and rejects malformed input" {
         for ([_][]const u8{ "打", "我", "</s>" }) |w3_text| {
             const w3 = compact.targetId(w3_text);
             const bi = compact.biConditional(w2, w3);
-            try std.testing.expectApproxEqAbs(@log(compact.triConditionalWithBi(w1, w2, w3, bi)), compact.logTriWithCtx(ctx, w3, @log(bi)), 1e-12);
+            try std.testing.expectApproxEqAbs(fmath.log(compact.triConditionalWithBi(w1, w2, w3, bi)), compact.logTriWithCtx(ctx, w3, fmath.log(bi)), 1e-12);
         }
         const miss_ctx = compact.resolveCtx(compact.targetId("打"), w1);
         const bi = compact.biConditional(w1, w2);
-        try std.testing.expectEqual(@log(bi), compact.logTriWithCtx(miss_ctx, w2, @log(bi)));
+        try std.testing.expectEqual(fmath.log(bi), compact.logTriWithCtx(miss_ctx, w2, fmath.log(bi)));
     }
     try std.testing.expectError(error.BadTrigramModel, Table.parse(copy[0 .. copy.len - 1]));
     for ([_]usize{ off, off + 4, off + 6, 7, 15, 19, 27 }) |at| {

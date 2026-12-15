@@ -256,9 +256,22 @@ void misstype_free(void *ptr);
 
 misstype_engine *misstype_engine_new_from_data(const uint8_t *lexicon, size_t lexicon_len,
                                                const uint8_t *toneless, size_t toneless_len);
+/* The engine misstype_engine_new builds from a resource directory, from bytes:
+ * lexicon.tsv, local_phrases.tsv, place_names.tsv, toneless.tsv (all but the
+ * lexicon may be empty) and word_model.bin. `model` must come from
+ * misstype_alloc; the engine takes it over without a copy and frees it, also
+ * on failure or when refused. Load homophone.bin only when
+ * misstype_engine_has_word_model is 0, as the native loader does. */
+misstype_engine *misstype_engine_new_from_resources(const uint8_t *lexicon, size_t lexicon_len,
+                                                    const uint8_t *supplement, size_t supplement_len,
+                                                    const uint8_t *places, size_t places_len,
+                                                    const uint8_t *toneless, size_t toneless_len,
+                                                    uint8_t *model, size_t model_len);
+int32_t misstype_engine_has_word_model(const misstype_engine *engine);
 int32_t misstype_engine_load_english(misstype_engine *engine, const uint8_t *data, size_t len);
 int32_t misstype_engine_load_homophone(misstype_engine *engine, const uint8_t *data, size_t len);
-/* Experimental sparse model ("MSLM" v1/v2, <= 48 MiB, once per engine), weight 0...1. */
+/* Older opt-in path (copies the model; "MSLM"/"MSTL", <= 96 MiB, once per engine), weight 0...1.
+ * Prefer misstype_engine_new_from_resources, which decodes exactly as the native engine. */
 int32_t misstype_engine_load_word_model(misstype_engine *engine, const uint8_t *data, size_t len,
                                         double weight);
 

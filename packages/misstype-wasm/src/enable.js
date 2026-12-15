@@ -1,4 +1,4 @@
-import MisstypeWasm from "./index.js";
+import MisstypeWasm, { nativeAssets } from "./index.js";
 
 /**
  * Turns the Misstype Zhuyin decoder on for a web page's text fields.
@@ -118,7 +118,10 @@ function insertText(el, text) {
 
 /**
  * @param {object} [options]
- * @param {string} [options.assets] Base URL of `misstype.wasm`, `lexicon.tsv`, `toneless.tsv`, `english.tsv`, `homophone.bin`.
+ * @param {string} [options.assets] Base URL of `misstype.wasm` and the native resources: `lexicon.tsv`,
+ *   `local_phrases.tsv`, `place_names.tsv`, `toneless.tsv`, `english.tsv`, `word_model.bin` (about 56 MB;
+ *   without it `homophone.bin` is used, as natively).
+ * @param {(loaded: number, total: number) => void} [options.onProgress] Download progress of `word_model.bin`.
  * @param {string} [options.selector] Which elements to enable (default: text fields and contenteditable).
  * @param {object} [options.settings] pageSize (4–10), shiftToggle, returnConfirmsSelection, autoShowCandidates,
  *   userLearning (remember explicit picks, default on), channelLearning (learn typing slips, experimental, default off).
@@ -145,13 +148,7 @@ export async function enable(options = {}) {
   const settings = { ...DEFAULT_SETTINGS, ...options.settings };
   let layout = options.layout ?? "vertical";
 
-  const ime = options.ime ?? await MisstypeWasm.load({
-    wasmUrl: at("misstype.wasm"),
-    lexiconUrl: at("lexicon.tsv"),
-    tonelessUrl: at("toneless.tsv"),
-    englishUrl: at("english.tsv"),
-    homophoneUrl: at("homophone.bin"),
-  });
+  const ime = options.ime ?? await MisstypeWasm.load({ ...nativeAssets(at), onProgress: options.onProgress ?? null });
   const readStored = (key) => {
     try { return key ? localStorage.getItem(key) || "" : ""; } catch { return ""; }
   };

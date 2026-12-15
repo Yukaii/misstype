@@ -6,6 +6,7 @@
 //! Not ported: the dev-only bigram overlay (MISSTYPE_BIGRAM).
 
 const std = @import("std");
+const fmath = @import("fmath.zig");
 const keyboard = @import("keyboard.zig");
 const unicode = @import("unicode.zig");
 const candidate_mod = @import("candidate.zig");
@@ -3174,11 +3175,11 @@ pub const Lexicon = struct {
                                         else blk: {
                                             const h_id = model_history[index];
                                             const lp = if (boundary != null and start == 0)
-                                                @log(m.conditional(h_id, target_id.?) + boundary.? * m.conditional(start_history, target_id.?))
+                                                fmath.log(m.conditional(h_id, target_id.?) + boundary.? * m.conditional(start_history, target_id.?))
                                             else if (self.word_model_cache) |cache|
                                                 cache.logConditional(m, h_id, target_id.?)
                                             else
-                                                @log(m.conditional(h_id, target_id.?));
+                                                fmath.log(m.conditional(h_id, target_id.?));
                                             entry_bi[hs] = lp;
                                             entry_bi_mask |= hbit;
                                             break :blk lp;
@@ -3416,11 +3417,11 @@ pub const Lexicon = struct {
                         }
                     }
                     const lat_lp = if (wi == 0 and lat_boundary != null)
-                        @log(lat.conditional(lat_first_h.?, lat_wid) + lat_boundary.? * lat.conditional(lat_start_h, lat_wid))
+                        fmath.log(lat.conditional(lat_first_h.?, lat_wid) + lat_boundary.? * lat.conditional(lat_start_h, lat_wid))
                     else if (self.word_model_cache) |cache|
                         cache.logConditional(lat, lat_h, lat_wid)
                     else
-                        @log(lat.conditional(lat_h, lat_wid));
+                        fmath.log(lat.conditional(lat_h, lat_wid));
                     s_lat += lat_lp;
                     lat_h = if (empty_word) lat_start_h else lat_wid;
 
@@ -3430,19 +3431,19 @@ pub const Lexicon = struct {
                             p0_new = b_tri * triBi(tri, lat, tri_bos, tri_wid);
                             use_mix_second = (p0_same + p0_new) > 0;
                             tri_prev1 = tri_wid;
-                            break :blk @log(p0_same + p0_new);
+                            break :blk fmath.log(p0_same + p0_new);
                         } else {
                             tri_prev1 = tri_wid;
-                            break :blk @log(triBi(tri, lat, tri_prev2, tri_wid));
+                            break :blk fmath.log(triBi(tri, lat, tri_prev2, tri_wid));
                         }
                     } else if (wi == 1 and use_mix_second) blk: {
                         const p1_same = triProb(tri, lat, tri_first_h.?, tri_prev1, tri_wid);
                         const p1_new = triProb(tri, lat, tri_bos, tri_prev1, tri_wid);
                         tri_prev2 = tri_prev1;
                         tri_prev1 = tri_wid;
-                        break :blk @log((p0_same * p1_same + p0_new * p1_new) / (p0_same + p0_new));
+                        break :blk fmath.log((p0_same * p1_same + p0_new * p1_new) / (p0_same + p0_new));
                     } else blk: {
-                        const lp = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_wid));
+                        const lp = fmath.log(triProb(tri, lat, tri_prev2, tri_prev1, tri_wid));
                         tri_prev2 = tri_prev1;
                         tri_prev1 = tri_wid;
                         break :blk lp;
@@ -3467,17 +3468,17 @@ pub const Lexicon = struct {
                     orig_extra += (w_tri_orig - w) * s_tri;
                 }
                 if (want_after_latin) {
-                    const lp_lat = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_latin));
+                    const lp_lat = fmath.log(triProb(tri, lat, tri_prev2, tri_prev1, tri_latin));
                     extra_right += w_tri * lp_lat;
                     orig_extra += w_tri_orig * lp_lat;
                     any_right = true;
                 } else if (want_after_punct) {
-                    const lp_eos = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
+                    const lp_eos = fmath.log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
                     extra_right += w_tri * lp_eos;
                     orig_extra += w_tri_orig * lp_eos;
                     any_right = true;
                 } else if (w_eos != 0) {
-                    const lp_eos = @log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
+                    const lp_eos = fmath.log(triProb(tri, lat, tri_prev2, tri_prev1, tri_eos));
                     extra_right += w_eos * lp_eos;
                     orig_extra += w_eos * lp_eos;
                     any_right = true;

@@ -12,8 +12,10 @@ export class MisstypePlayground {
     this.tonelessUrl = options.tonelessUrl || "toneless.tsv";
     this.englishUrl = options.englishUrl === undefined ? "english.tsv" : options.englishUrl;
     this.homophoneUrl = options.homophoneUrl || "homophone.bin";
+    this.supplementUrl = options.supplementUrl || null;
+    this.placesUrl = options.placesUrl || null;
     this.wordModelUrl = options.wordModelUrl || null;
-    this.wordModelWeight = options.wordModelWeight ?? 0.5;
+    this.onProgress = options.onProgress || null;
     this.wordModelLoaded = false;
     this.imeNoteText = options.imeNote || "";
     this.onStateChange = options.onStateChange || null;
@@ -37,16 +39,22 @@ export class MisstypePlayground {
   async init() {
     this.showLoading("載入中，請稍候⋯");
     try {
-      // Optional assets (toneless, English words, homophone table, the
-      // experimental word model) degrade to "off" when missing.
+      // Optional assets (local phrases, place names, toneless, English words,
+      // the word model, else the homophone table) degrade to "off" when
+      // missing, as in the native engine.
       this.ime = await MisstypeWasm.load({
         wasmUrl: this.wasmUrl,
         lexiconUrl: this.lexiconUrl,
         tonelessUrl: this.tonelessUrl,
         englishUrl: this.englishUrl,
         homophoneUrl: this.homophoneUrl,
+        supplementUrl: this.supplementUrl,
+        placesUrl: this.placesUrl,
         wordModelUrl: this.wordModelUrl,
-        wordModelWeight: this.wordModelWeight,
+        onProgress: (loaded, total) => {
+          if (total) this.showLoading(`下載語言模型 ${Math.round(loaded / 1048576)}／${Math.round(total / 1048576)} MB`);
+          this.onProgress?.(loaded, total);
+        },
       });
       this.wordModelLoaded = this.ime.wordModelLoaded;
       this.ready = true;

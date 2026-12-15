@@ -126,6 +126,9 @@
           tonelessUrl: assets + "toneless.tsv",
           englishUrl: assets + "english.tsv",
           homophoneUrl: assets + "homophone.bin",
+          supplementUrl: assets + "local_phrases.tsv",
+          placesUrl: assets + "place_names.tsv",
+          wordModelUrl: assets + "word_model.bin",
           imeNote: hint.dataset.ime || "",
           onReady: resolve,
           onError: reject

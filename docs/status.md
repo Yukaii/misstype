@@ -35,6 +35,14 @@ Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
   devices, PWA. Design: [`editor.md`](editor.md). The npm package
   `misstype-wasm` (drop-in `enable` layer, host hooks) and an Obsidian plugin
   (desktop and mobile, 2026-10-25) use the same binding.
+  Since 2026-12-15 the site loads the app's resource set (word model with the
+  neural reranker, place names, local phrases) through
+  `misstype_engine_new_from_resources` and decodes exactly as the desktop
+  IMEs: `tools/web_parity/run.sh` types about 4,800 synthetic sentences
+  (95,000 keys) into the native C ABI and the wasm module and compares every
+  view (MATCH). The model is a ~56 MB download (50 MB gzipped) and the wasm
+  memory about 136 MB. The Obsidian plugin still bundles the old set
+  (no model).
 - **Windows**: TSF port sketched ([`windows-port.md`](windows-port.md)), paused
   until a Windows machine is available.
 
@@ -127,7 +135,7 @@ Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
   noise; wasm linear memory unchanged) with
   `place_names.tsv` (33,802 Taiwan road, village and district names, Open
   Government Data License v1), which the core loads only together with the
-  model; macOS and Linux bundle both, the web demo does not.
+  model; macOS, Linux and (since 2026-12-15) the site load both.
   `MISSTYPE_NO_WORD_MODEL` turns both off. Spent `external_v1` on it (2026-11-21): zh exact
   59.2 -> 66.2 %, picks per 100 characters 5.87 -> 4.47, but 3 cases became
   unreachable through pick semantics (a pick re-decodes text the typist had
