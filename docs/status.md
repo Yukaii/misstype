@@ -41,8 +41,10 @@ Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
   IMEs: `tools/web_parity/run.sh` types about 4,800 synthetic sentences
   (95,000 keys) into the native C ABI and the wasm module and compares every
   view (MATCH). The model is a ~56 MB download (50 MB gzipped) and the wasm
-  memory about 136 MB. The Obsidian plugin still bundles the old set
-  (no model).
+  memory about 136 MB. The Obsidian plugin embeds the same set except the
+  model, which its settings download on request (pinned SHA-256, into the
+  plugin folder; homophone fallback without it); with it the plugin also
+  matches native (`tools/web_parity/run.sh --plugin`, MATCH).
 - **Windows**: TSF port sketched ([`windows-port.md`](windows-port.md)), paused
   until a Windows machine is available.
 
