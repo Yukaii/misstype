@@ -17,7 +17,14 @@ full view after every key and every commit. `MATCH` means identical.
 ```sh
 tools/web_parity/run.sh        # needs Node, Python 3 and the LFS word model
 tools/web_parity/run.sh 300    # quick subset
+tools/web_parity/run.sh --plugin   # wasm side: the Obsidian plugin's embedded assets
 ```
+
+`--plugin` unpacks the assets embedded in the Obsidian plugin bundle
+(`packages/obsidian-misstype`, `npm run build` first) with its own
+`loadAssets`, adds the word model after checking it against the plugin's pin
+(`plugin_assets.mjs`), and decodes with those bytes instead of the copied
+resource folder.
 
 What it guards:
 

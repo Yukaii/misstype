@@ -2,13 +2,14 @@
 // editor and text field. With a hardware keyboard it reads keys as the desktop
 // IME does; on a phone it replaces the system keyboard with the on-screen
 // Zhuyin keyboard of the site editor while a note is being edited.
-import { Notice, Platform, Plugin, PluginSettingTab, Setting } from "obsidian";
+import { Notice, Platform, Plugin, PluginSettingTab, Setting, normalizePath, requestUrl } from "obsidian";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
 import { deleteCharBackward, insertNewlineAndIndent } from "@codemirror/commands";
 import MisstypeWasm from "misstype-wasm";
 import { enable } from "misstype-wasm/enable";
 import { VirtualKeyboard, fromHardwareKeyboard } from "../../../site/editor/keyboard.js";
 import { loadAssets } from "./assets.js";
+import { MODEL_FILE, downloadModel, modelPin } from "./model.js";
 
 const DEFAULTS = {
   enabled: true,
@@ -17,6 +18,7 @@ const DEFAULTS = {
   pageSize: 9,
   shiftToggle: true,
   userLearning: true,
+  modelSha256: "", // the pinned hash of the word_model.bin downloaded into the plugin folder
 };
 
 const HW_KEYBOARD_KEY = "misstype-hardware-keyboard";
@@ -25,7 +27,8 @@ const editorOf = (el) => el?.closest?.(".cm-content") ?? null;
 export default class MisstypePlugin extends Plugin {
   async onload() {
     this.settings = { ...DEFAULTS, ...(await this.loadData()) };
-    this.ime = null; // MisstypeWasm, loaded once
+    this.ime = null; // MisstypeWasm, loaded once (again after the word model changes)
+    this.modelProgress = null; // "downloading" status while a download runs
     this.ms = null; // the enable() instance while on
     this.vkDismissed = false;
     this.hardwareKeyboardSeen = this.app.loadLocalStorage(HW_KEYBOARD_KEY) === "1";
@@ -64,7 +67,7 @@ export default class MisstypePlugin extends Plugin {
   async start() {
     if (this.ms) return;
     try {
-      this.ime ??= await MisstypeWasm.fromBytes(await loadAssets());
+      this.ime ??= await MisstypeWasm.fromBytes(await loadAssets(await this.readModel()));
     } catch (error) {
       console.error("Misstype could not load", error);
       new Notice("Misstype could not load its decoder; see the developer console.");
@@ -92,6 +95,78 @@ export default class MisstypePlugin extends Plugin {
       },
     });
     this.applyKeyboard();
+  }
+
+  // ---- word model (src/model.js)
+
+  modelPath() {
+    return normalizePath(`${this.manifest.dir}/${MODEL_FILE}`);
+  }
+
+  /** "missing" | "stale" (a model this build does not pin) | "ready". */
+  async modelStatus() {
+    if (!modelPin || !(await this.app.vault.adapter.exists(this.modelPath()))) return "missing";
+    return this.settings.modelSha256 === modelPin.sha256 ? "ready" : "stale";
+  }
+
+  /** The downloaded model's bytes when they are the pinned ones, else null. */
+  async readModel() {
+    if ((await this.modelStatus()) !== "ready") return null;
+    try {
+      const bytes = new Uint8Array(await this.app.vault.adapter.readBinary(this.modelPath()));
+      return bytes.length === modelPin.size ? bytes : null;
+    } catch (error) {
+      console.warn("Misstype: word model unreadable; decoding without it", error);
+      return null;
+    }
+  }
+
+  async downloadModel(onUpdate = () => {}) {
+    if (this.modelProgress) return;
+    const notice = new Notice("Misstype: downloading the word model…", 0);
+    const show = (text) => {
+      if (text === this.modelProgress) return; // progress fires per chunk; redraw per percent
+      this.modelProgress = text;
+      notice.setMessage(`Misstype: ${text}`);
+      onUpdate();
+    };
+    try {
+      show("downloading the word model…");
+      const bytes = await downloadModel({
+        onProgress: (loaded, total) => show(`downloading the word model, ${Math.floor((100 * loaded) / total)} %`),
+        fallback: async (url) => (await requestUrl({ url })).arrayBuffer,
+      });
+      show("saving the word model…");
+      await this.app.vault.adapter.writeBinary(this.modelPath(), bytes.buffer);
+      this.settings.modelSha256 = modelPin.sha256;
+      await this.saveSettings();
+      await this.reloadEngine();
+      notice.setMessage(this.ime?.wordModelLoaded ? "Misstype: word model loaded." : "Misstype: the word model did not load; see the developer console.");
+    } catch (error) {
+      console.error("Misstype: word model download failed", error);
+      notice.setMessage(`Misstype: word model download failed (${error.message}). Decoding continues without it.`);
+    } finally {
+      this.modelProgress = null;
+      setTimeout(() => notice.hide(), 5000);
+      onUpdate();
+    }
+  }
+
+  async removeModel() {
+    const path = this.modelPath();
+    if (await this.app.vault.adapter.exists(path)) await this.app.vault.adapter.remove(path);
+    this.settings.modelSha256 = "";
+    await this.saveSettings();
+    await this.reloadEngine();
+  }
+
+  /** Rebuilds the engine from the current resources; enable() reloads dictionary and learning. */
+  async reloadEngine() {
+    const running = !!this.ms;
+    this.stop();
+    this.ime?.dispose();
+    this.ime = null;
+    if (running) await this.start();
   }
 
   stop() {
@@ -282,5 +357,39 @@ class MisstypeSettingTab extends PluginSettingTab {
       .addToggle((t) => t
         .setValue(settings.userLearning)
         .onChange(async (on) => { settings.userLearning = on; await save(); }));
+
+    this.displayModel(containerEl.createDiv());
+  }
+
+  async displayModel(el) {
+    const { plugin } = this;
+    const refresh = () => { if (el.isConnected) this.displayModel(el); };
+    const render = (this.modelRender = (this.modelRender ?? 0) + 1);
+    const status = await plugin.modelStatus();
+    if (render !== this.modelRender) return; // a newer redraw is under way
+    el.empty();
+    new Setting(el).setName("Word model").setHeading();
+    if (!modelPin) {
+      el.createEl("p", { cls: "setting-item-description", text: "This build of the plugin comes without a word model." });
+      return;
+    }
+    const mb = Math.round(modelPin.size / 1_000_000);
+    const loaded = plugin.ime?.wordModelLoaded;
+    const desc = plugin.modelProgress ?? {
+      missing: `Optional, ${mb} MB. With it Misstype decodes exactly as the desktop app (word model and reranker; more memory). `
+        + "Downloaded once from misstype.yukai.dev into this plugin's folder and checked against a pinned checksum; "
+        + "nothing you type is sent. Without it a smaller built-in model is used.",
+      stale: "The downloaded model is not the one this plugin version expects, so it is not used. Download it again.",
+      ready: loaded ? "Downloaded and in use." : "Downloaded; used once Misstype is enabled.",
+    }[status];
+    const row = new Setting(el).setName(status === "ready" ? "Downloaded" : `Download (${mb} MB)`).setDesc(desc);
+    if (status !== "ready") {
+      row.addButton((b) => b.setButtonText("Download").setCta().setDisabled(!!plugin.modelProgress)
+        .onClick(() => plugin.downloadModel(refresh)));
+    }
+    if (status !== "missing") {
+      row.addButton((b) => b.setButtonText("Remove").setWarning().setDisabled(!!plugin.modelProgress)
+        .onClick(async () => { await plugin.removeModel(); refresh(); }));
+    }
   }
 }

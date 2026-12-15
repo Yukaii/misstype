@@ -173,6 +173,8 @@ jobs:
           npm test
           npm pack --dry-run
       # Embeds the full lexicons (pinned public sources) and the wasm built above.
+      # No LFS: build.mjs pins the word model's hash from its LFS pointer, and
+      # the tests that need the model itself skip.
       - name: Build and test the Obsidian plugin
         run: |
           script/build_site_assets.sh --data
