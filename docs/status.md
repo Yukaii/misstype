@@ -332,6 +332,16 @@ Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
   targets. One substitution with all tones removed exposed a larger gap
   (558/1,462 correct). See the [pipeline review](pipeline-review.md) for
   stage timings, wasm allocation, experiments and next tests.
+- **Toned homophone diagnosis (2026-12-15, Part 13, research only)**. On
+  dev data (4,274 sentences, toned, Return, no picks), 493 commits were wrong.
+  Of the 412 that are not pronoun- or 臺台-only, the reference was at ranks
+  2–16 for 71 %, absent but reachable by picks for 23 % (pruned from the
+  16-best, not missing from the lexicon) and lost by the Session's early
+  prefix choice for 7 %. MSNM already rescores the reference in 60 % of the
+  in-list misses and loses (median 1.5 nats). Widening its window adds 2
+  sentences, and the one-word committed context nets −10. Part 14 should
+  strengthen the reranker. See the lab notebook entry and
+  `tools/probes/homophone-diag/`.
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /

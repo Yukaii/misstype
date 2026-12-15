@@ -4018,3 +4018,147 @@ same-input `Session.livePreview` memo; and (5) `neural_lm` batching up to
 
 
 
+
+## Toned homophone errors: ranking or search? (accuracy series Part 13, 2026-12-15)
+
+Diagnosis only, on `fa4a59e`. No decoder, model or default changed.
+Question: when a clean toned sentence committed with Return (no picks) is
+wrong, is the reference among the candidates but outranked (ranking), or
+missing (search / lexicon)? The sealed v6 figures quoted for this question
+(`@1/@4/@16 = 1449/1675/1774`) are `bare/clean`, i.e. toneless. This entry
+measures toned input on dev data only. v6 was not run.
+
+Setup: ReleaseFast `misstype-dev` on Apple Silicon, app resources with
+`MISSTYPE_WORD_LM=Resources/word_model.bin`, weight 0.5, offline (no LLM).
+4,274 sentences: rebuilt `v3-dev` + `v4-dev` (2,048 HPLT web clauses), typing
+corpus `dev` rows (226, synthetic chat/work, worn by tuning) and CV-legacy
+(2,000). Each case was committed through `--session-batch`, then decoded under
+four configurations: `nowm` (no word model), `nonn` (word model + trigram
+rerank, `MISSTYPE_NEURAL_WEIGHT=0`), `app`, and `wide` (MSNM window 16
+candidates / 100 nats). References absent from the `app` list were replayed
+with `--replay`. Tools: `tools/probes/homophone-diag/`.
+
+| Set | n | Commit exact | decode @1 / @4 / @16 |
+|---|---:|---:|---:|
+| v3-dev | 1,024 | 878 (85.7 %) | 881 / 956 / 981 |
+| v4-dev | 1,024 | 885 (86.4 %) | 890 / 962 / 995 |
+| corpus dev | 226 | 220 (97.3 %) | 221 / 226 / 226 |
+| cv-legacy | 2,000 | 1,798 (89.9 %) | 1,804 / 1,922 / 1,952 |
+
+Stage @1 over all 4,274 sentences: `nowm` 3,105 (72.6 %) → `nonn` 3,688
+(86.3 %, +647/−64) → `app` 3,796 (88.8 %, +134/−26 against `nonn`). `wide`
+reached 3,798 (+137/−27 against `nonn`), so a wider MSNM window adds two
+sentences. This matches the 2026-12-14 result that scoring 16 candidates
+within 8 nats does not pay.
+
+**493 wrong commits (11.5 %).** By how many characters differ: 1 char 355,
+2 chars 102, 3 chars 24, 4+ 12. By kind:
+
+| Kind | Count | Share |
+|---|---:|---:|
+| Other single-character substitutions | 275 | 55.8 % |
+| Two differing characters | 101 | 20.5 % |
+| Only orthographic variants (臺台 43, 周週…) | 49 | 9.9 % |
+| Three or more differing characters | 36 | 7.3 % |
+| Only pronouns (他她它, 你妳) | 32 | 6.5 % |
+
+Where the reference sits, all errors / excluding pronoun- and variant-only (412):
+
+| Reference | All 493 | Excl. 412 |
+|---|---:|---:|
+| Decode top right, Session commit wrong | 29 (5.9 %) | 27 (6.6 %) |
+| Rank 2–4 | 261 (52.9 %) | 205 (49.8 %) |
+| Rank 5–16 | 86 (17.4 %) | 85 (20.6 %) |
+| Rank 17+ (recovery lane) | 3 (0.6 %) | 2 (0.5 %) |
+| Absent from the list | 114 (23.1 %) | 93 (22.6 %) |
+
+Absent references are almost never missing from the lexicon. Replay reached
+113 of 114 with picks: 60 with one, 36 with two, 15 with three and 2 with
+more. Only 4 appeared in another configuration's list. So the paths are in
+the lattice but drop out of the 16-best: a pruning and N-best diversity
+problem, not missing words. One was unreachable, a rare
+literary sentence.
+
+Which stage loses an in-list reference (379):
+
+| Stage | Count | Share |
+|---|---:|---:|
+| MSNM rescored it and still preferred the wrong one | 229 | 60.4 % |
+| Outside the MSNM window (rank > 5 or > 3.2 nats); wide window does not fix | 94 | 24.8 % |
+| Session commit differs from a correct decode top | 29 | 7.7 % |
+| MSNM flipped a correct word-model pick | 20 | 5.3 % |
+| Word model flipped a correct lexicon pick, outside the window | 5 | 1.3 % |
+| Outside the window; wide window fixes | 2 | 0.5 % |
+
+Top − reference margins over in-list errors (nats, p25 / median / p75):
+`nowm` 0.32 / 1.40 / 2.44, `nonn` 0.75 / 1.64 / 3.01, `app` 0.72 / 2.15 /
+3.98. For the 229 cases inside the window, the median margin after MSNM is
+1.51 nats, and 73 are within 1 nat. Of the 94 outside the window, the
+median `nonn` margin is 4.2 nats. The reranker sees most fixable cases but
+does not score them well enough. Its window is not the bottleneck.
+
+The Session keeps an early prefix choice that a full-sentence decode would
+revise: 67 commits differ from the decode top, 14 with the commit right, 29
+with the decode right (步行約略十分鐘 → 不行…, 在進行 → 再進行, 患上 → 換上)
+and 24 with both wrong.
+
+Register. These are wrong commits over cases, with host classes assigned
+by regex (`diag.py`, heuristic):
+
+| Register | Wrong / n | Exact | In-list / absent |
+|---|---:|---:|---:|
+| blog/other | 175 / 1,209 | 85.5 % | 136 / 39 |
+| gov/edu/org | 47 / 335 | 86.0 % | 36 / 11 |
+| commerce/listing | 43 / 311 | 86.2 % | 30 / 13 |
+| news/magazine | 20 / 193 | 89.6 % | 17 / 3 |
+| read speech (CV-legacy) | 202 / 2,000 | 89.9 % | 154 / 48 |
+| chat (synthetic corpus dev) | 6 / 226 | 97.3 % | 6 / 0 |
+
+Web text is clearly weaker than the synthetic chat set. That set has been
+tuned against, so the gap overstates the register effect. Within web text,
+news is not the weak part here: blogs and other pages are.
+
+Most common single-character confusions (reference → commit), from corpus
+text: 臺→台 43, 她→他 21, 妳→你 7, 它→他 7, 再→在 7, 做→作 6, 事→是 5,
+周→週 5, 作→做 5, 須→需 5. 37 of the 49 variant-only errors are in
+CV-legacy, where the source writes 臺.
+
+Context (`context.py`). For 2,030 of the 2,048 web sentences, the clause
+before them in the source document was recovered from shards 01651 / 01660
+(read-only). Each sentence was then typed in one Session as previous clause
+⏎ sentence ⏎. Today's committed context reads the last committed word. Against
+the sentence typed alone (1,747 exact), it fixed 12 and broke 22. The same
+trace with `MISSTYPE_NO_COMMITTED_CONTEXT` matched the alone result, so the
+context itself caused these changes. It fixed 0 of 11 pronoun-only errors.
+A one-word left context is therefore not a lever for these errors. Richer
+host text-before-caret would need a new mechanism this probe cannot measure.
+
+Latency of the measurement runs (8 jobs): `app` full-sentence decode p50
+0.62 ms, p95 2.71 ms; Session per-key p50 0.19 ms, p95 0.97 ms. Wall time
+was 4.9 s for 4,274 sessions, 0.7 / 0.5 / 0.3 / 2.1 s for the `app` / `nonn`
+/ `nowm` / `wide` decodes, and 2.5 s for 114 replays. `diag.py` took 11.6 s
+in total and `context.py` 17 s, including the first shard scan.
+
+**Recommendation for Part 14: ranking, i.e. a stronger MSNM scorer and its
+training.** The gains below are rough guesses on this dev mix, not
+measurements:
+
+- Reranker scale-up / training on the existing window: the ceiling is the
+  292 non-pronoun, non-variant references at ranks 2–16, 6.8 pp of toned
+  exact. The current MSNM nets +108 (+2.5 pp) over the word model, and 229
+  misses are already inside its window. A model that recovers 15–30 % of
+  the ceiling gives about +1 to +2 pp. Keep the window at 5 / 3.2: widening
+  it is worth +2 sentences.
+- Search / N-best diversity: 93 references (2.2 pp) are in the lattice but
+  not in the 16-best. Making them reachable only helps if the reranker
+  then picks them. Expect about +0.3 to +0.8 pp, best attempted after the
+  reranker.
+- Host text-before-caret context: the one-word version is net −10 on 2,030
+  sentences and fixes no pronouns. The pronoun-only ceiling is 32 cases
+  (0.75 pp). Expect ≤ +0.5 pp, unproven; last.
+- Lexicon coverage: 1 unreachable case, so nothing to gain here.
+- Cheap side items, outside Part 14's main track: the Session commit
+  differs from a correct full decode in 29 cases against 14 the other way
+  (about +0.35 pp net if the commit followed the final decode). 臺/台 (49,
+  1.1 pp) is an orthography convention, so it is a setting or data choice,
+  not a homophone model problem.
