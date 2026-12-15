@@ -6,6 +6,7 @@
 //! keystrokes during live typing only evaluate new suffix characters.
 
 const std = @import("std");
+const fmath = @import("fmath.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
@@ -263,10 +264,11 @@ pub const Evaluator = struct {
         };
         for (0..max_seq) |p| {
             for (0..half) |i| {
-                const freq = 1.0 / std.math.pow(f64, 10000.0, @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(table.head_dim)));
+                const freq = 1.0 / fmath.powPositive(10000.0, @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(table.head_dim)));
                 const angle = @as(f64, @floatFromInt(p)) * freq;
-                self.rope_cos[p * half + i] = @floatCast(@cos(angle));
-                self.rope_sin[p * half + i] = @floatCast(@sin(angle));
+                const sc = fmath.sinCos(angle);
+                self.rope_cos[p * half + i] = @floatCast(sc.cos);
+                self.rope_sin[p * half + i] = @floatCast(sc.sin);
             }
         }
         return self;
@@ -539,7 +541,7 @@ pub const Evaluator = struct {
                 }
                 var sum_exp: f32 = 0;
                 for (0..seq_n) |t| {
-                    const e = @exp(scores[t] - max_s);
+                    const e = fmath.exp(scores[t] - max_s);
                     scores[t] = e;
                     sum_exp += e;
                 }
@@ -847,7 +849,7 @@ pub const Evaluator = struct {
                     }
                     var sum_exp: f32 = 0;
                     for (0..seq_n) |t| {
-                        const e = @exp(scores[t] - max_s);
+                        const e = fmath.exp(scores[t] - max_s);
                         scores[t] = e;
                         sum_exp += e;
                     }
@@ -1204,11 +1206,12 @@ fn logSumExp(xs: []const f32) f32 {
     var sv: VF4 = @splat(0);
     i = 0;
     while (i + 4 <= xs.len) : (i += 4) {
-        sv += @exp(@as(VF4, xs[i..][0..4].*) - m_splat);
+        const d: [4]f32 = @as(VF4, xs[i..][0..4].*) - m_splat;
+        sv += VF4{ fmath.exp(d[0]), fmath.exp(d[1]), fmath.exp(d[2]), fmath.exp(d[3]) };
     }
     var sum = @reduce(.Add, sv);
-    while (i < xs.len) : (i += 1) sum += @exp(xs[i] - m);
-    return m + @log(sum);
+    while (i < xs.len) : (i += 1) sum += fmath.exp(xs[i] - m);
+    return m + fmath.log(sum);
 }
 
 inline fn f32AtBytes(b: []const u8, idx: usize) f32 {
@@ -1565,7 +1568,7 @@ test "MSNM v1 parse, normalize adaptive softmax, and prefix-cache parity" {
     // Adaptive softmax probabilities must sum to 1.0 over the entire vocabulary.
     const root = eval.stepNode(table, null, bos_id, false);
     var p_sum: f64 = 0;
-    for (0..vocab) |tok| p_sum += @exp(@as(f64, eval.scoreNext(table, root, @intCast(tok))));
+    for (0..vocab) |tok| p_sum += fmath.exp(@as(f64, eval.scoreNext(table, root, @intCast(tok))));
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), p_sum, 1e-4);
 
     // matvecI8 must match exact scalar i32 accumulation across all extreme [-127, 127] values.

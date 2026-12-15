@@ -6,6 +6,7 @@
 //! then (n + 1) u32 row offsets by history ID, then one u32 per pair,
 //! `target << 15 | q`, sorted within each row; direct mass is exp(-q / 1024).
 const std = @import("std");
+const fmath = @import("fmath.zig");
 const full = @import("word_lm.zig");
 
 /// Packed pair layouts: v2 has 17-bit targets and 15-bit q in 1/1024-nat
@@ -26,7 +27,7 @@ pub const Table = struct {
     offsets: []const u8 = &.{},
 
     fn directPacked(self: Table, q: u32) f64 {
-        return @exp(-@as(f64, @floatFromInt(q)) * packing(self.version).step);
+        return fmath.exp(-@as(f64, @floatFromInt(q)) * packing(self.version).step);
     }
     fn rowStart(self: Table, id: usize) usize {
         return u32at(self.offsets, id * 4);

@@ -1,5 +1,6 @@
 //! Developer model formats share the same conditional scoring contract.
 const std = @import("std");
+const fmath = @import("fmath.zig");
 const full = @import("word_lm.zig");
 const sparse = @import("sparse_lm.zig");
 const trigram = @import("trigram_lm.zig");
@@ -103,7 +104,7 @@ pub const Table = union(enum) {
 /// re-decodes the composition several times over (each split, the recovery
 /// lane, the previous key's text again), scoring mostly the same pairs; a
 /// row search in a 22 MB table is a few cache misses each. A hit returns
-/// the very value `@log(conditional(h, w))` computed, so decoding is
+/// the very value `fmath.log(conditional(h, w))` computed, so decoding is
 /// unchanged. Not thread-safe, like the engine (docs/cross-platform.md).
 pub const LogCache = struct {
     const Entry = struct {
@@ -120,7 +121,7 @@ pub const LogCache = struct {
         const slot: usize = @intCast((key *% 0x9E3779B97F4A7C15) >> (64 - @ctz(@as(u64, slots))));
         const e = &cache.entries[slot];
         if (e.key == key) return e.value;
-        const value = @log(table.conditional(h, w));
+        const value = fmath.log(table.conditional(h, w));
         e.* = .{ .key = key, .value = value };
         return value;
     }
@@ -154,7 +155,7 @@ test "the log cache returns what it would compute" {
     const table = try Table.parse(&sparse.fixture);
     var cache: LogCache = .{};
     for (0..3) |_| for (0..5) |h| for (0..5) |w| {
-        const want = @log(table.conditional(@intCast(h), @intCast(w)));
+        const want = fmath.log(table.conditional(@intCast(h), @intCast(w)));
         try std.testing.expectEqual(want, cache.logConditional(table, @intCast(h), @intCast(w)));
     };
 }
