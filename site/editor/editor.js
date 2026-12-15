@@ -6,7 +6,7 @@ import { history, redo, undo } from "prosemirror-history";
 import { keymap } from "prosemirror-keymap";
 import { dropCursor } from "prosemirror-dropcursor";
 import "prosemirror-view/style/prosemirror.css";
-import MisstypeWasm from "../../packages/misstype-wasm/src/index.js";
+import MisstypeWasm, { nativeAssets } from "../../packages/misstype-wasm/src/index.js";
 import "../playground.css";
 import "./editor.css";
 import { actions, editingKeys, horizontalKeys } from "./actions.js";
@@ -497,12 +497,12 @@ async function loadIme() {
   const assets = new URL("../", document.baseURI);
   const at = (name) => new URL(name, assets).href;
   try {
+    // The app's resources and model, so the editor decodes as the app does.
     ime = await MisstypeWasm.load({
-      wasmUrl: at("misstype.wasm"),
-      lexiconUrl: at("lexicon.tsv"),
-      tonelessUrl: at("toneless.tsv"),
-      englishUrl: at("english.tsv"),
-      homophoneUrl: at("homophone.bin"),
+      ...nativeAssets(at),
+      onProgress: (loaded, total) => {
+        if (total) $("#status").textContent = `下載語言模型 ${Math.round(loaded / 1048576)}／${Math.round(total / 1048576)} MB`;
+      },
     });
     dictionary.restore(ime);
     learning.restore(ime);

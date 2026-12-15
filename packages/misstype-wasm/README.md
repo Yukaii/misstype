@@ -75,19 +75,26 @@ so touching it does not commit the composition.
 
 ## Low-level API
 
-Build or download `misstype.wasm`, `lexicon.tsv`, and optionally
-`toneless.tsv`/`english.tsv`/`homophone.bin`, then load them by URL:
+Build or download `misstype.wasm` and the resources the desktop IMEs load
+(`script/build_site_assets.sh` writes them all to `site/public/`), then load
+them by URL. `nativeAssets(at)` names the whole set under one base; with it
+the engine decodes exactly as the native one (`tools/web_parity`):
 
 ```js
-import MisstypeWasm from "misstype-wasm";
+import MisstypeWasm, { nativeAssets } from "misstype-wasm";
 
 const ime = await MisstypeWasm.load({
-  wasmUrl: "/assets/misstype.wasm",
-  lexiconUrl: "/assets/lexicon.tsv",
-  tonelessUrl: "/assets/toneless.tsv",
-  englishUrl: "/assets/english.tsv",
-  homophoneUrl: "/assets/homophone.bin", // optional
+  ...nativeAssets((name) => `/assets/${name}`),
+  onProgress: (loaded, total) => console.log(`model ${loaded}/${total}`),
 });
+```
+
+Every file but `misstype.wasm` and `lexicon.tsv` is optional and behaves as
+in the native engine when absent: `word_model.bin` (word model plus neural
+reranker, ~56 MB) replaces `homophone.bin`, which is only fetched without it;
+`place_names.tsv` is used only with the model. The model is written once
+into module memory and adopted there (`misstype_engine_new_from_resources`),
+so wasm memory stays near 136 MB instead of growing past 250 MB.
 
 ime.key("KeyS", "s");
 ime.key("KeyU", "u");
@@ -155,13 +162,8 @@ pass-through. Assets must be hosted by your application; the tarball contains
 only the wrapper, package metadata, usage documentation, and MIT license.
 
 
-Experimental sparse conditional models can be explicitly loaded with
-`wordModelUrl` and `wordModelWeight` (default 0.5), or
-`ime.loadWordModel(bytes, weight)`. Only MSLM files up to 8 MiB are accepted,
-once per initialization. A successful positive-weight URL load skips the
-homophone download; failure falls back to `homophoneUrl`. This is a measurement
-API, not a recommended default: the tested sparse tables failed quality guards.
-See [tradeoff measurements](../../docs/lightweight-models.md).
+`ime.loadWordModel(bytes, weight)` is the older opt-in path: it copies the
+model into the engine and is kept for measurements; prefer `wordModelUrl`.
 
 Omit `englishUrl` to avoid constructing the English dictionary index in the
 low-level API. The site loader also accepts `englishUrl: null` to disable that

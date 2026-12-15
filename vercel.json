@@ -5,7 +5,7 @@
   "outputDirectory": "site/dist",
   "headers": [
     {
-      "source": "/(embed.js|misstype.wasm|lexicon.tsv|toneless.tsv|english.tsv|homophone.bin)",
+      "source": "/(embed.js|misstype.wasm|lexicon.tsv|local_phrases.tsv|place_names.tsv|toneless.tsv|english.tsv|homophone.bin|word_model.bin)",
       "headers": [{ "key": "Access-Control-Allow-Origin", "value": "*" }]
     }
   ]

@@ -158,3 +158,25 @@ test("fromBytes loads in-memory assets like load does", async () => {
   assert.equal(ime.state().preedit, "你好");
   await assert.rejects(MisstypeWasm.fromBytes({ wasm }), TypeError);
 });
+
+test("native resource set: model adopted, place names only with a model, homophone only without", async () => {
+  // A toy MSLM model that prefers 妳 after nothing (as in the sparse test above).
+  const fixture = new Uint8Array([77,83,76,77,1,0,0,0,5,0,0,0,1,0,0,0,20,0,0,0,0,0,0,0,0,0,0,0,0,0,232,63,211,237,100,102,27,62,30,26,85,85,213,62,0,0,128,63,94,83,145,103,27,232,98,30,171,170,170,61,0,0,128,63,18,76,227,47,24,138,212,111,0,0,0,0,51,51,51,62,153,234,39,212,26,1,212,123,171,170,234,62,0,0,128,63,225,185,111,214,77,224,1,230,171,170,42,61,0,0,128,63,2,0,0,0,0,0,0,0,51,51,83,63]);
+  const toyLex = "ㄋㄧˇ\t你\t-5\nㄋㄧˇ\t妳\t-6\n";
+  // A place name that outranks both, so it shows whether places were loaded.
+  const places = "ㄋㄧˇ\t旎\t-1\n";
+  const type = (ime) => { ime.reset(); for (const key of "su3") ime.key(/[0-9]/.test(key) ? `Digit${key}` : `Key${key.toUpperCase()}`, key); return ime.state().preedit; };
+
+  const withModel = await MisstypeWasm.fromBytes({ wasm, lexicon: toyLex, places, wordModel: fixture });
+  assert.equal(withModel.wordModelLoaded, true);
+  assert.equal(type(withModel), "旎", "place names load with a usable model");
+  fixture.fill(0); // the engine adopted its own copy in module memory
+  assert.equal(type(withModel), "旎");
+
+  const refused = await MisstypeWasm.fromBytes({ wasm, lexicon: toyLex, places, wordModel: new TextEncoder().encode("MSLMbroken") });
+  assert.equal(refused.wordModelLoaded, false);
+  assert.equal(type(refused), "你", "a refused model also drops the place names, as natively");
+
+  const noModel = await MisstypeWasm.fromBytes({ wasm, lexicon: toyLex, supplement: "ㄋㄧˇ\t妳\t-1\n" });
+  assert.equal(type(noModel), "妳", "local_phrases.tsv is a separate source");
+});

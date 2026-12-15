@@ -10,10 +10,13 @@ Zhuyin itself.
 ```
 
 `npm run build` in `site/` emits `dist/embed.js` (one ES module with the wasm shim
-bundled, from `packages/misstype-wasm/src/embed.js`) beside `misstype.wasm`,
-`lexicon.tsv`, `toneless.tsv`, `english.tsv` and `homophone.bin`; the script finds those by its own
-URL. Pages serves them with `Access-Control-Allow-Origin: *`, so another site can
-load the published copy, or host the five files itself. Options and the `enable()`
+bundled, from `packages/misstype-wasm/src/embed.js`) beside `misstype.wasm` and
+the app's resources (`lexicon.tsv`, `local_phrases.tsv`, `place_names.tsv`,
+`toneless.tsv`, `english.tsv`, `word_model.bin`, `homophone.bin`); the script
+finds those by its own URL and decodes exactly as the desktop IMEs. The word
+model is about 56 MB; `onProgress` reports its download. Pages serves them with
+`Access-Control-Allow-Origin: *`, so another site can load the published copy,
+or host the files itself. Options and the `enable()`
 API are in the package README.
 
 ## How it works (`src/enable.js`)
