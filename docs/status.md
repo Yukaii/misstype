@@ -350,6 +350,17 @@ Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
   broke. No model change. A larger reranker fits the size and latency
   budget (62.9 MB, p95 1.47 ms) but does not pick better from web-text
   labels alone. See the lab notebook entry and `tools/probes/reranker-14/`.
+- **Return re-decides settled words (2026-12-15, Part 15, core change)**.
+  The Session's wrong commits where the full decode was right came from
+  settled pins only. A commit with no pick now re-decodes the run being typed
+  with its settled pins released, and takes that reading when it wins by
+  ≥ 1 nat (`Lexicon.commit_revise_margin`); the preview still never revises
+  settled text while typing. Toned dev, Return, no picks: 3,781 → 3,793 of
+  4,274 (+14 / −2; held-out dev-B +1 / −0). Slip and toneless variants:
+  +390 / −42 of 36,864. Return costs one decode (p95 0.59 ms), other keys
+  unchanged. Trade-off: a revised commit is text the typist did not see
+  (typing_eval without the word model: 1 case right → wrong). See the lab
+  notebook entry and `tools/probes/session-commit-15/`.
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /

@@ -1434,7 +1434,7 @@ pub const Session = struct {
                 self.complete_texts = mixed.complete_texts;
             }
         };
-        if (self.composition.caret != null) {
+        if (self.composition.caret != null or !dec.settle_enabled) {
             self.settled_pins.clear();
         } else if (self.candidates.len > 0 and !self.isComplete(self.candidates[0].text)) {
             const settled = try UserLexicon.settled(self.gpa, self.candidates[0], settle_distance, settle_distance + dec.settle_single_extra, try self.settleEligible(a, self.candidates[0]));
@@ -1723,11 +1723,72 @@ pub const Session = struct {
         return false;
     }
 
+    /// The reading a commit takes instead of the shown one, or null to
+    /// commit what is shown. Settled pins hold earlier words of the run
+    /// being typed so the list only varies near the cursor; later keys may
+    /// make the whole run read differently (步行 → 不行 once 約略十分鐘
+    /// follows). At commit the run is re-decoded with those automatic pins
+    /// released, and the new reading wins when it beats the shown text by
+    /// `Lexicon.commit_revise_margin` nats (shown text outside the new list:
+    /// never). Never after any pick, pin, open list or syllable cursor; pins
+    /// of earlier runs (closed by punctuation, a space or Latin) stay; text
+    /// with a raw tail or an English reading commits as shown.
+    fn revisedCommit(self: *Session) !?Candidate {
+        const dec = self.decoder();
+        const margin = dec.commit_revise_margin;
+        if (std.math.isInf(margin) or self.settled_pins.isEmpty()) return null;
+        if (self.explicit_pick or !self.session_pins.isEmpty() or self.selecting or self.cursor != null or
+            self.segment_texts != null or self.composition.caret != null or self.symbol_menu != null or
+            self.raw_tail.len != 0 or !self.hasSelected() or self.selected != 0 or self.showingComplete()) return null;
+        const shown = self.candidates[self.selected];
+        if (shown.runs.len == 0 or shown.english_spans.len != 0) return null;
+        const last_run = shown.runs.len - 1;
+        const a = self.arena();
+        // Keep the settled pins of earlier runs only.
+        var pins = UserLexicon.init(self.gpa);
+        defer pins.deinit();
+        var released = false;
+        {
+            var it = self.settled_pins.entries.iterator();
+            while (it.next()) |e| {
+                const run = std.fmt.parseInt(usize, firstRunPart(e.key_ptr.*), 10) catch continue;
+                if (run >= last_run) {
+                    released = true;
+                    continue;
+                }
+                try copyTexts(&pins, e.key_ptr.*, e.value_ptr);
+            }
+        }
+        if (!released) return null;
+        const settings = self.settings;
+        const pending = (try self.composition.parsed(a)).pending;
+        const cut = try dec.livePendingCut(a, pending, settings.fuzzyRepair(), settings.tone_tolerance);
+        if (cut != pending.len) return null;
+        const user_lex = self.engine.activeUserLexicon(settings);
+        const revised = try dec.decodeSegments(a, try self.composition.segments(a), pending, .{
+            .fuzzy = settings.fuzzyRepair(),
+            .tone_tolerance = settings.tone_tolerance,
+            .user_lexicon = user_lex,
+            .locked = if (pins.isEmpty()) null else &pins,
+            .before = self.beforeContext(),
+        });
+        if (revised.len == 0) return null;
+        const top = revised[0];
+        if (unicode.equal(top.text, shown.text) or top.english_spans.len != 0 or top.utf16_len != shown.utf16_len) return null;
+        // Shown text outside the new list is a beam artifact, not evidence
+        // against it (the pins only steered the search): keep it.
+        for (revised[1..]) |c| if (unicode.equal(c.text, shown.text)) {
+            return if (top.score - c.score >= margin) top else null;
+        };
+        return null;
+    }
+
     fn commitText(self: *Session, raw: bool) !?[]const u8 {
         if (self.composition.isEmpty()) return null;
         const r = self.result_arena.allocator();
         const learnable = !raw and self.raw_tail.len == 0 and self.hasSelected() and !self.showingComplete();
-        var text: []const u8 = if (raw) try self.composition.rawPhonetic(r) else try r.dupe(u8, try self.previewText(r));
+        const revised = if (raw) null else try self.revisedCommit();
+        var text: []const u8 = if (raw) try self.composition.rawPhonetic(r) else if (revised) |c| try r.dupe(u8, c.text) else try r.dupe(u8, try self.previewText(r));
         if (text.len == 0) {
             const a = self.arena();
             const parsed = try self.composition.parsed(a);
@@ -1747,11 +1808,12 @@ pub const Session = struct {
             const words = try user_lexicon.learnedWords(self.arena(), self.candidates[self.selected], &self.learn_pins, if (self.selected == 0) null else self.candidates[0]);
             try self.engine.learn(words);
         }
+        const committed: ?Candidate = if (revised) |c| c else if (!raw and self.hasSelected()) self.candidates[self.selected] else null;
         if (self.settings.user_learning and self.settings.channel_learning and learnable) {
-            var evidence = try self.channelEvidence(self.candidates[self.selected], if (corrected) self.unpicked_top else null, corrected);
+            var evidence = try self.channelEvidence(committed.?, if (corrected) self.unpicked_top else null, corrected);
             try self.engine.observeChannel(&evidence);
         }
-        self.noteCommitted(text, if (!raw and self.hasSelected()) self.candidates[self.selected] else null);
+        self.noteCommitted(text, committed);
         self.clear(false);
         return text;
     }

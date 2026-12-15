@@ -1286,6 +1286,56 @@ test "only the clean head of a run settles" {
     try t.expect(!s.session.settled_pins.isEmpty());
 }
 
+/// 步行到那裡去 only reads as one phrase at its last syllable, by which time
+/// 不行 (three syllables back) has settled.
+const revise_rows = h.tsv(
+    \\ㄅㄨˋ|不|-2
+    \\ㄅㄨˋ|步|-5
+    \\ㄒㄧㄥˊ|行|-4
+    \\ㄅㄨˋ-ㄒㄧㄥˊ|不行|-3
+    \\ㄅㄨˋ-ㄒㄧㄥˊ|步行|-4.5
+    \\ㄉㄠˋ|到|-3
+    \\ㄋㄚˋ|那|-3
+    \\ㄌㄧˇ|裡|-3
+    \\ㄑㄩˋ|去|-3
+    \\ㄅㄨˋ-ㄒㄧㄥˊ-ㄉㄠˋ-ㄋㄚˋ-ㄌㄧˇ-ㄑㄩˋ|步行到那裡去|-9
+    \\
+);
+const revise_keys = "1j4vu/62l4s84xu3fm4";
+
+test "a commit re-decides the settled words of the run being typed" {
+    const s = try Harness.init(revise_rows);
+    defer s.deinit();
+    try s.typed(revise_keys);
+    // The preview stays settled while typing ...
+    try s.expectPreedit("不行到那裡去");
+    try t.expect(!s.session.settled_pins.isEmpty());
+    // ... and the commit takes the whole-run reading.
+    try expectRes(.{ .consumed = true, .commit = "步行到那裡去" }, try s.enter());
+    // Off: the commit is the preview, as before.
+    s.engine.decoder.commit_revise_margin = std.math.inf(f64);
+    try s.typed(revise_keys);
+    try expectRes(.{ .consumed = true, .commit = "不行到那裡去" }, try s.enter());
+}
+
+test "a commit after a pick keeps what was picked" {
+    const s = try Harness.init(revise_rows);
+    defer s.deinit();
+    try s.typed(revise_keys);
+    try s.expectPreedit("不行到那裡去");
+    // Picking the shown row is still a choice: nothing is revised.
+    try s.session.pick(0);
+    try expectRes(.{ .consumed = true, .commit = "不行到那裡去" }, try s.enter());
+}
+
+test "a commit revises only past the margin" {
+    const s = try Harness.init(revise_rows);
+    defer s.deinit();
+    s.engine.decoder.commit_revise_margin = 1e6;
+    try s.typed(revise_keys);
+    try expectRes(.{ .consumed = true, .commit = "不行到那裡去" }, try s.enter());
+}
+
 test "a selection key in the word cursor decodes without the walk's caret" {
     const s = try Harness.init(h.tsv(
         \\ㄋㄧˇ|你|-5

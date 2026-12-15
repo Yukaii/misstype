@@ -115,6 +115,9 @@ const Cli = struct {
         if (std.c.getenv("MISSTYPE_SETTLE_SINGLE_EXTRA")) |n|
             lexicon.settle_single_extra = try std.fmt.parseInt(usize, std.mem.span(n), 10);
         if (std.c.getenv("MISSTYPE_SETTLE_REPAIRED") != null) lexicon.settle_requires_clean = false;
+        if (std.c.getenv("MISSTYPE_NO_SETTLE") != null) lexicon.settle_enabled = false;
+        if (std.c.getenv("MISSTYPE_COMMIT_REVISE_MARGIN")) |m|
+            lexicon.commit_revise_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
         if (std.c.getenv("MISSTYPE_NO_COMMITTED_CONTEXT") != null) lexicon.committed_context = false;
         if (std.c.getenv("MISSTYPE_COMMITTED_PLAIN") != null) lexicon.committed_boundary = false;
         if (std.c.getenv("MISSTYPE_LEARN_ACROSS_SPLITS") != null) lexicon.learning_keeps_syllables = false;

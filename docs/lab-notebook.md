@@ -4247,3 +4247,131 @@ web text moves about as many right calls as wrong ones. Not tried here: a
 teacher signal (Part 4's offline teacher is no longer on disk), document
 context beyond the clause, and the Session commit side item (+0.35 pp ceiling,
 out of scope).
+
+## Return re-decides settled words (accuracy series Part 15, 2026-12-15)
+
+Core change on `91ba759`: `Session.revisedCommit`, `Lexicon.commit_revise_margin`
+(default 1.0 nat). No model, lexicon or C ABI change. Question (Part 13 side
+item): why does Return with no pick commit text that a full decode of the same
+keys would not choose (步行約略十分鐘 → 不行…, 再進行 → 在進行), and which rule
+fixes those cases without losing the ones where the Session was right?
+
+Setup as Part 13: ReleaseFast `misstype-dev`, app resources, word model at
+weight 0.5, offline, no LLM, the same 4,274 toned dev sentences (rebuilt
+`v3-dev` / `v4-dev`, typing corpus `dev`, CV-legacy) committed with Return.
+dev-A (3,208) / dev-B (1,066) is a SHA-1 sentence split, a different hash from
+Part 14's split. Tools: `tools/probes/session-commit-15/`.
+
+**Mechanism: settled pins, and nothing else.** `Session.refresh` turns the top's
+words 3+ syllables back (one-character words 4+) into 1000-nat character pins
+(2026-10-14, so the list only varies near the cursor). An early word chosen
+before the deciding context arrives stays locked. With the new dev switch
+`MISSTYPE_NO_SETTLE`, the commit equals the decode top in all 3,208 dev-A cases
+(baseline: 52 differ). `MISSTYPE_SETTLE_REPAIRED` (settling repaired words too)
+leaves 50 differing (net −1). `docs/development.md` had already named the case on
+2026-10-14 ("allow strong later evidence to override automatic pins, explicit
+picks unchanged"), and this entry implements it.
+
+Options considered. (1) Never settle: same commits as the decode (+23 / −12 on
+dev-A), but the list and preview would vary over the whole sentence again,
+the thing settling exists to stop. (2) Soft settling (a finite pin bonus) would
+revise the preview while typing: the preview jumps on far-back text, and the
+search over settled text widens on every key. (3) **Re-decide at commit**: the
+preview stays settled while typing, and the commit is the "decode later" step.
+It costs one decode at Return. Chosen.
+
+Rule. At a commit with no pick, session pin, open list, syllable cursor, symbol
+menu or caret, no raw tail and no English reading, re-decode the composition
+with the settled pins of the run being typed released. Pins of earlier runs,
+closed by punctuation, a space or Latin, stay. Commit the new top when it beats
+the shown text by ≥ θ nats in that list. When the shown text is not in the new
+list, keep it: on dev-A both such cases were right commits whose decode
+differed only in the last 2–3 characters, which never settle (the pins had
+only steered the beam). Selection objective, fixed before the sweep: dev-A
+fixes − 2 × breaks, because a revised commit is text the typist never saw.
+
+| θ (nats) | dev-A exact | fix / break | objective |
+|---:|---:|---:|---:|
+| off | 2,838 | — | — |
+| 0 | 2,851 | +23 / −10 | 3 |
+| 0.5 | 2,847 | +17 / −8 | 1 |
+| **1** | **2,849** | **+13 / −2** | **9** |
+| 1.5 | 2,847 | +10 / −1 | 8 |
+| 2 | 2,846 | +9 / −1 | 7 |
+| 3 | 2,843 | +6 / −1 | 4 |
+
+Margins overlap: Session-right cases sit at 0.3–1.1 nats (one at 3.6), and
+decode-right cases spread from 0.03 to 9 nats. No structural feature (position,
+word length) separated them better on dev-A. θ = 1 was frozen and dev-B was
+printed once: 943 → 944 (+1 / −0).
+
+Part 13 dev set, before → after (all 4,274):
+
+| | Before | After |
+|---|---:|---:|
+| Exact commits | 3,781 (88.47 %) | 3,793 (88.75 %) |
+| Wrong commits | 493 | 481 |
+| Decode right, commit wrong | 29 | 15 |
+| Commit right, decode wrong | 14 | 12 |
+| Both wrong, different | 24 | 12 |
+| Fixes / breaks | | +14 / −2 |
+
+That is +0.28 pp of the ~+0.35 pp ceiling Part 13 estimated, with 2 breaks
+instead of the 14 that always committing the decode would cost.
+
+Toneless, partial tones and slips (`variants.py`, the Part 14 slip generator,
+seed 140014, on the 2,048 v3-dev / v4-dev clauses, Return with no picks,
+off → on): +390 / −42 over 36,864 commits (18,830 → 19,178). Every row nets
+positive: bare clean +34/−4, bare neighbor +47/−3, bare wrong tone +44/−9,
+partial clean +26/−7, toned neighbor +74/−4, toned delete +30/−0, weakest
+partial insert +2/−1. Settling holds more early mistakes when input is noisier,
+so the gain is larger there. These clauses include dev-B sentences and were not
+used to choose θ. The panel typist (bare clean + neighbor, 4,096 sessions):
+unreachable 725 → 712, picks 1,433 → 1,433.
+
+Sealed splits, reference only (θ already frozen; nothing chosen on them; toned,
+app configuration): v1 test 851 → 856, v2 867 → 871, v3 875 → 880, v4 847 → 846
+(+2/−3), v5 1,685 → 1,697, v6 1,690 → 1,696; all 8,192: 6,815 → 6,846
+(+41 / −10, +0.38 pp). No shard 01690, no v7.
+
+`typing_eval` (ReleaseFast, 12,600 cases). Its `exact` counts the preview
+before any pick, so this change can only move `reached` / picks. Committed
+baseline configuration (no word model): FEWER 0, MORE 1. The one case is
+`partial-tones|0|老師說明天要考試`: the preview was right, and the lexicon-only
+decode prefers 老實說 by 2.5 nats, so it now commits 老實說… and is unreachable
+(the typist saw the right text). Five sloppy/toneless cases that were already
+unreachable end on a different wrong text. Baseline updated, because the change
+is intended. App configuration (word model 0.5, against a θ = ∞ run): FEWER 1
+(`sloppy|1|晚餐想吃什麼`, unreachable → 0 picks), MORE 0, and dev/holdout
+group rows unchanged.
+
+Synthetic examples (app resources; `tests/fixtures/commit-revises-settled.json`):
+他再三強調安全第一 (preview 他在三… at every key, now commits 他再三…), 及時回覆客戶的問題
+(was 即時回復…). One synthetic break: 攻勢再猛也不怕 now commits 攻勢在猛…
+(the full decode's choice). This is the cost the margin accepts. Neither example
+moves without the word model.
+
+Latency (`latency.py`, 3 interleaved rounds off/on, 4 jobs, machine load about
+10): per key excluding Return p50 / p95 / p99 0.145 / 0.457 / 0.840 → 0.148 /
+0.465 / 0.840 ms (noise). Return 0.001 → 0.181 / 0.588 / 1.005 ms: the extra
+decode, about one ordinary key. All keys p50 0.137 → 0.150, p95 0.452 → 0.469.
+Full-sentence decode in the same session: p50 0.355, p95 1.19, p99 1.61 ms.
+
+Gates. `zig build test` (three new session tests on a synthetic lexicon:
+revision, no revision after a pick, no revision under the margin); the golden
+replay transcripts 100/1, 100/487, 400/1 and 400/487, `decode.tsv` and
+`parity.tsv.gz` are byte-identical, so nothing was regenerated (the goldens run
+without the word model, and no scripted session commits a released pin that
+loses by ≥ 1 nat). `tools/web_parity/run.sh`: MATCH, 4,806 cases and 94,890
+views identical, word model on both sides. `script/check.sh --deep`: all steps
+ok except the pre-existing `doc paths` failure (`site/dist`, and
+`tools/web_parity/README.md`, untouched). Linux in Docker
+(`script/linux/test_all.sh`): core tests, C ABI smoke, fcitx5 (all 19
+scenarios) and IBus (C1–C15, LR1–LR5) pass.
+
+User-visible contract change. Return still commits the preview, except that
+with no pick it may correct settled words of the run being typed. The typist
+does not see that text before it lands. `docs/usage*.md` and
+`docs/architecture.md` say so. `MISSTYPE_COMMIT_REVISE_MARGIN=inf` (dev) or
+`commit_revise_margin = inf` restores the old commit exactly. There is no user
+setting.
