@@ -183,6 +183,7 @@ def process_shard_worker(task):
         max_k,
         close_win_keep,
         easy_keep,
+        opts,
     ) = task
 
     rng = random.Random(seed)
@@ -201,6 +202,8 @@ def process_shard_worker(task):
     # lower in-gate rate, giving ~2.5-3.0:1 toneless:toned in the final mined set)
     w_toned = 0.20 if is_val else 0.25
     w_part = 0.25
+    if opts.get("mode_weights"):
+        w_toned, w_part, _ = opts["mode_weights"]
 
     for raw in lines:
         if len(sampled) >= max_clauses:
@@ -232,13 +235,11 @@ def process_shard_worker(task):
         sampled.append((text, mode, keys))
 
     base_env = os.environ.copy()
-    base_env.pop("MISSTYPE_RESOURCES", None)
     base_env["MISSTYPE_WORD_LM"] = str(model_path)
     base_env["MISSTYPE_WORD_LM_WEIGHT"] = "0.5"
     base_env["MISSTYPE_NEURAL_WEIGHT"] = "0"
 
     ship_env = os.environ.copy()
-    ship_env.pop("MISSTYPE_RESOURCES", None)
     ship_env["MISSTYPE_WORD_LM"] = str(model_path)
     ship_env["MISSTYPE_WORD_LM_WEIGHT"] = "0.5"
     ship_env.pop("MISSTYPE_NEURAL_WEIGHT", None)
@@ -283,10 +284,21 @@ def process_shard_worker(task):
                 continue
             top_b = cands_b[0][1]
             # Exact runtime MSNM v1 eligibility gate: top max_k clean candidates within margin nats
-            elig = [(t, s) for t, s in cands_b[:max_k] if top_b - s <= margin]
+            # (fully toneless runs of >= 4 syllables use the wider toneless window).
+            k_m, w_m = max_k, margin
+            if opts.get("toneless_window") and mode == 2 and len(tgt) >= 4:
+                k_m, w_m = opts["toneless_window"]
+            elig = [(t, s) for t, s in cands_b[:k_m] if top_b - s <= w_m]
             if len(elig) < 2:
                 continue
             base_rank = next((i for i, (t, _) in enumerate(elig) if t == tgt), -1)
+            if base_rank < 0 and opts.get("append_ref"):
+                # Reference outside the rerank window but inside the clean 16-best:
+                # keep it as an extra (harder) training candidate.
+                full_rank = next((i for i, (t, _) in enumerate(cands_b[:16]) if t == tgt), -1)
+                if full_rank >= 0:
+                    elig = elig + [cands_b[full_rank]]
+                    base_rank = len(elig) - 1
             if base_rank < 0:
                 continue
 
@@ -307,7 +319,7 @@ def process_shard_worker(task):
             is_neural_fix = (base_rank > 0) and (ship_rank == 0)
             is_close_win = (base_rank == 0) and (ship_rank == 0) and (base_gap <= 2.0 or ship_gap <= 2.0)
 
-            if not is_val:
+            if not is_val and not opts.get("natural"):
                 # Keep 100% of shipped misses, false promotions, and neural fixes;
                 # subsample easy agreements to keep high density of informative pairs
                 # while retaining strong calibration coverage.
@@ -334,7 +346,7 @@ def process_shard_worker(task):
                 counters["easy_win"] += 1
             counters[f"mode_{mode}"] += 1
 
-            if not is_val:
+            if not is_val and not opts.get("natural"):
                 # Compact list for training: keep up to 3 candidates on misses/fixes
                 # (always preserving tgt + top competitors), and top-2 (or 3 if very tight)
                 # on agreements so 7B teacher scoring focuses compute on close decisions.
@@ -375,6 +387,13 @@ def main():
     p.add_argument("--close-win-keep", type=float, default=0.55)
     p.add_argument("--easy-keep", type=float, default=0.25)
     p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--mode-weights", default="", help="toned,partial,toneless input shares (train and val)")
+    p.add_argument("--toneless-window", default="", help="K,MARGIN for fully toneless clauses, e.g. 10,6.0")
+    p.add_argument("--natural", action="store_true",
+                   help="keep every in-gate list with its full window (no subsampling or compaction)")
+    p.add_argument("--append-ref", action="store_true",
+                   help="also keep lists whose reference is outside the window but in the clean 16-best")
+    p.add_argument("--train-shards", type=int, default=0, help="use only the first N training shards")
     p.add_argument("--out-train", type=Path, required=True)
     p.add_argument("--out-val", type=Path, required=True)
     p.add_argument("--out-meta", type=Path, required=True)
@@ -390,6 +409,14 @@ def main():
 
     train_shards = shards[:-1]
     val_shard = shards[-1]
+    if args.train_shards:
+        train_shards = train_shards[: args.train_shards]
+    opts = {"natural": args.natural, "append_ref": args.append_ref}
+    if args.mode_weights:
+        opts["mode_weights"] = tuple(float(x) for x in args.mode_weights.split(","))
+    if args.toneless_window:
+        k, m = args.toneless_window.split(",")
+        opts["toneless_window"] = (int(k), float(m))
     print(
         f"Exclusions: exact={excl_stats['excl_exact']:,} 8grams={excl_stats['excl_8grams']:,} "
         f"sub67={excl_stats['excl_67']:,} | sources={excl_stats['sources']}",
@@ -401,14 +428,14 @@ def main():
         (
             s, args.per_shard, 2026 + i, False,
             excl_exact, excl_8grams, excl_67, vocab_chars,
-            args.model, args.margin, args.max_k, args.close_win_keep, args.easy_keep,
+            args.model, args.margin, args.max_k, args.close_win_keep, args.easy_keep, opts,
         )
         for i, s in enumerate(train_shards)
     ]
     tasks.append((
         val_shard, args.val_clauses, 9999, True,
         excl_exact, excl_8grams, excl_67, vocab_chars,
-        args.model, args.margin, args.max_k, 1.0, 1.0,
+        args.model, args.margin, args.max_k, 1.0, 1.0, opts,
     ))
 
     raw_train: list[tuple[str, str]] = []

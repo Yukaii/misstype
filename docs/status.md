@@ -342,6 +342,14 @@ Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
   sentences, and the one-word committed context nets −10. Part 14 should
   strengthen the reranker. See the lab notebook entry and
   `tools/probes/homophone-diag/`.
+- **Reranker training on the decoder's own lists (2026-12-15, Part 14,
+  negative)**. Fine-tuning the shipped `MSNM v1` on 250k natural candidate
+  lists (listwise or pairwise one-character margin), and a 10 M-parameter
+  reranker (ppl 49 vs 56), all landed within −6 to +2 sentences of the
+  shipped model on 3,217 toned dev sentences, fixing about as many as they
+  broke. No model change. A larger reranker fits the size and latency
+  budget (62.9 MB, p95 1.47 ms) but does not pick better from web-text
+  labels alone. See the lab notebook entry and `tools/probes/reranker-14/`.
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /

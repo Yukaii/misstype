@@ -4162,3 +4162,88 @@ measurements:
   (about +0.35 pp net if the commit followed the final decode). 臺/台 (49,
   1.1 pp) is an orthography convention, so it is a setting or data choice,
   not a homophone model problem.
+
+## Training the reranker on the decoder's own lists (accuracy series Part 14, 2026-12-15, negative)
+
+Research only, on `6974f58`. No model, default or core code changed;
+`Resources/word_model.bin` is the shipped 56,345,056-byte file.
+Hypothesis (from Part 13): the reranker (`MSNM v1`) already rescores the
+reference in 60 % of toned in-list misses and loses by a median 1.5 nats, so a
+reranker trained on the decoder's actual close candidates, or a larger one,
+recovers 15–30 % of the rank 2–16 ceiling (+1 to +2 pp toned first choice).
+Falsified if no variant gives a clear net gain on dev-A.
+
+Setup. ReleaseFast `misstype-dev`, app resources, word model weight 0.5,
+offline, no LLM. Dev metric: the Part 13 mix (4,274 toned sentences, Session
+commit with Return, no picks), split by sentence hash into dev-A (3,217, used
+for every selection) and dev-B (1,057, held back). dev-B was printed once for
+the shipped model while checking the harness (936 / 1,057) and never for a
+candidate. No v6, no shard 01690, no v7 split built (no candidate was frozen).
+Tools: `tools/probes/reranker-14/`, `tools/reranker_train.py`,
+`tools/distill_mine.py` (new `--natural --append-ref --mode-weights
+--toneless-window`), `tools/train_char_lm.py import_msnm` (dequantizes a
+shipped `.msnm`; re-export is byte-identical, so training can continue from
+Part 4's `exp7_distill_step3000`, whose float weights were not kept).
+
+Training data. 262,082 natural in-gate lists (toned 119,503 / partial 50,836 /
+toneless 91,743, average 4.8 candidates, exact pre-neural scores; references
+outside the window but in the clean 16-best appended) from Tier-0 shards
+`t0_01460`..`t0_01630`, excluding the dev texts, the typing corpus, cursor
+replay sentences and all Common Voice sentences (exact, 6–7 char and 8-gram).
+Candidates differing from the reference only by a pronoun or 臺台-type variant
+were dropped from the loss (38,654), leaving 250,123 lists. Validation:
+8,428 natural lists from held-back `t0_01640`.
+
+| Run | Reranker | Objective | dev-A exact (3,217) | vs shipped |
+|---|---|---|---:|---:|
+| shipped | d256 L4, 3.65 MB | Part 4 | 2,845 (88.44 %) | — |
+| weight 0.3 / 0.5 / 0.6 / 0.8 | shipped | runtime `MISSTYPE_NEURAL_WEIGHT` | 2,841 / 2,840 / 2,842 / 2,829 | +5/−9, +2/−7, +11/−14, +16/−32 |
+| r1 s1500 / s2500 / s4000 | shipped → fine-tune | listwise CE + KL to start + LM anchor | 2,847 / 2,847 / 2,844 | +8/−6, +8/−6, +6/−7 |
+| big LM only | d320 L8 ff1024, 10.2 MB | causal LM, 14k steps (ppl 48.96 vs 55.64 shipped stage 1) | 2,822 (87.72 %) | +22/−45 |
+| r2 s1000 / s3000 | big → fine-tune | listwise CE + LM anchor | 2,842 / 2,841 | +29/−32, +27/−31 |
+| r2 s3000 at weight 0.5 / 0.6 | big | same | 2,846 / 2,846 | +33/−32, +36/−35 |
+| p1 s1000 / s2000 / s3000 | shipped → fine-tune | pairwise margin on one-character competitors within 4 nats of the word-model score + 0.2 listwise CE + KL to start + LM anchor | 2,842 / 2,843 / 2,842 | +7/−10, +7/−9, +7/−10 |
+
+Fixes concentrate where Part 13 said they would (for example r2 s1000: 19 of
+29 at rank 2–4, 2 at 5–16), but every variant breaks about as many right
+commits, almost all `core` (not pronoun or variant). MSNM fix/break against
+`nonn` stayed between 91/19 and 101/18 (shipped 99/18).
+
+Held-back validation lists (`t0_01640`, fused top-1, toned / partial /
+toneless): shipped 78.43 / 78.59 / 84.02 %; r1 s4000 78.89 / 78.46 / 83.99;
+r2 s3000 79.33 / 77.10 / 84.27 (partial −1.5 pp); p1 s2000 78.62 / 78.46 /
+84.11, one-character pair accuracy 85.15 → 85.41 / 87.51 → 87.64 /
+92.74 → 92.87 %. Gains of ≤ 0.9 pp on training-distribution lists did not
+transfer to dev commits.
+
+Forgiving input, p1 s2000 vs shipped (`forgiving.py`, slip generator of
+`eval_recovery.py` on the 2,048 v3-dev / v4-dev clauses, seed 140014, @1):
+toned clean +3 (9W/6L), partial clean +7 (11/4), bare clean +6 (14/8),
+bare neighbor −2 (8/10), bare insert +10 (12/2, p = 0.013, one of 18 rows),
+all other rows within ±5, @16 unchanged except ±1; bare sessions unreachable
+725 → 718, picks 1,873 → 1,865, fix keys 26,907 → 26,727, English switches
+24 → 24. These clauses include dev-B sentences; the numbers were not used to
+select. Typing eval, goldens and web parity were not run: nothing ships.
+
+Size and speed (random-weight shapes packed into `word_model.bin`,
+`bench_zh` 127,860 keys, 3 interleaved rounds, mixed off): shipped 56.3 MB,
+p50 / p95 / p99 0.127 / 1.31 / 2.01 ms, peak footprint 30.0 MB; d256 L8 58.7 MB,
+0.132 / 1.39 / 2.16, 29.9 MB; d320 L6 60.7 MB, 0.131 / 1.39 / 2.22, 30.5 MB;
+d320 L8 62.9 MB, 0.135 / 1.47 / 2.54, 31.2 MB. A larger reranker fits the
+budget; it just did not pick better.
+
+Training cost: mining 16 min (8 jobs); r1 4,000 steps 30 min; big LM 14k steps
+2 h (cut at the 2-hour background limit, step-14,000 checkpoint used); r2
+3,000 steps 1 h 20 min; p1 3,000 steps 28 min plus 6 min start scores (now
+cached). MLX 0.32.5 via `uv`, Apple Silicon GPU, seed 42.
+
+**Verdict: rejected.** With hard labels from the decoder's own lists, neither
+a better-trained 3.65 MB reranker nor a 10 M-parameter one (better language
+model by 12 % perplexity) changed how many toned dev sentences come out right;
+they changed which. The 229 "MSNM sees it and loses" cases are not separable
+by a stronger character LM alone at this data scale: the fixes and breaks are
+the same kind of one-character homophone call, so what a model learns from
+web text moves about as many right calls as wrong ones. Not tried here: a
+teacher signal (Part 4's offline teacher is no longer on disk), document
+context beyond the clause, and the Session commit side item (+0.35 pp ceiling,
+out of scope).
