@@ -52,8 +52,8 @@ Keys (same as the settings page in `fcitx5-configtool`):
 - `CandidatesPerPage` — 4–10 (default 8). Only the first N selection keys are
   used: set 10 together with `1234567890`, or `0` is never shown.
 - `RepairStrength` — Off/Light/Standard/Strong. `ToneTolerance`,
-  `UserLearning`, `ChannelLearning`, `MixedEnglish`, `AutoShowCandidates`,
-  `ReturnConfirmsSelection` — on/off. `CursorCandidates` —
+  `UserLearning`, `ChannelLearning`, `MixedEnglish`, `AutoSpace`,
+  `AutoShowCandidates`, `ReturnConfirmsSelection` — on/off. `CursorCandidates` —
   Covering/EndingAt/BeginningAt. `AutoCommitSyllables` — 0–64.
 - `CommitRevision` — on (default): with no pick, Return may correct an early
   word the rest of the sentence reads differently (步行 for an early 不行).

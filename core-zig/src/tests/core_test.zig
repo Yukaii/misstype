@@ -64,6 +64,7 @@ fn keysOf(c: composition_mod.Composition, a: std.mem.Allocator) ![]const []const
         .key => |b| try out.append(a, try a.dupe(u8, &.{b})),
         .latin => |b| try out.append(a, try std.fmt.allocPrint(a, "L:{c}", .{b})),
         .literal => |i| try out.append(a, punctuation.literals[i]),
+        .gap => |g| try out.append(a, if (g == .auto) "G:auto" else "G:typed"),
     };
     return out.items;
 }

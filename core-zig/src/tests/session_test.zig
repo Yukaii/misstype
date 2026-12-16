@@ -901,6 +901,122 @@ test "a Shift tap keeps toneless Chinese that is already converted" {
     try t.expect(!std.mem.startsWith(u8, try s.preedit(), "sucl"));
 }
 
+/// ㄐㄧㄢ reads 間 only with tone 1; toneless, 見 wins on frequency.
+const jian_lexicon = h.tsv(
+    \\ㄨㄛˇ|我|-4
+    \\ㄐㄧㄢ|間|-7
+    \\ㄐㄧㄢˋ|見|-4
+    \\
+);
+
+test "Space after a Shift tap is a space, not tone 1 for the pending syllable" {
+    const s = try Harness.init(jian_lexicon);
+    defer s.deinit();
+    // Control: Space straight after the keys is tone 1 (documented rule).
+    try s.typed("ji3ru0 ");
+    try s.expectPreedit("我間");
+    _ = try s.key(.escape, 0, null);
+    // After the tap the user is typing English: the syllable stays toneless
+    // (decoder's pick) and Space is text.
+    try s.typed("ji3ru0");
+    try t.expect((try s.tapShift(100)).latin_toggled);
+    _ = try s.space();
+    try s.expectPreedit("我見 ");
+    try s.typed("ok");
+    try s.expectPreedit("我見 ok");
+    try s.expectRaw("ㄨㄛˇㄐㄧㄢ ok");
+    // Backspace takes the space back, then the letters stay Latin.
+    _ = try s.backspace();
+    _ = try s.backspace();
+    _ = try s.backspace();
+    try s.expectPreedit("我見");
+    try t.expectEqualStrings("我見", (try s.enter()).commit.?);
+}
+
+test "Space in a backtick Latin run over a pending syllable is a space too" {
+    const s = try Harness.init(jian_lexicon);
+    defer s.deinit();
+    try s.typed("ji3ru0`");
+    try t.expect(s.session.latinActive());
+    try s.typed(" ok");
+    try t.expectEqualStrings("我見 ok", (try s.enter()).commit.?);
+}
+
+test "auto space is off by default" {
+    const s = try Harness.init(jian_lexicon);
+    defer s.deinit();
+    try t.expect(!s.settings().auto_space);
+    try s.typed("ji3ru0");
+    _ = try s.tapShift(100);
+    try s.typed("ok");
+    _ = try s.tapShift(101);
+    try s.typed("ji3");
+    try t.expectEqualStrings("我見ok我", (try s.enter()).commit.?);
+}
+
+test "auto space separates a Latin run from Chinese on both sides" {
+    const s = try Harness.init(jian_lexicon);
+    defer s.deinit();
+    s.settings().auto_space = true;
+    try s.typed("ji3ru0");
+    _ = try s.tapShift(100);
+    try s.typed("o");
+    // The space also ends the pending syllable toneless.
+    try s.expectPreedit("我見 o");
+    try s.typed("k");
+    _ = try s.tapShift(101);
+    try s.typed("ji3");
+    try s.expectPreedit("我見 ok 我");
+    // Inserted spaces are not typed keys.
+    try s.expectRaw("ㄨㄛˇㄐㄧㄢokㄨㄛˇ");
+    try t.expectEqualStrings("我見 ok 我", (try s.enter()).commit.?);
+}
+
+test "auto space never doubles a typed space or touches punctuation" {
+    const s = try Harness.init(jian_lexicon);
+    defer s.deinit();
+    s.settings().auto_space = true;
+    try s.typed("ji3");
+    _ = try s.tapShift(100);
+    try s.typed(" ok ");
+    _ = try s.tapShift(101);
+    try s.typed("ji3");
+    try t.expectEqualStrings("我 ok 我", (try s.enter()).commit.?);
+    // Latin punctuation ends the run: no space before the Chinese.
+    try s.typed("ji3");
+    _ = try s.tapShift(102);
+    try s.typed("ok.");
+    _ = try s.tapShift(103);
+    try s.typed("ji3");
+    try t.expectEqualStrings("我 ok.我", (try s.enter()).commit.?);
+    // CJK punctuation before the run: no space after it.
+    try s.typed("ji3");
+    _ = try s.chr(",", h.shift, "<");
+    _ = try s.tapShift(104);
+    try s.typed("ok");
+    try t.expectEqualStrings("我，ok", (try s.enter()).commit.?);
+}
+
+test "auto space leaves with the letter it preceded and skips Shift-held letters" {
+    const s = try Harness.init(jian_lexicon);
+    defer s.deinit();
+    s.settings().auto_space = true;
+    try s.typed("ji3");
+    _ = try s.tapShift(100);
+    try s.typed("o");
+    try s.expectPreedit("我 o");
+    _ = try s.backspace();
+    try s.expectPreedit("我");
+    _ = try s.key(.escape, 0, null);
+    _ = try s.key(.escape, 0, null);
+    _ = try s.tapShift(101); // close the run Escape kept open
+    // A Shift-held capital has no explicit end: no space either side.
+    try s.typed("ji3");
+    _ = try s.chr("h", h.shift, "H");
+    try s.typed("ji3");
+    try s.expectPreedit("我H我");
+}
+
 test "Return after a correction mid-sentence leaves the cursor in one press" {
     // Going back to fix an early word must not cost one Return per word
     // after it: a pick advances the cursor, Return ends the walk, the next

@@ -136,6 +136,7 @@ void runAll(Instance &instance) {
         expect("RepairStrength", "Standard");
         expect("ChannelLearning", "False");
         expect("MixedEnglish", "False");
+        expect("AutoSpace", "False");
         expect("AutoShowCandidates", "False");
         expect("ReturnConfirmsSelection", "True");
         expect("CommitRevision", "True");

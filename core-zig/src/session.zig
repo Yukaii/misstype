@@ -278,6 +278,12 @@ pub const Settings = struct {
     /// typed (`Session.revisedCommit`). false = Return commits exactly what
     /// is shown, as before 2026-12-15.
     commit_revision: bool = true,
+    /// Insert a space where Chinese meets an explicit Latin run (Shift tap,
+    /// `, Shift-after conversion) within the composition, both directions,
+    /// unless one is already there; never next to punctuation
+    /// (`Composition.autoGapFits`). Shift-held letters and English the
+    /// decoder reads from Zhuyin keys are not spaced.
+    auto_space: bool = false,
 
     pub fn fuzzyRepair(self: Settings) bool {
         return self.repair_strength != .off;
@@ -599,6 +605,9 @@ pub const Session = struct {
     /// inline English chunk and closes on commit. Read only while
     /// `latin_mode`; a run resumed by Backspace keeps its origin.
     latin_from_shift: bool = false,
+    /// The last key closed a Latin run (Shift tap, `): the next Zhuyin key
+    /// starts Chinese after it (auto space).
+    latin_run_closed: bool = false,
     pinned_pick: ?[]u8 = null,
     explicit_pick: bool = false,
     cursor: ?usize = null,
@@ -809,6 +818,12 @@ pub const Session = struct {
                     ((self.looksLikeMistypedEnglish() and self.composition.convertTailToLatin()) or
                         (!self.tailShownAsEnglish() and self.composition.convertLastToLatin(self.unread_tail))))
                 {
+                    if (self.settings.auto_space) {
+                        const keys = self.composition.keys();
+                        var start = keys.len;
+                        while (start > 0 and keys[start - 1] == .latin) start -= 1;
+                        _ = try self.composition.insertAutoGap(self.gpa, start);
+                    }
                     self.resetPicks();
                     try self.refresh(false);
                     self.latin_mode = true;
@@ -819,6 +834,7 @@ pub const Session = struct {
                     self.latin_from_shift = true;
                     self.selecting = false;
                 }
+                self.latin_run_closed = !self.latin_mode;
                 return .{ .consumed = true, .latin_toggled = true };
             }
             return self.toggleEnglish();
@@ -975,6 +991,8 @@ pub const Session = struct {
         const mark_gesture = (shift and (kind == .left or kind == .right)) or kind == .escape or (kind == .enter and !shift);
         if (self.mark != null and (!mark_gesture or chord)) self.mark = null;
         const text = event.text orelse "";
+        const after_latin_run = self.latin_run_closed;
+        self.latin_run_closed = false;
         if ((kind == .character or kind == .other) and text.len == 0) return .handled;
         if (kind == .space and shift) return self.toggleEnglish();
         if (self.engine.english or mods & mod_caps_lock != 0) return self.pass(true);
@@ -1151,6 +1169,7 @@ pub const Session = struct {
                 self.latin_from_shift = false;
                 self.selecting = false;
             }
+            self.latin_run_closed = !self.latin_mode;
             return .{ .consumed = true, .latin_toggled = true };
         }
         const page_size = self.settings.page_size;
@@ -1198,6 +1217,7 @@ pub const Session = struct {
             const ch = text[0];
             if (latin_char or (ch < 0x80 and std.ascii.isAlphabetic(ch))) {
                 const tail = try self.composition.splitAtCaret(self.gpa);
+                if (latin_char) try self.autoGapBefore(.{ .latin = ch });
                 const ok = try self.composition.appendLatin(self.gpa, text);
                 try self.composition.joinTail(self.gpa, tail);
                 if (!ok) return .beeped;
@@ -1217,8 +1237,12 @@ pub const Session = struct {
                 if (!pendingIn(self.composition.beforeCaret()) and self.hasSelected()) {
                     self.setPinnedPick(self.candidates[self.selected].text);
                 }
+                // In an open Latin run (Shift tap, `) the user has switched
+                // to English: Space is a literal space, not tone 1 for the
+                // syllable still pending before it.
+                const gap = self.latin_mode and pendingIn(self.composition.beforeCaret());
                 const tail = try self.composition.splitAtCaret(self.gpa);
-                const ok = try self.composition.appendSpace(self.gpa);
+                const ok = if (gap) try self.composition.appendGap(self.gpa, .typed) else try self.composition.appendSpace(self.gpa);
                 try self.composition.joinTail(self.gpa, tail);
                 if (!ok) return .beeped;
                 try self.refresh(false);
@@ -1226,6 +1250,7 @@ pub const Session = struct {
             }
             {
                 const tail = try self.composition.splitAtCaret(self.gpa);
+                if (after_latin_run and keyboard.isSymbol(label)) try self.autoGapBefore(.{ .key = label });
                 const ok = try self.composition.append(self.gpa, label);
                 try self.composition.joinTail(self.gpa, tail);
                 if (ok) {
@@ -1246,6 +1271,17 @@ pub const Session = struct {
             return .beeped;
         }
         return self.pass(true);
+    }
+
+    /// Auto space (`Settings.auto_space`): a gap before `next`, about to be
+    /// appended, when it starts the other script (call between
+    /// `splitAtCaret` and the append). Callers limit it to explicit Latin
+    /// runs: a letter typed in one, or the first Zhuyin key after one closed.
+    fn autoGapBefore(self: *Session, next: Key) !void {
+        if (!self.settings.auto_space) return;
+        const keys = self.composition.keys();
+        if (keys.len + 2 > composition_mod.max_keys) return;
+        if (Composition.autoGapFits(keys, next)) _ = try self.composition.appendGap(self.gpa, .auto);
     }
 
     fn backspaceKey(self: *Session, mods: u32) !KeyResult {
@@ -1395,6 +1431,8 @@ pub const Session = struct {
 
     fn refresh(self: *Session, keep_cursor: bool) !void {
         const previous = self.candidates;
+        // An edit took away the key an auto space stood before.
+        _ = self.composition.dropStrayAutoGaps();
         self.mark = null;
         const settings = self.settings;
         const dec = self.decoder();

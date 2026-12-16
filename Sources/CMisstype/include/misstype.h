@@ -283,6 +283,9 @@ int32_t misstype_engine_load_word_model(misstype_engine *engine, const uint8_t *
  * misstype_engine_set_settings keeps it)
  * commitRevision (default 1: with no pick, a commit may re-decide settled
  * words of the run being typed; 0 = Return commits exactly what is shown;
+ * misstype_engine_set_settings keeps it)
+ * autoSpace (default 0; 1 inserts a space where Chinese meets a Latin run
+ * opened by a Shift tap or `, never next to punctuation or a typed space;
  * misstype_engine_set_settings keeps it). */
 int32_t misstype_engine_set_setting(misstype_engine *engine, const char *name, int32_t value);
 

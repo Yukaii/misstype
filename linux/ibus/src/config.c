@@ -10,7 +10,7 @@
 
 typedef struct {
     int repair_strength; // 0 Off, 1 Light, 2 Standard, 3 Strong
-    gboolean tone_tolerance, user_learning, channel_learning, mixed_english;
+    gboolean tone_tolerance, user_learning, channel_learning, mixed_english, auto_space;
     gboolean auto_show_candidates, return_confirms_selection, commit_revision;
     char *candidate_keys;
     int page_size;
@@ -24,6 +24,7 @@ static void config_defaults(Config *c) {
     c->user_learning = TRUE;
     c->channel_learning = FALSE;
     c->mixed_english = FALSE;
+    c->auto_space = FALSE;
     c->auto_show_candidates = FALSE;
     c->return_confirms_selection = TRUE;
     c->commit_revision = TRUE;
@@ -60,6 +61,7 @@ static void apply_line(Config *c, const char *key, const char *value) {
     else if (!strcmp(key, "UserLearning")) c->user_learning = parse_bool(value, c->user_learning);
     else if (!strcmp(key, "ChannelLearning")) c->channel_learning = parse_bool(value, c->channel_learning);
     else if (!strcmp(key, "MixedEnglish")) c->mixed_english = parse_bool(value, c->mixed_english);
+    else if (!strcmp(key, "AutoSpace")) c->auto_space = parse_bool(value, c->auto_space);
     else if (!strcmp(key, "AutoShowCandidates")) c->auto_show_candidates = parse_bool(value, c->auto_show_candidates);
     else if (!strcmp(key, "ReturnConfirmsSelection")) c->return_confirms_selection = parse_bool(value, c->return_confirms_selection);
     else if (!strcmp(key, "CommitRevision")) c->commit_revision = parse_bool(value, c->commit_revision);
@@ -119,6 +121,7 @@ void misstype_ibus_apply_config(misstype_engine *core) {
     misstype_engine_set_repair_strength(core, c.repair_strength);
     misstype_engine_set_channel_learning(core, c.channel_learning);
     misstype_engine_set_setting(core, "commitRevision", c.commit_revision ? 1 : 0);
+    misstype_engine_set_setting(core, "autoSpace", c.auto_space ? 1 : 0);
     g_free(c.candidate_keys);
 }
 

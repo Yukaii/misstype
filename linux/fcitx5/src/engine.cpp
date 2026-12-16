@@ -47,6 +47,7 @@ FCITX_CONFIGURATION(
     fcitx::Option<bool> channelLearning{this, "ChannelLearning",
                                         "Learn your typing slips (experimental, needs phrase learning)", false};
     fcitx::Option<bool> mixedEnglish{this, "MixedEnglish", "Recognize English words while typing", false};
+    fcitx::Option<bool> autoSpace{this, "AutoSpace", "Add a space between Chinese and English", false};
     fcitx::Option<bool> autoShowCandidates{this, "AutoShowCandidates", "Show candidates automatically", false};
     fcitx::Option<bool> returnConfirmsSelection{this, "ReturnConfirmsSelection",
                                                 "Return confirms the selected candidate", true};
@@ -288,6 +289,7 @@ private:
         misstype_engine_set_repair_strength(engine_, strength);
         misstype_engine_set_channel_learning(engine_, *config_.channelLearning);
         misstype_engine_set_setting(engine_, "commitRevision", *config_.commitRevision ? 1 : 0);
+        misstype_engine_set_setting(engine_, "autoSpace", *config_.autoSpace ? 1 : 0);
     }
 
     static std::string resourcesDir() {

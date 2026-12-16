@@ -35,6 +35,37 @@ test("packaged wrapper loads assets, preserves page size, and drains commits onc
   assert.equal(ime.state().preedit, "");
 });
 
+test("autoSpace is a setting: a space where Chinese meets a Shift-tap Latin run", async () => {
+  const ime = await MisstypeWasm.load({
+    wasmUrl: `data:application/wasm;base64,${wasm.toString("base64")}`,
+    lexiconUrl: `data:text/plain;base64,${lexicon.toString("base64")}`,
+  });
+  const type = (keys) => {
+    for (const key of keys) {
+      const code = /[0-9]/.test(key) ? `Digit${key}` : `Key${key.toUpperCase()}`;
+      ime.key(code, key);
+    }
+  };
+  let t = 10;
+  const tapShift = () => {
+    ime.key("ShiftLeft", "", 1, 0, t);
+    ime.key("ShiftLeft", "", 0, 1, t + 0.05);
+    t += 1;
+  };
+  const sentence = () => {
+    type("su3");
+    tapShift();
+    type("ok");
+    tapShift();
+    type("su3");
+    assert.equal(ime.commit(), true);
+    return ime.takeCommitted();
+  };
+  assert.equal(sentence(), "你ok你", "off by default");
+  assert.equal(ime.setSetting("autoSpace", true), true);
+  assert.equal(sentence(), "你 ok 你");
+});
+
 test("user dictionary: set, check, import, and the decoder uses added words", async () => {
   const ime = await MisstypeWasm.load({
     wasmUrl: `data:application/wasm;base64,${wasm.toString("base64")}`,

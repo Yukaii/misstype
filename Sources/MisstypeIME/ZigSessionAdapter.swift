@@ -76,6 +76,7 @@ final class ZigSessionAdapter {
         engine.setChannelLearning(settings.channelLearning)
         engine.setSetting("arrowsTurnPages", settings.arrowsTurnPages ? 1 : 0)
         engine.setSetting("commitRevision", settings.commitRevision ? 1 : 0)
+        engine.setSetting("autoSpace", settings.autoSpace ? 1 : 0)
         engine.setKeyBindings(settings.keyBindings.serialized)
     }
 

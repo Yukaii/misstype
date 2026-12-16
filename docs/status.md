@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
+Last reviewed: 2026-12-16 (latest release v0.6.4, 2026-12-02).
 
 ## Platforms
 
@@ -450,6 +450,11 @@ Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
   Chinese 0%. 4.5 ms mean / 21 ms max per key toneless
   (`tools/mixed_latency.py`). On by default in the browser binding, off by
   default on macOS. **Open:** real-typing quality.
+  Since 2026-12-16 Space right after a Shift tap (or `` ` ``) over an
+  untoned syllable is a space, not tone 1 (`ji3ru0⇧ hello` gave 我間hello,
+  now 我見 hello), and an opt-in *auto space* setting (`autoSpace`, all
+  platforms, default off) spaces Chinese from a Shift-tap Latin run both
+  ways; English recognized from bare keys is not spaced.
 
 ## Engineering
 

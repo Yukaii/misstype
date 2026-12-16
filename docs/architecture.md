@@ -36,7 +36,7 @@ Append-only session traces are the source of truth. Replay feeds the same events
 
 ### Composition (phonetic parsing)
 
-`Composition` (`composition.zig`) holds the raw keys and parses them into syllables on demand: a tone key closes a syllable, a toneless run stays one fused body that the decoder segments, and Latin runs and punctuation are literals between Zhuyin runs. Parsing never discards keys; the decoder's alignment maps every output character back to the keys that produced it.
+`Composition` (`composition.zig`) holds the raw keys and parses them into syllables on demand: a tone key closes a syllable, a toneless run stays one fused body that the decoder segments, and Latin runs and punctuation are literals between Zhuyin runs. A `gap` key is a space that is text, never a tone: it ends a pending syllable toneless and separates like a space after a complete one. Session stores Space as a gap while a Latin run is open over a pending syllable (after a Shift tap or `` ` `` the user is typing English, so Space is not tone 1; 2026-12-16), and the opt-in `Settings.auto_space` (C ABI `autoSpace`, default off) inserts `auto` gaps where Chinese meets a Latin run, both ways: before a letter or digit typed in an open run (or the keys a Shift tap re-reads as English) that follows Chinese, and before the first Zhuyin symbol after a run is closed by Shift or `` ` ``. Never beside punctuation, a space or another gap, so a typed space is never doubled; Shift-held letters and English read from bare keys get none (no explicit end). An auto gap is dropped when the key after it is erased and is left out of `rawPhonetic`. Parsing never discards keys; the decoder's alignment maps every output character back to the keys that produced it.
 
 ### Decoder interface
 

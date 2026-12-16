@@ -15,6 +15,7 @@ pub const settings = [_]Setting{
     .{ .key = "UserLearning", .fallback = "True", .summary = "Learn phrases you type", .kind = .boolean },
     .{ .key = "ChannelLearning", .fallback = "False", .summary = "Learn your typing slips (experimental, needs phrase learning)", .kind = .boolean },
     .{ .key = "MixedEnglish", .fallback = "False", .summary = "Recognize English words while typing", .kind = .boolean },
+    .{ .key = "AutoSpace", .fallback = "False", .summary = "Add a space between Chinese and English", .kind = .boolean },
     .{ .key = "AutoShowCandidates", .fallback = "False", .summary = "Show candidates automatically", .kind = .boolean },
     .{ .key = "ReturnConfirmsSelection", .fallback = "True", .summary = "Return confirms the selected candidate", .kind = .boolean },
     .{ .key = "CommitRevision", .fallback = "True", .summary = "Correct earlier words when Return sends with no pick", .kind = .boolean },

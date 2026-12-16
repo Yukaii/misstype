@@ -32,7 +32,7 @@ const ms = await enable({
   assets: "/assets/",          // folder with the four asset files
   settings: { pageSize: 7 },   // pageSize, shiftToggle, returnConfirmsSelection, autoShowCandidates,
                                // userLearning (default on), channelLearning (default off),
-                               // commitRevision (default on)
+                               // commitRevision (default on), autoSpace (default off)
   layout: "horizontal",        // candidate list: "vertical" | "horizontal"
   theme: "auto",               // "auto" | "light" | "dark"
   storageKey: "my-words",      // localStorage key for the user dictionary; null = memory only
@@ -120,6 +120,8 @@ Modifier bits are Shift=1, Control=2, Alt=4, Meta=8, CapsLock=16; phase is
 `returnConfirmsSelection`, `shiftToggle`, `userLearning` (default on),
 `channelLearning` (default off, experimental), `mixedEnglish` (default on;
 English words are recognized from bare keys once `english.tsv` is loaded),
+`autoSpace` (default off: a space where Chinese meets a Latin run opened by a
+Shift tap, never next to punctuation or a space already typed),
 `toneTolerance` and `commitRevision` (default on: with no pick, a commit may
 correct an early word that the rest of the sentence reads differently, as the
 desktop IME does; off = commit exactly what is shown); numbers `pageSize` (4–10), `autoCommitSyllables`,

@@ -34,6 +34,7 @@ static const Row rows[] = {
     {"UserLearning", "Learn phrases you type", NULL, K_BOOL, NULL, 0, 0},
     {"ChannelLearning", "Learn your typing slips", "Experimental; needs phrase learning", K_BOOL, NULL, 0, 0},
     {"MixedEnglish", "Recognize English words while typing", NULL, K_BOOL, NULL, 0, 0},
+    {"AutoSpace", "Add a space between Chinese and English", "Where Chinese meets English typed after a Shift tap; never next to punctuation", K_BOOL, NULL, 0, 0},
     {"AutoShowCandidates", "Show candidates automatically", NULL, K_BOOL, NULL, 0, 0},
     {"ReturnConfirmsSelection", "Return confirms the selected candidate", NULL, K_BOOL, NULL, 0, 0},
     {"CommitRevision", "Correct earlier words when Return sends with no pick", "Off: Return sends exactly what is shown", K_BOOL, NULL, 0, 0},
