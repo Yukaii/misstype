@@ -407,8 +407,7 @@ export async function enable(options = {}) {
       sync();
     },
     /** Changes a decoder setting (`pageSize`, `shiftToggle`, `returnConfirmsSelection`, `autoShowCandidates`,
-     *  `userLearning`, `channelLearning`, `commitRevision`). */
-     *  `userLearning`, `channelLearning`, `autoSpace`). */
+     *  `userLearning`, `channelLearning`, `commitRevision`, `autoSpace`). */
     setSetting(name, value) {
       settings[name] = value;
       ime.setSetting(name, value);
