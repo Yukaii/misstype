@@ -562,7 +562,9 @@ Landed 2026-10-04 (macOS Settings parity, except About):
   input-method settings draw the page. Keys: `RepairStrength`
   (Off/Light/Standard/Strong), `ToneTolerance`, `UserLearning`,
   `ChannelLearning`, `MixedEnglish`, `AutoShowCandidates`,
-  `ReturnConfirmsSelection`, `CandidateKeys`, `CandidatesPerPage` (4–10),
+  `ReturnConfirmsSelection`, `CommitRevision` (default on: with no pick,
+  Return may re-decide settled words; off = commit exactly what is shown),
+  `CandidateKeys`, `CandidatesPerPage` (4–10),
   `CursorCandidates` (Covering/EndingAt/BeginningAt), `AutoCommitSyllables`,
   `ShiftTogglesEnglish` (default off, see D1);
   stored in `~/.config/fcitx5/conf/misstype.conf`, applied to live sessions

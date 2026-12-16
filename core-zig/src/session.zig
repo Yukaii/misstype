@@ -274,6 +274,10 @@ pub const Settings = struct {
     /// list has more than one page (macOS grid panel: pages are columns).
     /// Otherwise they stay the syllable cursor.
     arrows_turn_pages: bool = false,
+    /// With no pick, a commit may re-decide settled words of the run being
+    /// typed (`Session.revisedCommit`). false = Return commits exactly what
+    /// is shown, as before 2026-12-15.
+    commit_revision: bool = true,
 
     pub fn fuzzyRepair(self: Settings) bool {
         return self.repair_strength != .off;
@@ -1736,7 +1740,7 @@ pub const Session = struct {
     fn revisedCommit(self: *Session) !?Candidate {
         const dec = self.decoder();
         const margin = dec.commit_revise_margin;
-        if (std.math.isInf(margin) or self.settled_pins.isEmpty()) return null;
+        if (!self.settings.commit_revision or std.math.isInf(margin) or self.settled_pins.isEmpty()) return null;
         if (self.explicit_pick or !self.session_pins.isEmpty() or self.selecting or self.cursor != null or
             self.segment_texts != null or self.composition.caret != null or self.symbol_menu != null or
             self.raw_tail.len != 0 or !self.hasSelected() or self.selected != 0 or self.showingComplete()) return null;

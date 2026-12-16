@@ -36,6 +36,7 @@ static const Row rows[] = {
     {"MixedEnglish", "Recognize English words while typing", NULL, K_BOOL, NULL, 0, 0},
     {"AutoShowCandidates", "Show candidates automatically", NULL, K_BOOL, NULL, 0, 0},
     {"ReturnConfirmsSelection", "Return confirms the selected candidate", NULL, K_BOOL, NULL, 0, 0},
+    {"CommitRevision", "Correct earlier words when Return sends with no pick", "Off: Return sends exactly what is shown", K_BOOL, NULL, 0, 0},
     {"CandidateKeys", "Selection keys", "Up to ten distinct lowercase keys, e.g. asdfghjkl;", K_KEYS, NULL, 0, 0},
     {"CandidatesPerPage", "Candidates per page", NULL, K_INT, NULL, 4, 10},
     {"CursorCandidates", "Words listed at the syllable cursor", NULL, K_CHOICE, cursor, 0, 0},

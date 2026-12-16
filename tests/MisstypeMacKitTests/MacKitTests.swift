@@ -63,6 +63,11 @@ final class MacKitTests: XCTestCase {
         XCTAssertFalse(SessionSettings(repairStrength: .off).fuzzyRepair)
     }
 
+    func testCommitRevisionDefaultsOn() {
+        XCTAssertTrue(SessionSettings().commitRevision)
+        XCTAssertFalse(SessionSettings(commitRevision: false).commitRevision)
+    }
+
     // MARK: Candidate rows and the trace caret (port of CoreTests)
 
     func testCandidateDisplayShowsWhereRowsDiffer() {

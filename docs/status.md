@@ -359,8 +359,12 @@ Last reviewed: 2026-12-15 (latest release v0.6.4, 2026-12-02).
   4,274 (+14 / −2; held-out dev-B +1 / −0). Slip and toneless variants:
   +390 / −42 of 36,864. Return costs one decode (p95 0.59 ms), other keys
   unchanged. Trade-off: a revised commit is text the typist did not see
-  (typing_eval without the word model: 1 case right → wrong). See the lab
-  notebook entry and `tools/probes/session-commit-15/`.
+  (typing_eval without the word model: 1 case right → wrong). User setting
+  "Correct earlier words when sending" (2026-12-16), on by default on every
+  platform: C ABI `commitRevision`, macOS General → Typing, Linux
+  `CommitRevision` (fcitx5, IBus, `misstypectl`), wasm `commitRevision`; off
+  commits exactly the preview. See the lab notebook entry and
+  `tools/probes/session-commit-15/`.
 - **Headline measure (2026-11-21): effort, not first guess.** Exact first
   choice has a ceiling (some input is ambiguous from keys alone, more so
   without tones; the intended sentence is in our top 16 for 95 % toned /

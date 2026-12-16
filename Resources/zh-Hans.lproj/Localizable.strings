@@ -52,6 +52,8 @@
 "Off: the candidate panel appears only after you press Tab or an arrow key." = "关闭时，按下 Tab 或方向键后才会显示候选窗。";
 "Return confirms the selected candidate" = "回车确认所选候选字";
 "On: while choosing a candidate, Return only confirms it and a second Return sends the text. Off: Return sends the text immediately." = "开启：选字时回车只确认候选，再按一次回车才送出文字。关闭：回车直接送出文字。";
+"Correct earlier words when sending" = "送出时修正前面的词";
+"On: if you picked nothing, Return may correct a word near the start that the rest of the sentence reads differently (步行 instead of an early 不行). Off: Return sends exactly what is shown." = "开启：没有选过字时，句子前段的词若被后文明显改读，按回车送出时会一并修正（例如先出现的「不行」改成「步行」）。关闭：回车完全照画面送出。";
 "Recognize English words while typing" = "输入时识别英文单词";
 "Experimental. Keys that spell an English word (typos included) are offered as English without switching modes. Slower on long mixed sentences." = "实验性功能。按键拼成英文单词（含打错字）时，无需切换模式就会提供英文候选。混打长句时会较慢。";
 "Selection keys" = "选字键";

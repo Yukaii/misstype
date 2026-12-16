@@ -71,10 +71,11 @@ final class ZigSessionAdapter {
                 cursor_candidates: settings.cursorCandidates.level)
             engine.setSettings(value)
         }
-        // misstype_engine_set_settings keeps these two, so they follow it.
+        // misstype_engine_set_settings keeps these, so they follow it.
         engine.setRepairStrength(settings.repairStrength.level)
         engine.setChannelLearning(settings.channelLearning)
         engine.setSetting("arrowsTurnPages", settings.arrowsTurnPages ? 1 : 0)
+        engine.setSetting("commitRevision", settings.commitRevision ? 1 : 0)
         engine.setKeyBindings(settings.keyBindings.serialized)
     }
 

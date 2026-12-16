@@ -87,6 +87,9 @@ public struct SessionSettings: Equatable, Sendable {
     /// Grid panel: Left/Right turn pages (columns) while an armed list has
     /// more than one page; otherwise they stay the syllable cursor.
     public var arrowsTurnPages: Bool
+    /// With no pick, a commit may re-decide settled words of the sentence
+    /// being typed; off = Return commits exactly what is shown.
+    public var commitRevision: Bool
 
     public var fuzzyRepair: Bool { repairStrength != .off }
 
@@ -99,7 +102,8 @@ public struct SessionSettings: Equatable, Sendable {
                 keyBindings: KeyBindings = KeyBindings(),
                 cursorCandidates: CursorCandidates = .covering,
                 channelLearning: Bool = false,
-                arrowsTurnPages: Bool = false) {
+                arrowsTurnPages: Bool = false,
+                commitRevision: Bool = true) {
         self.repairStrength = repairStrength
         self.toneTolerance = toneTolerance
         self.candidateKeys = candidateKeys
@@ -114,5 +118,6 @@ public struct SessionSettings: Equatable, Sendable {
         self.cursorCandidates = cursorCandidates
         self.channelLearning = channelLearning
         self.arrowsTurnPages = arrowsTurnPages
+        self.commitRevision = commitRevision
     }
 }

@@ -55,6 +55,9 @@ Keys (same as the settings page in `fcitx5-configtool`):
   `UserLearning`, `ChannelLearning`, `MixedEnglish`, `AutoShowCandidates`,
   `ReturnConfirmsSelection` — on/off. `CursorCandidates` —
   Covering/EndingAt/BeginningAt. `AutoCommitSyllables` — 0–64.
+- `CommitRevision` — on (default): with no pick, Return may correct an early
+  word the rest of the sentence reads differently (步行 for an early 不行).
+  Off: Return sends exactly what is shown.
 - `ShiftTogglesEnglish` — on: a lone Shift tap switches 中/英 inside Misstype
   (macOS behavior; mid-composition it opens an English run). Requires
   clearing fcitx5's AltTriggerKeys (below), because fcitx5 handles that key

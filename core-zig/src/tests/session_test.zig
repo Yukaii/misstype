@@ -1318,6 +1318,22 @@ test "a commit re-decides the settled words of the run being typed" {
     try expectRes(.{ .consumed = true, .commit = "不行到那裡去" }, try s.enter());
 }
 
+test "commit revision off commits exactly the preview" {
+    const s = try Harness.init(revise_rows);
+    defer s.deinit();
+    // The user setting, with the decoder margin as shipped: the pre-Part-15
+    // commit, byte for byte, and the same left context afterwards.
+    s.settings().commit_revision = false;
+    try s.typed(revise_keys);
+    try s.expectPreedit("不行到那裡去");
+    try expectRes(.{ .consumed = true, .commit = "不行到那裡去" }, try s.enter());
+    try t.expectEqualStrings("去", s.session.before_word[0..s.session.before_len]);
+    // Back on: the same keys revise again.
+    s.settings().commit_revision = true;
+    try s.typed(revise_keys);
+    try expectRes(.{ .consumed = true, .commit = "步行到那裡去" }, try s.enter());
+}
+
 test "a commit after a pick keeps what was picked" {
     const s = try Harness.init(revise_rows);
     defer s.deinit();

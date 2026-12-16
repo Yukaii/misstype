@@ -4375,3 +4375,25 @@ does not see that text before it lands. `docs/usage*.md` and
 `docs/architecture.md` say so. `MISSTYPE_COMMIT_REVISE_MARGIN=inf` (dev) or
 `commit_revise_margin = inf` restores the old commit exactly. There is no user
 setting.
+
+Follow-up (2026-12-16): user setting. Decision: keep commit revision, on by
+default, and let users turn it off. `Settings.commit_revision` (default true)
+gates `revisedCommit`. In the C ABI it is the named setting `commitRevision`
+(`misstype_engine_set_setting`, kept by `misstype_engine_set_settings` like
+`arrowsTurnPages`), so the settings struct layout is unchanged. Adapters:
+macOS General → Typing "Correct earlier words when sending"
+(`MisstypeCommitRevision`, ja / zh-Hans / zh-Hant strings); Linux
+`CommitRevision` in `misstype.conf` (fcitx5 page, IBus engine and setup tool,
+`misstypectl config`); wasm `commitRevision` (an `enable()` default, plus
+`setSetting`); Obsidian uses the default. `misstype-dev --no-commit-revision`
+turns it off for traces.
+
+Off reproduces the pre-Part-15 Session exactly. ReleaseFast `91ba759` (as built)
+and HEAD `--no-commit-revision` ran the same 109,804 `--session-batch --show`
+traces, with and without the word model: the 4,274 Part 13 toned cases, the
+36,864 slip / toneless / partial variants, and the 6,882 distinct typing_eval
+key sequences, also with `--mixed-english`. Committed text differed in 0 cases
+and per-key views in 0 cases. With the setting on, the same traces differ in
+1,254 / 27 / 26 commits (word model) and 326 / 9 / 9 (no word model), as
+measured above. Zig test `commit revision off commits exactly the preview`
+covers the same thing on a synthetic lexicon.
