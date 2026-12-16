@@ -188,6 +188,20 @@ class ZigToolTests(unittest.TestCase):
             # fixture still exercises the path.
             self.assertEqual(commit({"MISSTYPE_COMMIT_REVISE_MARGIN": "inf"}), fixture["settled_preview"])
 
+    def test_shift_space_and_auto_space_fixture(self):
+        fixture = json.loads((FIXTURES / "shift-space-auto-space.json").read_text(encoding="utf-8"))
+        import os
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "lexicon.tsv").write_text("\n".join(fixture["lexicon"]) + "\n", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MISSTYPE_")}
+            env["MISSTYPE_RESOURCES"] = directory
+            for case in fixture["cases"]:
+                out = subprocess.run([str(misstype_dev.BIN), "--session-trace", case["keys"], *case["flags"]],
+                                     capture_output=True, text=True, check=True, env=env).stdout
+                final = next(line.split("\t", 1)[1] for line in out.splitlines() if line.startswith("final\t"))
+                self.assertEqual(final, case["final"], case)
+
 
 class MoreToolTests(unittest.TestCase):
     def test_parse_evidence_keeps_tones_attached(self):

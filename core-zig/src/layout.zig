@@ -37,13 +37,14 @@ pub const Layout = struct {
                 if (!try b.closeBody(null, false)) return null;
             }
             const is_space = key.isSpace();
-            if (key == .latin or key == .literal or (is_space and b.body.items.len == 0)) {
+            // A gap ends a pending body toneless, then separates.
+            if (key == .latin or key == .literal or key == .gap or (is_space and b.body.items.len == 0)) {
                 if (!try b.closeBody(null, false)) return null;
                 b.offsets[index] = b.pos;
                 b.pos += switch (key) {
                     .latin => 1,
                     .literal => |l| unicode.utf16Len(@import("punctuation.zig").literals[l]),
-                    .key => 1,
+                    .key, .gap => 1,
                 };
                 if (is_space) continue;
                 // A Latin word is a run of letters/digits; anything else is a

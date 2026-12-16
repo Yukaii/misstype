@@ -90,6 +90,9 @@ public struct SessionSettings: Equatable, Sendable {
     /// With no pick, a commit may re-decide settled words of the sentence
     /// being typed; off = Return commits exactly what is shown.
     public var commitRevision: Bool
+    /// A space where Chinese meets a Latin run (Shift tap) within the
+    /// composition, both ways; off by default (core `Settings.auto_space`).
+    public var autoSpace: Bool
 
     public var fuzzyRepair: Bool { repairStrength != .off }
 
@@ -103,7 +106,8 @@ public struct SessionSettings: Equatable, Sendable {
                 cursorCandidates: CursorCandidates = .covering,
                 channelLearning: Bool = false,
                 arrowsTurnPages: Bool = false,
-                commitRevision: Bool = true) {
+                commitRevision: Bool = true,
+                autoSpace: Bool = false) {
         self.repairStrength = repairStrength
         self.toneTolerance = toneTolerance
         self.candidateKeys = candidateKeys
@@ -119,5 +123,6 @@ public struct SessionSettings: Equatable, Sendable {
         self.channelLearning = channelLearning
         self.arrowsTurnPages = arrowsTurnPages
         self.commitRevision = commitRevision
+        self.autoSpace = autoSpace
     }
 }

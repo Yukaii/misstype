@@ -17,6 +17,9 @@ pub const Key = union(enum) {
     latin: u8,
     /// CJK punctuation (index into `punctuation.literals`).
     literal: punctuation.Literal,
+    /// A space that is text, never a tone: it ends a pending syllable
+    /// toneless and separates like a space after a complete one.
+    gap: Gap,
 
     pub fn eql(a: Key, b: Key) bool {
         return std.meta.eql(a, b);
@@ -30,8 +33,13 @@ pub const Key = union(enum) {
         return self == .key and keyboard.isTone(self.key);
     }
 
+    /// Space key or gap (whichever way it reads before a pending syllable).
     pub fn isSpace(self: Key) bool {
-        return self == .key and self.key == ' ';
+        return (self == .key and self.key == ' ') or self == .gap;
+    }
+
+    pub fn isAutoGap(self: Key) bool {
+        return self == .gap and self.gap == .auto;
     }
 
     pub fn literalText(self: Key) ?[]const u8 {
@@ -51,6 +59,7 @@ pub const Key = union(enum) {
                 break :blk buf;
             },
             .literal => |i| punctuation.literals[i],
+            .gap => |g| if (g == .auto) "" else " ",
             .key => |k| keyboard.symbol(k) orelse keyboard.tone(k) orelse blk: {
                 buf[0] = k;
                 break :blk buf;
@@ -58,6 +67,11 @@ pub const Key = union(enum) {
         };
     }
 };
+
+/// Where a `Key.gap` came from: Space pressed in an open Latin run
+/// (`typed`), or the auto-space setting at a Chinese/English boundary
+/// (`auto`, left out of `rawPhonetic` and dropped with the key it preceded).
+pub const Gap = enum(u8) { typed, auto };
 
 /// Printable non-space ASCII text that appends verbatim inside a Latin run.
 pub fn isLatinChar(c: u8) bool {
@@ -154,7 +168,7 @@ pub const Composition = struct {
             if (self.caret == index and pending.items.len > 0) {
                 try complete.append(gpa, .{ .keys = try pending.toOwnedSlice(gpa), .tone = null });
             }
-            if (key == .latin or key == .literal) {
+            if (key == .latin or key == .literal or key == .gap) {
                 if (pending.items.len > 0) {
                     try complete.append(gpa, .{ .keys = try pending.toOwnedSlice(gpa), .tone = null });
                 }
@@ -203,6 +217,11 @@ pub const Composition = struct {
                     try S.flushLatin(&out, &latin, gpa);
                     try out.append(gpa, .{ .punct = punctuation.literals[i] });
                 },
+                .gap => {
+                    try S.flushPending(&out, &pending, gpa);
+                    try S.flushLatin(&out, &latin, gpa);
+                    try out.append(gpa, .{ .punct = " " });
+                },
                 .key => |k| {
                     if (k == ' ') {
                         try S.flushLatin(&out, &latin, gpa);
@@ -242,7 +261,7 @@ pub const Composition = struct {
         for (self.raw_keys.items, 0..) |key, index| {
             if (self.caret == index) pending = 0;
             switch (key) {
-                .latin, .literal => pending = 0,
+                .latin, .literal, .gap => pending = 0,
                 .key => |k| {
                     if (keyboard.isTone(k)) pending = 0 else pending += 1;
                 },
@@ -271,6 +290,12 @@ pub const Composition = struct {
     pub fn appendSpace(self: *Composition, gpa: Allocator) !bool {
         if (self.raw_keys.items.len >= max_keys) return false;
         try self.raw_keys.append(gpa, .{ .key = ' ' });
+        return true;
+    }
+
+    pub fn appendGap(self: *Composition, gpa: Allocator, gap: Gap) !bool {
+        if (self.raw_keys.items.len >= max_keys) return false;
+        try self.raw_keys.append(gpa, .{ .gap = gap });
         return true;
     }
 
@@ -389,7 +414,7 @@ pub const Composition = struct {
         const list = &self.raw_keys;
         if (list.items.len == 0) return;
         const last = list.items[list.items.len - 1];
-        if (last == .literal or last == .latin) {
+        if (last == .literal or last == .latin or last == .gap) {
             _ = list.pop();
             self.fixCaret();
             return;
@@ -397,7 +422,7 @@ pub const Composition = struct {
         if (last.isTone()) _ = list.pop();
         while (list.items.len > 0) {
             const key = list.items[list.items.len - 1];
-            if (key.isTone() or key == .literal or key == .latin) break;
+            if (key.isTone() or key == .literal or key == .latin or key == .gap) break;
             _ = list.pop();
         }
         self.fixCaret();
@@ -431,6 +456,54 @@ pub const Composition = struct {
         while (start > 0 and items[start - 1].isLatinWord()) start -= 1;
         self.raw_keys.shrinkRetainingCapacity(start);
         self.fixCaret();
+    }
+
+    /// Auto-space boundary: `next` is a Latin letter/digit right after a
+    /// key that reads as Chinese (a Zhuyin symbol, or a tone, Space-as-tone
+    /// 1 included), or a Zhuyin symbol right after a Latin letter/digit.
+    /// Punctuation, spaces and gaps on either side never qualify.
+    pub fn autoGapFits(before: []const Key, next: Key) bool {
+        if (before.len == 0) return false;
+        const last = before[before.len - 1];
+        if (next.isLatinWord()) return endsChinese(before);
+        return next.isSymbol() and last.isLatinWord();
+    }
+
+    fn endsChinese(keys_: []const Key) bool {
+        const last = keys_[keys_.len - 1];
+        if (last.isSymbol()) return true;
+        if (!last.isTone()) return false;
+        // Space is tone 1 only when it closes a pending syllable.
+        return last.key != ' ' or (keys_.len >= 2 and keys_[keys_.len - 2].isSymbol());
+    }
+
+    /// Insert an auto gap before raw key `index` when it sits on a
+    /// boundary (see `autoGapFits`) that has none yet.
+    pub fn insertAutoGap(self: *Composition, gpa: Allocator, index: usize) !bool {
+        const items = self.raw_keys.items;
+        if (index == 0 or index >= items.len or items.len >= max_keys) return false;
+        if (!autoGapFits(items[0..index], items[index])) return false;
+        try self.raw_keys.insert(gpa, index, .{ .gap = .auto });
+        if (self.caret) |at| if (at >= index) {
+            self.caret = at + 1;
+        };
+        return true;
+    }
+
+    /// Drop auto gaps no longer on a boundary (the key they preceded was
+    /// erased, or a neighbour changed). True when any was dropped.
+    pub fn dropStrayAutoGaps(self: *Composition) bool {
+        var dropped = false;
+        var i = self.raw_keys.items.len;
+        while (i > 0) {
+            i -= 1;
+            const items = self.raw_keys.items;
+            if (!items[i].isAutoGap()) continue;
+            if (i + 1 < items.len and autoGapFits(items[0..i], items[i + 1])) continue;
+            self.removeKeys(i, i + 1);
+            dropped = true;
+        }
+        return dropped;
     }
 
     /// Drop the first `count` raw keys (a head that was committed).

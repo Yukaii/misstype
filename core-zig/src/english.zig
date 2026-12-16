@@ -391,7 +391,7 @@ fn letter(key: Key) ?Letter {
     return switch (key) {
         .key => |k| if (std.ascii.isLower(k)) .{ .char = k, .latin = false } else null,
         .latin => |c| if (std.ascii.isAlphabetic(c)) .{ .char = std.ascii.toLower(c), .latin = true } else null,
-        .literal => null,
+        .literal, .gap => null,
     };
 }
 
@@ -602,6 +602,7 @@ const Hypotheses = struct {
             } else switch (key) {
                 .latin => |ch| _ = try c.appendLatin(sa, &.{ch}),
                 .literal => |l| _ = try c.appendLiteral(sa, @import("punctuation.zig").literals[l]),
+                .gap => |g| _ = try c.appendGap(sa, g),
                 .key => |k| {
                     if (k == ' ') {
                         _ = try c.appendSpace(sa);

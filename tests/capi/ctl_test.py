@@ -119,6 +119,7 @@ class CtlTests(unittest.TestCase):
         self.assertEqual(self.read(self.conf), 'RepairStrength=Light\nCursorCandidates=EndingAt\n')
         self.assertEqual(self.ctl('config', 'list', '--file', self.conf), 0)
         self.assertIn('MixedEnglish=False  (default)', self.out, 'defaults follow macOS')
+        self.assertIn('AutoSpace=False  (default)', self.out)
         self.assertIn('CandidatesPerPage=8  (default)', self.out)
 
     def test_config_accepts_ten_number_keys(self):

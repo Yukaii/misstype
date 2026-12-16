@@ -1,0 +1,17 @@
+{
+  "note": "Synthetic. A Space typed after a Shift tap (or ` ) over a pending syllable is a literal space, not tone 1: ㄐㄧㄢ stays toneless and 見 wins, where Space straight after the keys still marks tone 1 (間). With --auto-space a space separates Chinese from a Shift-tap Latin run both ways, never doubled and never next to punctuation. Maintainer repro with the app resources and word model: `ji3ru0⇧ hello --mixed-english` gave 我間hello, now 我見 hello.",
+  "lexicon": ["ㄨㄛˇ\t我\t-4", "ㄐㄧㄢ\t間\t-7", "ㄐㄧㄢˋ\t見\t-4"],
+  "cases": [
+    {"keys": "ji3ru0 ", "flags": [], "final": "我間"},
+    {"keys": "ji3ru0⇧ ok", "flags": [], "final": "我見 ok"},
+    {"keys": "ji3ru04⇧ ok", "flags": [], "final": "我見 ok"},
+    {"keys": "ji3ru0` ok", "flags": [], "final": "我見 ok"},
+    {"keys": "ji3ru0⇧ok⇧ji3", "flags": [], "final": "我見ok我"},
+    {"keys": "ji3ru0⇧ok⇧ji3", "flags": ["--auto-space"], "final": "我見 ok 我"},
+    {"keys": "ji3ru0⇧ ok ⇧ji3", "flags": ["--auto-space"], "final": "我見 ok 我"},
+    {"keys": "ji3⇧2⇧ru04", "flags": ["--auto-space"], "final": "我 2 見"},
+    {"keys": "ji3⇧ok.⇧ji3", "flags": ["--auto-space"], "final": "我 ok.我"},
+    {"keys": "ji3，⇧ok", "flags": ["--auto-space"], "final": "我，ok"},
+    {"keys": "ji3⇧o⌫", "flags": ["--auto-space"], "final": "我"}
+  ]
+}

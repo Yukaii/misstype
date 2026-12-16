@@ -23,6 +23,9 @@ final class GeneralPane: SettingsPane {
             toggleRow(L("Recognize English words while typing"),
                       detail: L("Experimental. Keys that spell an English word (typos included) are offered as English without switching modes. Slower on long mixed sentences."),
                       key: "MisstypeMixedEnglish"),
+            toggleRow(L("Add a space between Chinese and English"),
+                      detail: L("When you switch to English with a Shift tap and back, a space separates it from the Chinese unless you typed one. Never next to punctuation."),
+                      key: "MisstypeAutoSpace"),
         ])
         group(L("Syllable cursor"), rows: [
             row(L("Candidates at the cursor"),

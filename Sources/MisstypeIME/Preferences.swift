@@ -38,6 +38,7 @@ enum MisstypePrefs {
             "MisstypeReturnConfirmsSelection": true,
             "MisstypeCommitRevision": true,
             "MisstypeMixedEnglish": false,
+            "MisstypeAutoSpace": false,
             "MisstypeCandidatesPerPage": SelectionKeys.defaultPageSize,
             "MisstypeKeyBindings": "",
             "MisstypeCursorCandidates": CursorCandidates.covering.rawValue,
@@ -223,7 +224,8 @@ enum MisstypePrefs {
                         cursorCandidates: cursorCandidates,
                         channelLearning: channelLearning,
                         arrowsTurnPages: UserDefaults.standard.bool(forKey: "MisstypeCandidateGrid"),
-                        commitRevision: commitRevision)
+                        commitRevision: commitRevision,
+                        autoSpace: UserDefaults.standard.bool(forKey: "MisstypeAutoSpace"))
     }
 }
 

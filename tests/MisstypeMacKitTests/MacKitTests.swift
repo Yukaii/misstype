@@ -68,6 +68,11 @@ final class MacKitTests: XCTestCase {
         XCTAssertFalse(SessionSettings(commitRevision: false).commitRevision)
     }
 
+    func testAutoSpaceDefaultsOff() {
+        XCTAssertFalse(SessionSettings().autoSpace)
+        XCTAssertTrue(SessionSettings(autoSpace: true).autoSpace)
+    }
+
     // MARK: Candidate rows and the trace caret (port of CoreTests)
 
     func testCandidateDisplayShowsWhereRowsDiffer() {

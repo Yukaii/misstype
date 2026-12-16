@@ -317,6 +317,7 @@ export fn misstype_engine_set_settings(engine_: ?*Engine, settings_: ?*const CSe
     s.channel_learning = previous.channel_learning;
     s.arrows_turn_pages = previous.arrows_turn_pages;
     s.commit_revision = previous.commit_revision;
+    s.auto_space = previous.auto_space;
     s.candidate_keys = previous.candidate_keys;
     engine.settings = s;
     engine.setCandidateKeys(span(c.candidate_keys) orelse session_mod.default_keys) catch {};
@@ -986,12 +987,13 @@ fn loadWordModel(decoder: *core.Lexicon, model: []const u8, weight: f64) bool {
 ///   arrowsTurnPages (Left/Right page an armed multi-page list; grid panels)
 ///   commitRevision (default 1: with no pick, a commit may re-decide settled
 ///   words of the run being typed; 0 = commit exactly what is shown)
+///   autoSpace (default 0: 1 = a space where Chinese meets a Latin run)
 export fn misstype_engine_set_setting(engine_: ?*Engine, name_: ?[*:0]const u8, value: i32) callconv(.c) i32 {
     const engine = engine_ orelse return 0;
     const name = span(name_) orelse return 0;
     const s = &engine.settings;
     const on = value != 0;
-    const Flag = enum { autoShowCandidates, returnConfirmsSelection, shiftToggle, userLearning, channelLearning, mixedEnglish, toneTolerance, pageSize, autoCommitSyllables, repairStrength, shiftTapLimitMs, arrowsTurnPages, commitRevision };
+    const Flag = enum { autoShowCandidates, returnConfirmsSelection, shiftToggle, userLearning, channelLearning, mixedEnglish, toneTolerance, pageSize, autoCommitSyllables, repairStrength, shiftTapLimitMs, arrowsTurnPages, commitRevision, autoSpace };
     switch (std.meta.stringToEnum(Flag, name) orelse return 0) {
         .autoShowCandidates => s.auto_show_candidates = on,
         .returnConfirmsSelection => s.return_confirms_selection = on,
@@ -1012,6 +1014,7 @@ export fn misstype_engine_set_setting(engine_: ?*Engine, name_: ?[*:0]const u8, 
         .shiftTapLimitMs => engine.shift_tap.tap_time_limit = @as(f64, @floatFromInt(@max(0, value))) / 1000,
         .arrowsTurnPages => s.arrows_turn_pages = on,
         .commitRevision => s.commit_revision = on,
+        .autoSpace => s.auto_space = on,
     }
     return 1;
 }

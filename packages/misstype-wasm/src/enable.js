@@ -28,6 +28,7 @@ const DEFAULT_SETTINGS = {
   userLearning: true,
   channelLearning: false,
   commitRevision: true,
+  autoSpace: false,
 };
 
 const MIRRORED = [
@@ -127,7 +128,8 @@ function insertText(el, text) {
  * @param {object} [options.settings] pageSize (4–10), shiftToggle, returnConfirmsSelection, autoShowCandidates,
  *   userLearning (remember explicit picks, default on), channelLearning (learn typing slips, experimental, default off),
  *   commitRevision (default on: with no pick, a commit may correct an early word the rest of the sentence reads
- *   differently; off = commit exactly what is shown).
+ *   differently; off = commit exactly what is shown),
+ *   autoSpace (a space where Chinese meets English typed after a Shift tap, default off).
  * @param {"vertical"|"horizontal"} [options.layout]
  * @param {"auto"|"light"|"dark"} [options.theme]
  * @param {string|null} [options.storageKey] localStorage key for the user dictionary (`null`: keep it in memory only).
@@ -406,6 +408,7 @@ export async function enable(options = {}) {
     },
     /** Changes a decoder setting (`pageSize`, `shiftToggle`, `returnConfirmsSelection`, `autoShowCandidates`,
      *  `userLearning`, `channelLearning`, `commitRevision`). */
+     *  `userLearning`, `channelLearning`, `autoSpace`). */
     setSetting(name, value) {
       settings[name] = value;
       ime.setSetting(name, value);

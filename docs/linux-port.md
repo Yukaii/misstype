@@ -561,7 +561,8 @@ Landed 2026-10-04 (macOS Settings parity, except About):
   `MisstypeConfig` (`engine.cpp`), so fcitx5-configtool and the KDE/GNOME
   input-method settings draw the page. Keys: `RepairStrength`
   (Off/Light/Standard/Strong), `ToneTolerance`, `UserLearning`,
-  `ChannelLearning`, `MixedEnglish`, `AutoShowCandidates`,
+  `ChannelLearning`, `MixedEnglish`, `AutoSpace` (default off, added
+  2026-12-16), `AutoShowCandidates`,
   `ReturnConfirmsSelection`, `CommitRevision` (default on: with no pick,
   Return may re-decide settled words; off = commit exactly what is shown),
   `CandidateKeys`, `CandidatesPerPage` (4–10),
