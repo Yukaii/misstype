@@ -154,6 +154,41 @@ class ZigToolTests(unittest.TestCase):
             self.assertIn("鈺", texts)
 
 
+    @unittest.skipUnless(
+        (misstype_dev.ROOT / ".cache/mcbopomofo/lexicon.tsv").exists()
+        and (misstype_dev.ROOT / "Resources/word_model.bin").read_bytes()[:4] == b"MSTL",
+        "needs the prepared lexicon and the word model (git lfs pull)",
+    )
+    def test_return_commits_the_full_decode_over_a_settled_word(self):
+        import os
+        import subprocess
+        fixture = json.loads((FIXTURES / "commit-revises-settled.json").read_text(encoding="utf-8"))
+        root = misstype_dev.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            res = Path(directory)
+            for f in (".cache/mcbopomofo/lexicon.tsv", ".cache/mcbopomofo/toneless.tsv",
+                      ".cache/frequencywords/english.tsv", "Resources/local_phrases.tsv",
+                      "Resources/homophone.bin", "Resources/place_names.tsv"):
+                if (root / f).exists():
+                    (res / Path(f).name).symlink_to(root / f)
+            env = dict(os.environ, MISSTYPE_RESOURCES=str(res),
+                       MISSTYPE_WORD_LM=str(root / "Resources/word_model.bin"), MISSTYPE_WORD_LM_WEIGHT="0.5")
+            env.pop("MISSTYPE_COMMIT_REVISE_MARGIN", None)
+
+            def commit(extra):
+                out = subprocess.run([str(misstype_dev.BIN), "--session-batch", "-"], input=fixture["keys"] + "⏎\n",
+                                     capture_output=True, text=True, check=True, env=dict(env, **extra)).stdout
+                return json.loads(out)["final"]
+
+            top = subprocess.run([str(misstype_dev.BIN), "--decode", fixture["keys"]], capture_output=True,
+                                 text=True, check=True, env=env).stdout.splitlines()[1].split("\t")[0]
+            self.assertEqual(top, fixture["commit"])
+            self.assertEqual(commit({}), fixture["commit"])
+            # Without the revision the settled preview is what commits: the
+            # fixture still exercises the path.
+            self.assertEqual(commit({"MISSTYPE_COMMIT_REVISE_MARGIN": "inf"}), fixture["settled_preview"])
+
+
 class MoreToolTests(unittest.TestCase):
     def test_parse_evidence_keeps_tones_attached(self):
         bases = {"ㄋㄧ", "ㄏㄠ", "ㄗㄠ", "ㄕㄤ"}

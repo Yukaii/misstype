@@ -4,7 +4,7 @@
 //!   misstype-dev --decode KEYS [--align] [--segment A:B] [--lock=KEY=TEXT ...]
 //!                [--user-lexicon PATH] [--replay EXPECTED [--learn-out PATH]]
 //!   misstype-dev --session-trace KEYS [--auto-commit N] [--show] [--mixed-english]
-//!                [--repair-strength off|light|standard|strong]
+//!                [--repair-strength off|light|standard|strong] [--no-commit-revision]
 //!                [--user-lexicon PATH] [--user-dictionary PATH] [--channel PATH]
 //!   misstype-dev --session-batch FILE|- [--carry] [--learned-out PATH] [same trace flags]
 //!   misstype-dev --build-mode     (Debug, ReleaseFast, ...: latency is only
@@ -115,6 +115,9 @@ const Cli = struct {
         if (std.c.getenv("MISSTYPE_SETTLE_SINGLE_EXTRA")) |n|
             lexicon.settle_single_extra = try std.fmt.parseInt(usize, std.mem.span(n), 10);
         if (std.c.getenv("MISSTYPE_SETTLE_REPAIRED") != null) lexicon.settle_requires_clean = false;
+        if (std.c.getenv("MISSTYPE_NO_SETTLE") != null) lexicon.settle_enabled = false;
+        if (std.c.getenv("MISSTYPE_COMMIT_REVISE_MARGIN")) |m|
+            lexicon.commit_revise_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
         if (std.c.getenv("MISSTYPE_NO_COMMITTED_CONTEXT") != null) lexicon.committed_context = false;
         if (std.c.getenv("MISSTYPE_COMMITTED_PLAIN") != null) lexicon.committed_boundary = false;
         if (std.c.getenv("MISSTYPE_LEARN_ACROSS_SPLITS") != null) lexicon.learning_keeps_syllables = false;
@@ -867,6 +870,8 @@ fn traceEngine(cli: Cli) !*session_mod.Engine {
         .auto_show_candidates = false,
         .return_confirms_selection = true,
         .mixed_english = cli.flag("--mixed-english"),
+        // The user setting (default on); off = Return commits the preview.
+        .commit_revision = !cli.flag("--no-commit-revision"),
     };
     if (cli.value("--auto-commit")) |n| engine.settings.auto_commit_syllables = std.fmt.parseInt(usize, n, 10) catch 24;
     if (cli.value("--repair-strength")) |name|

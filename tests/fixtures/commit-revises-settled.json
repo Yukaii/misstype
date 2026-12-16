@@ -1,0 +1,6 @@
+{
+  "note": "Synthetic sentence (accuracy series Part 15, docs/lab-notebook.md 2026-12-15). App resources with the word model at weight 0.5. While typing, the preview settles 他在三 (an early 在 three syllables back); the full decode of the same keys reads 他再三. Return with no pick must commit the full decode; with MISSTYPE_COMMIT_REVISE_MARGIN=inf it commits the settled preview.",
+  "keys": "w8 y94n0 fu;62ul40 fm062u4u ",
+  "commit": "他再三強調安全第一",
+  "settled_preview": "他在三強調安全第一"
+}

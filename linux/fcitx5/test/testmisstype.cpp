@@ -138,6 +138,7 @@ void runAll(Instance &instance) {
         expect("MixedEnglish", "False");
         expect("AutoShowCandidates", "False");
         expect("ReturnConfirmsSelection", "True");
+        expect("CommitRevision", "True");
         expect("CandidatesPerPage", "8");
         expect("CursorCandidates", "Covering");
         pass("LR6");

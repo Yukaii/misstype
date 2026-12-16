@@ -27,6 +27,7 @@ const DEFAULT_SETTINGS = {
   autoShowCandidates: true,
   userLearning: true,
   channelLearning: false,
+  commitRevision: true,
 };
 
 const MIRRORED = [
@@ -124,7 +125,9 @@ function insertText(el, text) {
  * @param {(loaded: number, total: number) => void} [options.onProgress] Download progress of `word_model.bin`.
  * @param {string} [options.selector] Which elements to enable (default: text fields and contenteditable).
  * @param {object} [options.settings] pageSize (4–10), shiftToggle, returnConfirmsSelection, autoShowCandidates,
- *   userLearning (remember explicit picks, default on), channelLearning (learn typing slips, experimental, default off).
+ *   userLearning (remember explicit picks, default on), channelLearning (learn typing slips, experimental, default off),
+ *   commitRevision (default on: with no pick, a commit may correct an early word the rest of the sentence reads
+ *   differently; off = commit exactly what is shown).
  * @param {"vertical"|"horizontal"} [options.layout]
  * @param {"auto"|"light"|"dark"} [options.theme]
  * @param {string|null} [options.storageKey] localStorage key for the user dictionary (`null`: keep it in memory only).
@@ -402,7 +405,7 @@ export async function enable(options = {}) {
       sync();
     },
     /** Changes a decoder setting (`pageSize`, `shiftToggle`, `returnConfirmsSelection`, `autoShowCandidates`,
-     *  `userLearning`, `channelLearning`). */
+     *  `userLearning`, `channelLearning`, `commitRevision`). */
     setSetting(name, value) {
       settings[name] = value;
       ime.setSetting(name, value);

@@ -36,6 +36,7 @@ enum MisstypePrefs {
             "MisstypeAutoCommitSyllables": 24,
             "MisstypeAutoShowCandidates": false,
             "MisstypeReturnConfirmsSelection": true,
+            "MisstypeCommitRevision": true,
             "MisstypeMixedEnglish": false,
             "MisstypeCandidatesPerPage": SelectionKeys.defaultPageSize,
             "MisstypeKeyBindings": "",
@@ -141,6 +142,14 @@ enum MisstypePrefs {
         set { UserDefaults.standard.set(newValue, forKey: "MisstypeReturnConfirmsSelection") }
     }
 
+    /// With no pick, Return may re-decide settled words of the sentence
+    /// being typed (Zig `Settings.commit_revision`); off = Return sends
+    /// exactly what is shown.
+    static var commitRevision: Bool {
+        get { UserDefaults.standard.bool(forKey: "MisstypeCommitRevision") }
+        set { UserDefaults.standard.set(newValue, forKey: "MisstypeCommitRevision") }
+    }
+
     /// Bare keys that spell an English word (or a one-letter typo of one) are
     /// offered as English and adopted when clearly better than the Chinese
     /// reading. Default off until it has been checked on real typing; needs
@@ -213,7 +222,8 @@ enum MisstypePrefs {
                         keyBindings: keyBindings,
                         cursorCandidates: cursorCandidates,
                         channelLearning: channelLearning,
-                        arrowsTurnPages: UserDefaults.standard.bool(forKey: "MisstypeCandidateGrid"))
+                        arrowsTurnPages: UserDefaults.standard.bool(forKey: "MisstypeCandidateGrid"),
+                        commitRevision: commitRevision)
     }
 }
 

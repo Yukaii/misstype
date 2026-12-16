@@ -285,6 +285,17 @@ pub const Lexicon = struct {
     /// the whole input no longer prefers (2026-12-08, lab notebook).
     /// false = the old rule (`MISSTYPE_SETTLE_REPAIRED`).
     settle_requires_clean: bool = true,
+    /// Measurement switch: false = the session never settles (no automatic
+    /// pins hold earlier words; the commit then equals a full decode).
+    /// `MISSTYPE_NO_SETTLE`, accuracy series Part 15.
+    settle_enabled: bool = true,
+    /// A commit re-decodes the run being typed without its settled pins
+    /// and takes that reading when it beats the shown one by at least this
+    /// many nats (inf = never; `MISSTYPE_COMMIT_REVISE_MARGIN`). Settling
+    /// keeps the list stable while typing; the commit is the "decode later"
+    /// step. Never after any pick; pins of earlier runs stay
+    /// (`Session.revisedCommit`, lab notebook 2026-12-15).
+    commit_revise_margin: f64 = 1.0,
     /// The session scores a composition's first word after the word it
     /// last committed (`Session.before`); false = after sentence start, as
     /// before 2026-12-08 (`MISSTYPE_NO_COMMITTED_CONTEXT`). Read only with

@@ -280,6 +280,9 @@ int32_t misstype_engine_load_word_model(misstype_engine *engine, const uint8_t *
  * channelLearning mixedEnglish toneTolerance pageSize autoCommitSyllables
  * repairStrength (0 off .. 3 strong) shiftTapLimitMs
  * arrowsTurnPages (Left/Right page an armed multi-page list, for grid panels;
+ * misstype_engine_set_settings keeps it)
+ * commitRevision (default 1: with no pick, a commit may re-decide settled
+ * words of the run being typed; 0 = Return commits exactly what is shown;
  * misstype_engine_set_settings keeps it). */
 int32_t misstype_engine_set_setting(misstype_engine *engine, const char *name, int32_t value);
 

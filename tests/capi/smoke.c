@@ -618,6 +618,8 @@ void run_v3(const char *res) {
     ASSERT(eng, "engine from data");
     ASSERT(misstype_engine_set_setting(eng, "pageSize", 5) == 1, "known setting");
     ASSERT(misstype_engine_set_setting(eng, "noSuchSetting", 1) == 0, "unknown setting");
+    ASSERT(misstype_engine_set_setting(eng, "commitRevision", 0) == 1, "commitRevision is a setting");
+    ASSERT(misstype_engine_set_setting(eng, "commitRevision", 1) == 1, "commitRevision back on");
     misstype_session *s = misstype_session_new(eng);
     const char *codes[] = {"KeyS", "KeyU", "Digit3", "KeyC", "KeyL", "Digit3"};
     const char *texts[] = {"s", "u", "3", "c", "l", "3"};

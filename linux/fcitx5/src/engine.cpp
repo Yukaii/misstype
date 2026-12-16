@@ -50,6 +50,8 @@ FCITX_CONFIGURATION(
     fcitx::Option<bool> autoShowCandidates{this, "AutoShowCandidates", "Show candidates automatically", false};
     fcitx::Option<bool> returnConfirmsSelection{this, "ReturnConfirmsSelection",
                                                 "Return confirms the selected candidate", true};
+    fcitx::Option<bool> commitRevision{this, "CommitRevision",
+                                       "Correct earlier words when Return sends with no pick", true};
     fcitx::Option<std::string> candidateKeys{this, "CandidateKeys", "Selection keys", "asdfghjkl;"};
     fcitx::Option<int, fcitx::IntConstrain> candidatesPerPage{this, "CandidatesPerPage", "Candidates per page", 8,
                                                               fcitx::IntConstrain(4, 10)};
@@ -285,6 +287,7 @@ private:
         misstype_engine_set_settings(engine_, &settings);
         misstype_engine_set_repair_strength(engine_, strength);
         misstype_engine_set_channel_learning(engine_, *config_.channelLearning);
+        misstype_engine_set_setting(engine_, "commitRevision", *config_.commitRevision ? 1 : 0);
     }
 
     static std::string resourcesDir() {

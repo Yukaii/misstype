@@ -14,6 +14,9 @@ test("packaged wrapper loads assets, preserves page size, and drains commits onc
   });
   ime.setSetting("pageSize", 6);
   ime.setSetting("autoShowCandidates", true);
+  // The same C ABI switch as the desktop IMEs (misstype.h).
+  assert.equal(ime.setSetting("commitRevision", false), true);
+  assert.equal(ime.setSetting("commitRevision", true), true);
   for (const key of "su3cl3") {
     const code = /[0-9]/.test(key) ? `Digit${key}` : `Key${key.toUpperCase()}`;
     assert.equal(ime.key(code, key), true);

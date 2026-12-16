@@ -195,6 +195,56 @@ def export_msnm(model: CharLM, chars: list[str], out_path: Path):
     print(f"Exported MSNM v1 -> {out_path} ({len(buf):,} bytes, {len(buf)/1e6:.2f} MB)", flush=True)
 
 
+def import_msnm(path: Path, max_seq: int = 64) -> tuple[CharLM, list[str]]:
+    """Load an MSNM v1 file as a float CharLM (per-row int8 dequantized).
+
+    Re-exporting the result reproduces the input bytes: each row's max |w| is
+    exactly 127 * scale, so re-quantizing finds the same scale and codes. Use
+    it to continue training from a shipped reranker whose float checkpoint
+    was not kept.
+    """
+    data = path.read_bytes()
+    magic, ver, vocab, head, ncl, d, n_layers, n_heads, d_ff = struct.unpack_from("<4sIIIIIIII", data, 0)
+    if magic != b"MSNM" or ver != 1:
+        raise ValueError(f"{path} is not MSNM v1")
+    off = 36
+    cps = np.frombuffer(data, dtype="<u4", count=vocab - 4, offset=off)
+    off += 4 * (vocab - 4)
+    chars = [chr(c) for c in cps]
+
+    def take_q(rows: int, cols: int) -> mx.array:
+        nonlocal off
+        q = np.frombuffer(data, dtype=np.int8, count=rows * cols, offset=off).reshape(rows, cols)
+        off += rows * cols
+        s = np.frombuffer(data, dtype="<f4", count=rows, offset=off)
+        off += 4 * rows
+        return mx.array(q.astype(np.float32) * s[:, None])
+
+    def take_f(n: int) -> mx.array:
+        nonlocal off
+        v = np.frombuffer(data, dtype="<f4", count=n, offset=off).astype(np.float32)
+        off += 4 * n
+        return mx.array(v)
+
+    model = CharLM(vocab, head, ncl, d, n_layers, n_heads, d_ff, max_seq=max_seq)
+    model.emb = take_q(vocab, d)
+    model.w_cls = take_q(ncl, d)
+    model.b_tok = take_f(vocab)
+    model.b_cls = take_f(ncl)
+    model.g_final = take_f(d)
+    for blk in model.blocks:
+        blk.g_attn = take_f(d)
+        blk.w_qkv = take_q(3 * d, d)
+        blk.w_o = take_q(d, d)
+        blk.g_ffn = take_f(d)
+        blk.w_f1 = take_q(d_ff, d)
+        blk.w_f2 = take_q(d, d_ff)
+    if off != len(data):
+        raise ValueError(f"{path}: {len(data) - off} trailing bytes")
+    mx.eval(model.parameters())
+    return model, chars
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--vocab", type=Path, default=Path(".cache/tw_corpus/char_vocab.json"))

@@ -17,6 +17,7 @@ pub const settings = [_]Setting{
     .{ .key = "MixedEnglish", .fallback = "False", .summary = "Recognize English words while typing", .kind = .boolean },
     .{ .key = "AutoShowCandidates", .fallback = "False", .summary = "Show candidates automatically", .kind = .boolean },
     .{ .key = "ReturnConfirmsSelection", .fallback = "True", .summary = "Return confirms the selected candidate", .kind = .boolean },
+    .{ .key = "CommitRevision", .fallback = "True", .summary = "Correct earlier words when Return sends with no pick", .kind = .boolean },
     .{ .key = "CandidateKeys", .fallback = core.session.default_keys, .summary = "Selection keys", .kind = .string },
     .{ .key = "CandidatesPerPage", .fallback = "8", .summary = "Candidates per page", .kind = .{ .integer = .{ .lo = 4, .hi = 10 } } },
     .{ .key = "CursorCandidates", .fallback = "Covering", .summary = "Words listed at the syllable cursor", .kind = .{ .choice = &.{ "Covering", "EndingAt", "BeginningAt" } } },

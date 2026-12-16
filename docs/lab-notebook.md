@@ -4018,3 +4018,382 @@ same-input `Session.livePreview` memo; and (5) `neural_lm` batching up to
 
 
 
+
+## Toned homophone errors: ranking or search? (accuracy series Part 13, 2026-12-15)
+
+Diagnosis only, on `fa4a59e`. No decoder, model or default changed.
+Question: when a clean toned sentence committed with Return (no picks) is
+wrong, is the reference among the candidates but outranked (ranking), or
+missing (search / lexicon)? The sealed v6 figures quoted for this question
+(`@1/@4/@16 = 1449/1675/1774`) are `bare/clean`, i.e. toneless. This entry
+measures toned input on dev data only. v6 was not run.
+
+Setup: ReleaseFast `misstype-dev` on Apple Silicon, app resources with
+`MISSTYPE_WORD_LM=Resources/word_model.bin`, weight 0.5, offline (no LLM).
+4,274 sentences: rebuilt `v3-dev` + `v4-dev` (2,048 HPLT web clauses), typing
+corpus `dev` rows (226, synthetic chat/work, worn by tuning) and CV-legacy
+(2,000). Each case was committed through `--session-batch`, then decoded under
+four configurations: `nowm` (no word model), `nonn` (word model + trigram
+rerank, `MISSTYPE_NEURAL_WEIGHT=0`), `app`, and `wide` (MSNM window 16
+candidates / 100 nats). References absent from the `app` list were replayed
+with `--replay`. Tools: `tools/probes/homophone-diag/`.
+
+| Set | n | Commit exact | decode @1 / @4 / @16 |
+|---|---:|---:|---:|
+| v3-dev | 1,024 | 878 (85.7 %) | 881 / 956 / 981 |
+| v4-dev | 1,024 | 885 (86.4 %) | 890 / 962 / 995 |
+| corpus dev | 226 | 220 (97.3 %) | 221 / 226 / 226 |
+| cv-legacy | 2,000 | 1,798 (89.9 %) | 1,804 / 1,922 / 1,952 |
+
+Stage @1 over all 4,274 sentences: `nowm` 3,105 (72.6 %) → `nonn` 3,688
+(86.3 %, +647/−64) → `app` 3,796 (88.8 %, +134/−26 against `nonn`). `wide`
+reached 3,798 (+137/−27 against `nonn`), so a wider MSNM window adds two
+sentences. This matches the 2026-12-14 result that scoring 16 candidates
+within 8 nats does not pay.
+
+**493 wrong commits (11.5 %).** By how many characters differ: 1 char 355,
+2 chars 102, 3 chars 24, 4+ 12. By kind:
+
+| Kind | Count | Share |
+|---|---:|---:|
+| Other single-character substitutions | 275 | 55.8 % |
+| Two differing characters | 101 | 20.5 % |
+| Only orthographic variants (臺台 43, 周週…) | 49 | 9.9 % |
+| Three or more differing characters | 36 | 7.3 % |
+| Only pronouns (他她它, 你妳) | 32 | 6.5 % |
+
+Where the reference sits, all errors / excluding pronoun- and variant-only (412):
+
+| Reference | All 493 | Excl. 412 |
+|---|---:|---:|
+| Decode top right, Session commit wrong | 29 (5.9 %) | 27 (6.6 %) |
+| Rank 2–4 | 261 (52.9 %) | 205 (49.8 %) |
+| Rank 5–16 | 86 (17.4 %) | 85 (20.6 %) |
+| Rank 17+ (recovery lane) | 3 (0.6 %) | 2 (0.5 %) |
+| Absent from the list | 114 (23.1 %) | 93 (22.6 %) |
+
+Absent references are almost never missing from the lexicon. Replay reached
+113 of 114 with picks: 60 with one, 36 with two, 15 with three and 2 with
+more. Only 4 appeared in another configuration's list. So the paths are in
+the lattice but drop out of the 16-best: a pruning and N-best diversity
+problem, not missing words. One was unreachable, a rare
+literary sentence.
+
+Which stage loses an in-list reference (379):
+
+| Stage | Count | Share |
+|---|---:|---:|
+| MSNM rescored it and still preferred the wrong one | 229 | 60.4 % |
+| Outside the MSNM window (rank > 5 or > 3.2 nats); wide window does not fix | 94 | 24.8 % |
+| Session commit differs from a correct decode top | 29 | 7.7 % |
+| MSNM flipped a correct word-model pick | 20 | 5.3 % |
+| Word model flipped a correct lexicon pick, outside the window | 5 | 1.3 % |
+| Outside the window; wide window fixes | 2 | 0.5 % |
+
+Top − reference margins over in-list errors (nats, p25 / median / p75):
+`nowm` 0.32 / 1.40 / 2.44, `nonn` 0.75 / 1.64 / 3.01, `app` 0.72 / 2.15 /
+3.98. For the 229 cases inside the window, the median margin after MSNM is
+1.51 nats, and 73 are within 1 nat. Of the 94 outside the window, the
+median `nonn` margin is 4.2 nats. The reranker sees most fixable cases but
+does not score them well enough. Its window is not the bottleneck.
+
+The Session keeps an early prefix choice that a full-sentence decode would
+revise: 67 commits differ from the decode top, 14 with the commit right, 29
+with the decode right (步行約略十分鐘 → 不行…, 在進行 → 再進行, 患上 → 換上)
+and 24 with both wrong.
+
+Register. These are wrong commits over cases, with host classes assigned
+by regex (`diag.py`, heuristic):
+
+| Register | Wrong / n | Exact | In-list / absent |
+|---|---:|---:|---:|
+| blog/other | 175 / 1,209 | 85.5 % | 136 / 39 |
+| gov/edu/org | 47 / 335 | 86.0 % | 36 / 11 |
+| commerce/listing | 43 / 311 | 86.2 % | 30 / 13 |
+| news/magazine | 20 / 193 | 89.6 % | 17 / 3 |
+| read speech (CV-legacy) | 202 / 2,000 | 89.9 % | 154 / 48 |
+| chat (synthetic corpus dev) | 6 / 226 | 97.3 % | 6 / 0 |
+
+Web text is clearly weaker than the synthetic chat set. That set has been
+tuned against, so the gap overstates the register effect. Within web text,
+news is not the weak part here: blogs and other pages are.
+
+Most common single-character confusions (reference → commit), from corpus
+text: 臺→台 43, 她→他 21, 妳→你 7, 它→他 7, 再→在 7, 做→作 6, 事→是 5,
+周→週 5, 作→做 5, 須→需 5. 37 of the 49 variant-only errors are in
+CV-legacy, where the source writes 臺.
+
+Context (`context.py`). For 2,030 of the 2,048 web sentences, the clause
+before them in the source document was recovered from shards 01651 / 01660
+(read-only). Each sentence was then typed in one Session as previous clause
+⏎ sentence ⏎. Today's committed context reads the last committed word. Against
+the sentence typed alone (1,747 exact), it fixed 12 and broke 22. The same
+trace with `MISSTYPE_NO_COMMITTED_CONTEXT` matched the alone result, so the
+context itself caused these changes. It fixed 0 of 11 pronoun-only errors.
+A one-word left context is therefore not a lever for these errors. Richer
+host text-before-caret would need a new mechanism this probe cannot measure.
+
+Latency of the measurement runs (8 jobs): `app` full-sentence decode p50
+0.62 ms, p95 2.71 ms; Session per-key p50 0.19 ms, p95 0.97 ms. Wall time
+was 4.9 s for 4,274 sessions, 0.7 / 0.5 / 0.3 / 2.1 s for the `app` / `nonn`
+/ `nowm` / `wide` decodes, and 2.5 s for 114 replays. `diag.py` took 11.6 s
+in total and `context.py` 17 s, including the first shard scan.
+
+**Recommendation for Part 14: ranking, i.e. a stronger MSNM scorer and its
+training.** The gains below are rough guesses on this dev mix, not
+measurements:
+
+- Reranker scale-up / training on the existing window: the ceiling is the
+  292 non-pronoun, non-variant references at ranks 2–16, 6.8 pp of toned
+  exact. The current MSNM nets +108 (+2.5 pp) over the word model, and 229
+  misses are already inside its window. A model that recovers 15–30 % of
+  the ceiling gives about +1 to +2 pp. Keep the window at 5 / 3.2: widening
+  it is worth +2 sentences.
+- Search / N-best diversity: 93 references (2.2 pp) are in the lattice but
+  not in the 16-best. Making them reachable only helps if the reranker
+  then picks them. Expect about +0.3 to +0.8 pp, best attempted after the
+  reranker.
+- Host text-before-caret context: the one-word version is net −10 on 2,030
+  sentences and fixes no pronouns. The pronoun-only ceiling is 32 cases
+  (0.75 pp). Expect ≤ +0.5 pp, unproven; last.
+- Lexicon coverage: 1 unreachable case, so nothing to gain here.
+- Cheap side items, outside Part 14's main track: the Session commit
+  differs from a correct full decode in 29 cases against 14 the other way
+  (about +0.35 pp net if the commit followed the final decode). 臺/台 (49,
+  1.1 pp) is an orthography convention, so it is a setting or data choice,
+  not a homophone model problem.
+
+## Training the reranker on the decoder's own lists (accuracy series Part 14, 2026-12-15, negative)
+
+Research only, on `6974f58`. No model, default or core code changed;
+`Resources/word_model.bin` is the shipped 56,345,056-byte file.
+Hypothesis (from Part 13): the reranker (`MSNM v1`) already rescores the
+reference in 60 % of toned in-list misses and loses by a median 1.5 nats, so a
+reranker trained on the decoder's actual close candidates, or a larger one,
+recovers 15–30 % of the rank 2–16 ceiling (+1 to +2 pp toned first choice).
+Falsified if no variant gives a clear net gain on dev-A.
+
+Setup. ReleaseFast `misstype-dev`, app resources, word model weight 0.5,
+offline, no LLM. Dev metric: the Part 13 mix (4,274 toned sentences, Session
+commit with Return, no picks), split by sentence hash into dev-A (3,217, used
+for every selection) and dev-B (1,057, held back). dev-B was printed once for
+the shipped model while checking the harness (936 / 1,057) and never for a
+candidate. No v6, no shard 01690, no v7 split built (no candidate was frozen).
+Tools: `tools/probes/reranker-14/`, `tools/reranker_train.py`,
+`tools/distill_mine.py` (new `--natural --append-ref --mode-weights
+--toneless-window`), `tools/train_char_lm.py import_msnm` (dequantizes a
+shipped `.msnm`; re-export is byte-identical, so training can continue from
+Part 4's `exp7_distill_step3000`, whose float weights were not kept).
+
+Training data. 262,082 natural in-gate lists (toned 119,503 / partial 50,836 /
+toneless 91,743, average 4.8 candidates, exact pre-neural scores; references
+outside the window but in the clean 16-best appended) from Tier-0 shards
+`t0_01460`..`t0_01630`, excluding the dev texts, the typing corpus, cursor
+replay sentences and all Common Voice sentences (exact, 6–7 char and 8-gram).
+Candidates differing from the reference only by a pronoun or 臺台-type variant
+were dropped from the loss (38,654), leaving 250,123 lists. Validation:
+8,428 natural lists from held-back `t0_01640`.
+
+| Run | Reranker | Objective | dev-A exact (3,217) | vs shipped |
+|---|---|---|---:|---:|
+| shipped | d256 L4, 3.65 MB | Part 4 | 2,845 (88.44 %) | — |
+| weight 0.3 / 0.5 / 0.6 / 0.8 | shipped | runtime `MISSTYPE_NEURAL_WEIGHT` | 2,841 / 2,840 / 2,842 / 2,829 | +5/−9, +2/−7, +11/−14, +16/−32 |
+| r1 s1500 / s2500 / s4000 | shipped → fine-tune | listwise CE + KL to start + LM anchor | 2,847 / 2,847 / 2,844 | +8/−6, +8/−6, +6/−7 |
+| big LM only | d320 L8 ff1024, 10.2 MB | causal LM, 14k steps (ppl 48.96 vs 55.64 shipped stage 1) | 2,822 (87.72 %) | +22/−45 |
+| r2 s1000 / s3000 | big → fine-tune | listwise CE + LM anchor | 2,842 / 2,841 | +29/−32, +27/−31 |
+| r2 s3000 at weight 0.5 / 0.6 | big | same | 2,846 / 2,846 | +33/−32, +36/−35 |
+| p1 s1000 / s2000 / s3000 | shipped → fine-tune | pairwise margin on one-character competitors within 4 nats of the word-model score + 0.2 listwise CE + KL to start + LM anchor | 2,842 / 2,843 / 2,842 | +7/−10, +7/−9, +7/−10 |
+
+Fixes concentrate where Part 13 said they would (for example r2 s1000: 19 of
+29 at rank 2–4, 2 at 5–16), but every variant breaks about as many right
+commits, almost all `core` (not pronoun or variant). MSNM fix/break against
+`nonn` stayed between 91/19 and 101/18 (shipped 99/18).
+
+Held-back validation lists (`t0_01640`, fused top-1, toned / partial /
+toneless): shipped 78.43 / 78.59 / 84.02 %; r1 s4000 78.89 / 78.46 / 83.99;
+r2 s3000 79.33 / 77.10 / 84.27 (partial −1.5 pp); p1 s2000 78.62 / 78.46 /
+84.11, one-character pair accuracy 85.15 → 85.41 / 87.51 → 87.64 /
+92.74 → 92.87 %. Gains of ≤ 0.9 pp on training-distribution lists did not
+transfer to dev commits.
+
+Forgiving input, p1 s2000 vs shipped (`forgiving.py`, slip generator of
+`eval_recovery.py` on the 2,048 v3-dev / v4-dev clauses, seed 140014, @1):
+toned clean +3 (9W/6L), partial clean +7 (11/4), bare clean +6 (14/8),
+bare neighbor −2 (8/10), bare insert +10 (12/2, p = 0.013, one of 18 rows),
+all other rows within ±5, @16 unchanged except ±1; bare sessions unreachable
+725 → 718, picks 1,873 → 1,865, fix keys 26,907 → 26,727, English switches
+24 → 24. These clauses include dev-B sentences; the numbers were not used to
+select. Typing eval, goldens and web parity were not run: nothing ships.
+
+Size and speed (random-weight shapes packed into `word_model.bin`,
+`bench_zh` 127,860 keys, 3 interleaved rounds, mixed off): shipped 56.3 MB,
+p50 / p95 / p99 0.127 / 1.31 / 2.01 ms, peak footprint 30.0 MB; d256 L8 58.7 MB,
+0.132 / 1.39 / 2.16, 29.9 MB; d320 L6 60.7 MB, 0.131 / 1.39 / 2.22, 30.5 MB;
+d320 L8 62.9 MB, 0.135 / 1.47 / 2.54, 31.2 MB. A larger reranker fits the
+budget; it just did not pick better.
+
+Training cost: mining 16 min (8 jobs); r1 4,000 steps 30 min; big LM 14k steps
+2 h (cut at the 2-hour background limit, step-14,000 checkpoint used); r2
+3,000 steps 1 h 20 min; p1 3,000 steps 28 min plus 6 min start scores (now
+cached). MLX 0.32.5 via `uv`, Apple Silicon GPU, seed 42.
+
+**Verdict: rejected.** With hard labels from the decoder's own lists, neither
+a better-trained 3.65 MB reranker nor a 10 M-parameter one (better language
+model by 12 % perplexity) changed how many toned dev sentences come out right;
+they changed which. The 229 "MSNM sees it and loses" cases are not separable
+by a stronger character LM alone at this data scale: the fixes and breaks are
+the same kind of one-character homophone call, so what a model learns from
+web text moves about as many right calls as wrong ones. Not tried here: a
+teacher signal (Part 4's offline teacher is no longer on disk), document
+context beyond the clause, and the Session commit side item (+0.35 pp ceiling,
+out of scope).
+
+## Return re-decides settled words (accuracy series Part 15, 2026-12-15)
+
+Core change on `91ba759`: `Session.revisedCommit`, `Lexicon.commit_revise_margin`
+(default 1.0 nat). No model, lexicon or C ABI change. Question (Part 13 side
+item): why does Return with no pick commit text that a full decode of the same
+keys would not choose (步行約略十分鐘 → 不行…, 再進行 → 在進行), and which rule
+fixes those cases without losing the ones where the Session was right?
+
+Setup as Part 13: ReleaseFast `misstype-dev`, app resources, word model at
+weight 0.5, offline, no LLM, the same 4,274 toned dev sentences (rebuilt
+`v3-dev` / `v4-dev`, typing corpus `dev`, CV-legacy) committed with Return.
+dev-A (3,208) / dev-B (1,066) is a SHA-1 sentence split, a different hash from
+Part 14's split. Tools: `tools/probes/session-commit-15/`.
+
+**Mechanism: settled pins, and nothing else.** `Session.refresh` turns the top's
+words 3+ syllables back (one-character words 4+) into 1000-nat character pins
+(2026-10-14, so the list only varies near the cursor). An early word chosen
+before the deciding context arrives stays locked. With the new dev switch
+`MISSTYPE_NO_SETTLE`, the commit equals the decode top in all 3,208 dev-A cases
+(baseline: 52 differ). `MISSTYPE_SETTLE_REPAIRED` (settling repaired words too)
+leaves 50 differing (net −1). `docs/development.md` had already named the case on
+2026-10-14 ("allow strong later evidence to override automatic pins, explicit
+picks unchanged"), and this entry implements it.
+
+Options considered. (1) Never settle: same commits as the decode (+23 / −12 on
+dev-A), but the list and preview would vary over the whole sentence again,
+the thing settling exists to stop. (2) Soft settling (a finite pin bonus) would
+revise the preview while typing: the preview jumps on far-back text, and the
+search over settled text widens on every key. (3) **Re-decide at commit**: the
+preview stays settled while typing, and the commit is the "decode later" step.
+It costs one decode at Return. Chosen.
+
+Rule. At a commit with no pick, session pin, open list, syllable cursor, symbol
+menu or caret, no raw tail and no English reading, re-decode the composition
+with the settled pins of the run being typed released. Pins of earlier runs,
+closed by punctuation, a space or Latin, stay. Commit the new top when it beats
+the shown text by ≥ θ nats in that list. When the shown text is not in the new
+list, keep it: on dev-A both such cases were right commits whose decode
+differed only in the last 2–3 characters, which never settle (the pins had
+only steered the beam). Selection objective, fixed before the sweep: dev-A
+fixes − 2 × breaks, because a revised commit is text the typist never saw.
+
+| θ (nats) | dev-A exact | fix / break | objective |
+|---:|---:|---:|---:|
+| off | 2,838 | — | — |
+| 0 | 2,851 | +23 / −10 | 3 |
+| 0.5 | 2,847 | +17 / −8 | 1 |
+| **1** | **2,849** | **+13 / −2** | **9** |
+| 1.5 | 2,847 | +10 / −1 | 8 |
+| 2 | 2,846 | +9 / −1 | 7 |
+| 3 | 2,843 | +6 / −1 | 4 |
+
+Margins overlap: Session-right cases sit at 0.3–1.1 nats (one at 3.6), and
+decode-right cases spread from 0.03 to 9 nats. No structural feature (position,
+word length) separated them better on dev-A. θ = 1 was frozen and dev-B was
+printed once: 943 → 944 (+1 / −0).
+
+Part 13 dev set, before → after (all 4,274):
+
+| | Before | After |
+|---|---:|---:|
+| Exact commits | 3,781 (88.47 %) | 3,793 (88.75 %) |
+| Wrong commits | 493 | 481 |
+| Decode right, commit wrong | 29 | 15 |
+| Commit right, decode wrong | 14 | 12 |
+| Both wrong, different | 24 | 12 |
+| Fixes / breaks | | +14 / −2 |
+
+That is +0.28 pp of the ~+0.35 pp ceiling Part 13 estimated, with 2 breaks
+instead of the 14 that always committing the decode would cost.
+
+Toneless, partial tones and slips (`variants.py`, the Part 14 slip generator,
+seed 140014, on the 2,048 v3-dev / v4-dev clauses, Return with no picks,
+off → on): +390 / −42 over 36,864 commits (18,830 → 19,178). Every row nets
+positive: bare clean +34/−4, bare neighbor +47/−3, bare wrong tone +44/−9,
+partial clean +26/−7, toned neighbor +74/−4, toned delete +30/−0, weakest
+partial insert +2/−1. Settling holds more early mistakes when input is noisier,
+so the gain is larger there. These clauses include dev-B sentences and were not
+used to choose θ. The panel typist (bare clean + neighbor, 4,096 sessions):
+unreachable 725 → 712, picks 1,433 → 1,433.
+
+Sealed splits, reference only (θ already frozen; nothing chosen on them; toned,
+app configuration): v1 test 851 → 856, v2 867 → 871, v3 875 → 880, v4 847 → 846
+(+2/−3), v5 1,685 → 1,697, v6 1,690 → 1,696; all 8,192: 6,815 → 6,846
+(+41 / −10, +0.38 pp). No shard 01690, no v7.
+
+`typing_eval` (ReleaseFast, 12,600 cases). Its `exact` counts the preview
+before any pick, so this change can only move `reached` / picks. Committed
+baseline configuration (no word model): FEWER 0, MORE 1. The one case is
+`partial-tones|0|老師說明天要考試`: the preview was right, and the lexicon-only
+decode prefers 老實說 by 2.5 nats, so it now commits 老實說… and is unreachable
+(the typist saw the right text). Five sloppy/toneless cases that were already
+unreachable end on a different wrong text. Baseline updated, because the change
+is intended. App configuration (word model 0.5, against a θ = ∞ run): FEWER 1
+(`sloppy|1|晚餐想吃什麼`, unreachable → 0 picks), MORE 0, and dev/holdout
+group rows unchanged.
+
+Synthetic examples (app resources; `tests/fixtures/commit-revises-settled.json`):
+他再三強調安全第一 (preview 他在三… at every key, now commits 他再三…), 及時回覆客戶的問題
+(was 即時回復…). One synthetic break: 攻勢再猛也不怕 now commits 攻勢在猛…
+(the full decode's choice). This is the cost the margin accepts. Neither example
+moves without the word model.
+
+Latency (`latency.py`, 3 interleaved rounds off/on, 4 jobs, machine load about
+10): per key excluding Return p50 / p95 / p99 0.145 / 0.457 / 0.840 → 0.148 /
+0.465 / 0.840 ms (noise). Return 0.001 → 0.181 / 0.588 / 1.005 ms: the extra
+decode, about one ordinary key. All keys p50 0.137 → 0.150, p95 0.452 → 0.469.
+Full-sentence decode in the same session: p50 0.355, p95 1.19, p99 1.61 ms.
+
+Gates. `zig build test` (three new session tests on a synthetic lexicon:
+revision, no revision after a pick, no revision under the margin); the golden
+replay transcripts 100/1, 100/487, 400/1 and 400/487, `decode.tsv` and
+`parity.tsv.gz` are byte-identical, so nothing was regenerated (the goldens run
+without the word model, and no scripted session commits a released pin that
+loses by ≥ 1 nat). `tools/web_parity/run.sh`: MATCH, 4,806 cases and 94,890
+views identical, word model on both sides. `script/check.sh --deep`: all steps
+ok except the pre-existing `doc paths` failure (`site/dist`, and
+`tools/web_parity/README.md`, untouched). Linux in Docker
+(`script/linux/test_all.sh`): core tests, C ABI smoke, fcitx5 (all 19
+scenarios) and IBus (C1–C15, LR1–LR5) pass.
+
+User-visible contract change. Return still commits the preview, except that
+with no pick it may correct settled words of the run being typed. The typist
+does not see that text before it lands. `docs/usage*.md` and
+`docs/architecture.md` say so. `MISSTYPE_COMMIT_REVISE_MARGIN=inf` (dev) or
+`commit_revise_margin = inf` restores the old commit exactly. There is no user
+setting.
+
+Follow-up (2026-12-16): user setting. Decision: keep commit revision, on by
+default, and let users turn it off. `Settings.commit_revision` (default true)
+gates `revisedCommit`. In the C ABI it is the named setting `commitRevision`
+(`misstype_engine_set_setting`, kept by `misstype_engine_set_settings` like
+`arrowsTurnPages`), so the settings struct layout is unchanged. Adapters:
+macOS General → Typing "Correct earlier words when sending"
+(`MisstypeCommitRevision`, ja / zh-Hans / zh-Hant strings); Linux
+`CommitRevision` in `misstype.conf` (fcitx5 page, IBus engine and setup tool,
+`misstypectl config`); wasm `commitRevision` (an `enable()` default, plus
+`setSetting`); Obsidian uses the default. `misstype-dev --no-commit-revision`
+turns it off for traces.
+
+Off reproduces the pre-Part-15 Session exactly. ReleaseFast `91ba759` (as built)
+and HEAD `--no-commit-revision` ran the same 109,804 `--session-batch --show`
+traces, with and without the word model: the 4,274 Part 13 toned cases, the
+36,864 slip / toneless / partial variants, and the 6,882 distinct typing_eval
+key sequences, also with `--mixed-english`. Committed text differed in 0 cases
+and per-key views in 0 cases. With the setting on, the same traces differ in
+1,254 / 27 / 26 commits (word model) and 326 / 9 / 9 (no word model), as
+measured above. Zig test `commit revision off commits exactly the preview`
+covers the same thing on a synthetic lexicon.
