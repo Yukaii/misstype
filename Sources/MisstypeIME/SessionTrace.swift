@@ -40,12 +40,20 @@ func runSessionTrace(arguments: [String]) -> Never {
 
     let named: [String: KeyEvent.Key] = ["⌫": .backspace, "⏎": .enter, "←": .left, "→": .right,
                                          "↑": .up, "↓": .down, "⇥": .tab, "⎋": .escape, "⌦": .forwardDelete]
+    // Match misstype-dev traceEvents. The real IMK path gets the physical
+    // US key and Shift from the event, not the rendered punctuation glyph.
+    let shifted = ["，": ",", "。": ".", "？": "/", "！": "1", "：": ";"]
     let option: [String: KeyEvent.Key] = ["⇠": .left, "⇢": .right, "⌧": .backspace]
+    if MisstypePrefs.trialDirectory != nil {
+        engine.setTrialReranker(directory: MisstypePrefs.rerankerDirectory(commitRevision: settings.commitRevision))
+        print("decoder\t" + (engine.trialActive ? "V82" : "standard"))
+    }
     var committed = ""
     for (count, char) in arguments[traceIndex + 1].enumerated() {
         let label = String(char)
         let event = label == " " ? KeyEvent(.space, text: " ")
-            : option[label].map { KeyEvent($0, modifiers: .option) }
+            : shifted[label].map { KeyEvent(.character($0), modifiers: .shift, text: $0) }
+            ?? option[label].map { KeyEvent($0, modifiers: .option) }
             ?? named[label].map { KeyEvent($0) } ?? KeyEvent(.character(label), text: label)
         let started = Date()
         let result = session.handle(event)

@@ -21,7 +21,7 @@
   },
   "notes": "--ambiguity toneless counts pairs whose second word shares its reading with tones dropped (a superset of the 2026-10-12 build). Exporting the same pairs.tsv with --ambiguity reading --top-pairs 200000 reproduces the previous homophone.bin bit for bit (sha256 fda8d3167e5ca7c4e4c18a5f9a30ee1d7f7aa7144a16126d4ecaf8b11c840207); the 300,000-pair table contains all of its pairs plus 100,000 cross-tone ones.",
   "word_model": {
-    "description": "Resources/word_model.bin: MSTL v2 unified word bigram+trigram model (2-level CSR, 8,000,000 gain-ranked bigrams + 2,500,000 gain-ranked trigrams across 1,165,319 contexts, 52,693,964 bytes with blocked u16 context offsets, header flag 4) with an embedded MSNM v1 per-row int8 character causal Transformer reranker (d=256, L=4, H=4, ff=640, V=4608 tied 2-level adaptive softmax, 3.56M params, 3,651,092 bytes; header flags |= 2) in one 56,345,056-byte file (2026-12-14; reranker distilled offline from a training-time Apache-2.0 7B teacher, then context offsets transcoded losslessly with tools/compact_offsets.py, decode output identical). Base counts are from 32 pinned 2022 cc22 HPLT 2.0 zho_Hant shards filtered to pure Tier-0 native Taiwan documents (zero converted documents) with exact integer modified Kneser-Ney smoothing; unigram and bigram distributions are then interpolated (alpha=0.50, beta=0.35, min_raw=5, 30% libchewing) with the CC BY 4.0 Taiwan corpus statistics in third_party/ChiaKeyLexiconV2 and CC BY 4.0 libchewing static_lm.arpa in third_party/libchewing.",
+    "description": "Resources/word_model.bin: MSTL v2 with three-byte entries, blocked offsets and retained backoff weights (42,193,964 bytes), MSNM v1 (3,651,092 bytes) and modified Chinese ELECTRA small MSED v1 (10,871,428 bytes), totaling 56,716,484 bytes. Base counts are from 32 pinned 2022 cc22 HPLT 2.0 zho_Hant shards filtered to pure Tier-0 native Taiwan documents (zero converted documents) with exact integer modified Kneser-Ney smoothing; unigram and bigram distributions are then interpolated (alpha=0.50, beta=0.35, min_raw=5, 30% libchewing) with the CC BY 4.0 Taiwan corpus statistics in third_party/ChiaKeyLexiconV2 and CC BY 4.0 libchewing static_lm.arpa in third_party/libchewing.",
     "shards": {
       "zho_Hant/train-01460-of-01722.parquet": "702630dba0fd50b55f96a28a86673075a94727b49e8ef1e7aea56f143f49a4f6",
       "zho_Hant/train-01465-of-01722.parquet": "eaa976745b997387dc555939e10b50662e63dda259da5eacb52748c670b1958a",
@@ -67,7 +67,8 @@
       "python3 tools/trigram_lm.py pack --mstl .cache/tw_lm/models/tw32-bi8m-2500000.bin --neural .cache/tw_lm/char_lm_d256_l4_t0.msnm --out .cache/tw_lm/word_model_base.bin",
       "python3 -I tools/mix_word_lm.py --base .cache/tw_lm/word_model_base.bin --stats-dir <extracted CC BY 4.0 stats dir> --arpa <libchewing static_lm.arpa> --alpha 0.50 --beta 0.35 --chew-mix 0.30 --discount 0.75 --min-raw 5 --bi-budget 8000000 --out .cache/tw_lm/word_model_mixed.bin",
       "<repack the distilled MSNM v1 reranker with tools/trigram_lm.py pack (tools/distill_*.py, docs/lab-notebook.md)> -> .cache/tw_lm/word_model_flat.bin",
-      "python3 -I tools/compact_offsets.py .cache/tw_lm/word_model_flat.bin Resources/word_model.bin"
+      "python3 -I tools/compact_offsets.py .cache/tw_lm/word_model_flat.bin .cache/tw_lm/word_model_4byte.bin",
+      "python3 tools/pack_word_model.py --src .cache/tw_lm/word_model_4byte.bin --msed-from Resources/word_model.bin --out .cache/tw_lm/word_model_repacked.bin"
     ],
     "extra_lexicon_sha256": {
       "Resources/place_names.tsv": "f760a4defd0c0bb7e5a940f17b6d0ef6de278309c90041f24cbe37abde581a3a",
@@ -81,9 +82,16 @@
     "unique_trigrams": 138479498,
     "converted_documents": 0,
     "smoothing": "modified Kneser-Ney on exact integer pure Tier-0 counts: d2=(0.6490, 1.1164, 1.4723) for bigrams, d3=(0.7665, 1.2173, 1.4296) for trigrams; words back off to continuation probability N1+(., w) / N1+(., .) with one pseudo-count each; direct probabilities quantized to 14-bit (1/512 nat) and trigram backoffs to 16-bit (1/512 nat)",
+    "commit_reranker": {
+      "format": "MSED v1",
+      "embedded_offset": 45845056,
+      "bytes": 10871428,
+      "sha256": "286e1ec35407fff5bb3ad143d0f425fc87515106fe75e3720aa2419807fadd9b",
+      "notice": "third_party/ChineseELECTRA/README.md"
+    },
     "neural_reranker": {
       "format": "MSNM v1",
-      "embedded_offset": 52693964,
+      "embedded_offset": 42193964,
       "bytes": 3651092,
       "sha256": "09c93a95cfabffae92e6c5f749e543a8058a4f74924856b2d00fc25d26433743",
       "architecture": "4-layer causal RoPE RMSNorm SwiGLU character Transformer (d=256, H=4, ff=640, V=4608 = 512 head + 64x64 tied adaptive softmax, 3.56M params, per-row int8)",
@@ -91,9 +99,10 @@
       "val_ppl": 53.51
     },
     "output": {
-      "Resources/word_model.bin": "c7b67ed4ccd36f369f9cc0d8af764dfdfd9a98d294c6fff398e1d202a1d355c7"
+      "Resources/word_model.bin": "a3d7d23cbb043552174e29d420e166dc6b0e1eac20edfebff50b3ded55407993"
     },
     "previous_output": {
+      "four_byte_sha256": "c7b67ed4ccd36f369f9cc0d8af764dfdfd9a98d294c6fff398e1d202a1d355c7",
       "Resources/word_model.bin": "9ceff66fcdc297e7d87b02ea9b856afba5bd17483f369306853ffd3b8c4f5b1c",
       "flat_corpus_mixed_sha256": "61c8c0220ae36a028e8f18ee0f79647bec479b49bc9ba9ef8018ef8e383f9d56",
       "flat_hplt_only_sha256": "f5096c951ca1ae4c5110f2e907a5b188ead3a42636c90a3395ae23f8668b1b48",

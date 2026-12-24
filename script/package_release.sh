@@ -53,12 +53,20 @@ notarize() {
 # --- The input method -------------------------------------------------------
 SWIFT_BUILD_FLAGS="$ARCHS" ./script/build_and_run.sh --build-only
 set_version "$APP_DIR/Contents/Info.plist"
+# A trial release must include the exact offline model before signing.
+if [[ -n "${MISSTYPE_V82_DIR:-}" ]]; then
+  python3 script/stage_v82.py "$MISSTYPE_V82_DIR" "$APP_DIR/Contents/Resources"
+  /usr/bin/plutil -insert MisstypeV82Trial -bool true "$APP_DIR/Contents/Info.plist"
+fi
 if [[ -n "$SPARKLE_PUBLIC_KEY" ]]; then
   /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $SPARKLE_PUBLIC_KEY" "$APP_DIR/Contents/Info.plist"
 else
   echo "No Sparkle public key: this build will not check for updates." >&2
 fi
 ./script/sign_bundle.sh "$IDENTITY" "$APP_DIR" Resources/Misstype.entitlements
+if [[ -n "${MISSTYPE_V82_DIR:-}" ]]; then
+  python3 tests/capi/v82_trial.py "$APP_DIR"
+fi
 
 # Notarize and staple the app itself so it passes Gatekeeper offline.
 if [[ -n "${NOTARY_KEY_ID:-}" ]]; then

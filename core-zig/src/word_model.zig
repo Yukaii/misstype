@@ -143,7 +143,7 @@ test "a rebased table scores like a fresh parse of the copy" {
         const slices: []const []const u8 = switch (moved) {
             .full => |t| &.{ t.words, t.pairs },
             .sparse => |t| &.{ t.words, t.pairs, t.offsets },
-            .trigram => |t| &.{ t.words, t.bi_offsets, t.bi_entries, t.ctx_keys, t.ctx_bo, t.tri_w1_offsets, t.ctx_w2_bo, t.ctx_offsets, t.tri_entries, t.neural_bytes },
+            .trigram => |t| &.{ t.words, t.bi_offsets, t.bi_entries, t.ctx_keys, t.ctx_bo, t.tri_w1_offsets, t.ctx_w2_bo, t.ctx_offsets, t.tri_entries, t.neural_bytes, t.electra_bytes },
         };
         for (slices) |s| if (s.len > 0) {
             try std.testing.expect(@intFromPtr(s.ptr) >= @intFromPtr(copy.ptr) and @intFromPtr(s.ptr) + s.len <= @intFromPtr(copy.ptr) + copy.len);

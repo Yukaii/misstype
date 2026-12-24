@@ -73,7 +73,46 @@ def quantize_q14(v: np.ndarray) -> np.ndarray:
     return np.clip(q, 0.0, float(Q_MASK)).astype(np.uint32)
 
 
-def load_base_mstl(path: Path) -> dict:
+def insert_words(words, bi_offsets, bi_entries, tri_tail, n_ctx, m_tri, extra_hashes):
+    """Insert new vocabulary entries (hash order, p=0, bo=1, no bigram/trigram rows) and remap
+    every id in the bigram and trigram tables. Old ids keep their relative order, so every
+    sorted row stays sorted."""
+    old_h = words["h"]
+    new_h = np.setdiff1d(np.array(sorted(extra_hashes), dtype=np.uint64), old_h)
+    all_h = np.union1d(old_h, new_h)
+    n_new = len(all_h)
+    old_to_new = np.searchsorted(all_h, old_h).astype(np.uint32)
+    is_new = np.ones(n_new, dtype=bool)
+    is_new[old_to_new] = False
+    out = np.zeros(n_new, dtype=words.dtype)
+    out["h"] = all_h
+    out["b"] = 1.0
+    out[old_to_new] = words
+    counts = np.zeros(n_new, dtype=np.int64)
+    counts[old_to_new] = np.diff(bi_offsets)
+    new_bi_off = np.zeros(n_new + 1, dtype="<u4")
+    np.cumsum(counts, out=new_bi_off[1:])
+    # rows are emitted in source-id order, which the monotone remap preserves
+    w = old_to_new[bi_entries >> np.uint32(Q_BITS)]
+    new_bi = ((w << np.uint32(Q_BITS)) | (bi_entries & np.uint32(Q_MASK))).astype("<u4")
+    n_old = len(old_h)
+    pos = 0
+    w1_off = np.frombuffer(tri_tail, "<u4", n_old + 1, pos); pos += (n_old + 1) * 4
+    ctx_w2 = np.frombuffer(tri_tail, "<u4", n_ctx, pos); pos += n_ctx * 4
+    ctx_off = tri_tail[pos:pos + (n_ctx + 1) * 4]; pos += (n_ctx + 1) * 4
+    tri = np.frombuffer(tri_tail, "<u4", m_tri, pos); pos += m_tri * 4
+    rest = tri_tail[pos:]
+    c1 = np.zeros(n_new, dtype=np.int64)
+    c1[old_to_new] = np.diff(w1_off.astype(np.int64))
+    new_w1 = np.zeros(n_new + 1, dtype="<u4")
+    np.cumsum(c1, out=new_w1[1:])
+    new_w2 = ((old_to_new[ctx_w2 >> np.uint32(Q_BITS)] << np.uint32(Q_BITS)) | (ctx_w2 & np.uint32(Q_MASK))).astype("<u4")
+    new_tri = ((old_to_new[tri >> np.uint32(Q_BITS)] << np.uint32(Q_BITS)) | (tri & np.uint32(Q_MASK))).astype("<u4")
+    tail = new_w1.tobytes() + new_w2.tobytes() + ctx_off + new_tri.tobytes() + rest
+    return out, new_bi_off, new_bi, tail, is_new
+
+
+def load_base_mstl(path: Path, extra_words: list[str] | None = None) -> dict:
     data = path.read_bytes()
     if len(data) < 44 or data[:4] != b"MSTL":
         raise ValueError(f"{path} is not an MSTL file")
@@ -93,6 +132,13 @@ def load_base_mstl(path: Path) -> dict:
     bi_entries = np.frombuffer(data, dtype="<u4", count=m_bi, offset=bi_ent_start).copy()
     tri_tail_start = bi_ent_start + m_bi * 4
     tri_tail = data[tri_tail_start:]
+    is_new = np.zeros(n_vocab, dtype=bool)
+    if extra_words:
+        words, bi_offsets, bi_entries, tri_tail, is_new = insert_words(
+            words, bi_offsets, bi_entries, tri_tail, n_ctx, m_tri, {fnv64(w) for w in extra_words})
+        n_vocab = len(words)
+        if n_vocab > (1 << ID_BITS):
+            raise ValueError(f"vocabulary {n_vocab} exceeds {1 << ID_BITS}")
 
     h_H = np.repeat(np.arange(n_vocab, dtype=np.uint32), np.diff(bi_offsets))
     w_H = (bi_entries >> np.uint32(Q_BITS)).astype(np.uint32)
@@ -103,6 +149,7 @@ def load_base_mstl(path: Path) -> dict:
     hash_to_id = {int(h): i for i, h in enumerate(hashes.tolist())}
     return {
         "header_fields": (vf, n_vocab, n_ctx, m_tri, tokens, disc),
+        "is_new": is_new,
         "hashes": hashes,
         "hash_to_id": hash_to_id,
         "u_H": words["p"].astype(np.float64),
@@ -354,8 +401,10 @@ def interpolate_and_write(
     u_E_scaled = np.zeros(n_vocab, dtype=np.float64)
     u_E_scaled[obs] = u_E[obs] * (mass_H_obs / max(u_E[obs].sum(), 1e-30))
 
+    is_new = base["is_new"]
+    a_w = np.where(is_new, 1.0, alpha)
     u_mix = u_H.copy()
-    u_mix[obs] = (1.0 - alpha) * u_H[obs] + alpha * u_E_scaled[obs]
+    u_mix[obs] = (1.0 - a_w[obs]) * u_H[obs] + a_w[obs] * u_E_scaled[obs]
     u_mix[bos_id] = 0.0
     u_mix = np.where(np.arange(n_vocab) == bos_id, 0.0, np.maximum(u_mix, 1e-12))
     u_mix /= u_mix.sum()
@@ -365,7 +414,7 @@ def interpolate_and_write(
     e_h_v, e_w_v, d_E_v = e_h[e_valid], e_w[e_valid], d_E[e_valid]
 
     has_E = np.bincount(e_h_v, minlength=n_vocab) > 0
-    gamma = np.where(has_E, beta, 0.0)
+    gamma = np.where(has_E, np.where(is_new, 1.0, beta), 0.0)
     gamma[latin_id] = 0.0
     gamma[unk_id] = 0.0
 
@@ -453,12 +502,29 @@ def main() -> int:
     ap.add_argument("--discount", type=float, default=0.75, help="absolute discount for external bigram counts")
     ap.add_argument("--min-raw", type=int, default=5, help="minimum raw pair count in external corpus stats")
     ap.add_argument("--bi-budget", type=int, default=8_000_000, help="maximum bigram entries kept")
+    ap.add_argument("--extra-words", type=Path, help="file of words (lexicon-TSV rows or one word per line) added to the vocabulary")
+    ap.add_argument("--weights", help="comma-separated per-source weights in SOURCES order (default: DEFAULT_WEIGHTS)")
+    ap.add_argument("--start-weights", help="comma-separated per-source sentence-start weights (default: DEFAULT_START_WEIGHTS)")
     args = ap.parse_args()
+    weights = tuple(float(x) for x in args.weights.split(",")) if args.weights else DEFAULT_WEIGHTS
+    start_weights = tuple(float(x) for x in args.start_weights.split(",")) if args.start_weights else DEFAULT_START_WEIGHTS
+    if len(weights) != len(SOURCES) or len(start_weights) != len(SOURCES):
+        ap.error(f"--weights / --start-weights need {len(SOURCES)} values ({','.join(SOURCES)})")
 
     t0 = time.time()
-    base = load_base_mstl(args.base)
+    extra = None
+    if args.extra_words:
+        extra = []
+        for line in args.extra_words.read_text(encoding="utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            f = line.split("\t")
+            extra.append(f[1] if len(f) >= 3 else f[0])
+    base = load_base_mstl(args.base, extra)
+    if extra:
+        print(f"added {int(base['is_new'].sum()):,} vocabulary entries ({len(extra):,} requested)")
     n_vocab = base["header_fields"][1]
-    ext = parse_external_stats(args.stats_dir, args.arpa, base["hash_to_id"], n_vocab, base["bos_id"])
+    ext = parse_external_stats(args.stats_dir, args.arpa, base["hash_to_id"], n_vocab, base["bos_id"], weights, start_weights)
     u_E, e_h, e_w, d_E = build_external_distribution(
         ext, n_vocab, base["bos_id"], base["eos_id"],
         chew_mix=args.chew_mix, discount=args.discount, min_raw=args.min_raw,

@@ -68,6 +68,12 @@ pub const Table = struct {
     }
 
     pub fn parse(b: []const u8) !Table {
+        const t = try parsePrefix(b);
+        if (t.bytes.len != b.len) return error.BadNeuralModel;
+        return t;
+    }
+
+    pub fn parsePrefix(b: []const u8) !Table {
         if (b.len < header_len or !std.mem.eql(u8, b[0..4], "MSNM")) return error.BadNeuralModel;
         const version = u32at(b, 4);
         if (version != 1) return error.BadNeuralModel;
@@ -111,49 +117,40 @@ pub const Table = struct {
             .off_g_final = 0,
         };
 
-        var pos: usize = header_len;
-        t.off_chars = pos;
-        pos += (vocab - 4) * 4;
-        t.off_emb_q = pos;
-        pos += vocab * d;
-        t.off_emb_s = pos;
-        pos += vocab * 4;
-        t.off_cls_q = pos;
-        pos += n_clusters * d;
-        t.off_cls_s = pos;
-        pos += n_clusters * 4;
-        t.off_b_tok = pos;
-        pos += vocab * 4;
-        t.off_b_cls = pos;
-        pos += n_clusters * 4;
-        t.off_g_final = pos;
-        pos += d * 4;
+        var pos: u64 = header_len;
+        const advance = struct {
+            fn f(p: *u64, add: u64, lim: usize) !usize {
+                const start = p.*;
+                const end = start + add;
+                if (end > lim) return error.BadNeuralModel;
+                p.* = end;
+                return @intCast(start);
+            }
+        }.f;
+        t.off_chars = try advance(&pos, @as(u64, vocab - 4) * 4, b.len);
+        t.off_emb_q = try advance(&pos, @as(u64, vocab) * d, b.len);
+        t.off_emb_s = try advance(&pos, @as(u64, vocab) * 4, b.len);
+        t.off_cls_q = try advance(&pos, @as(u64, n_clusters) * d, b.len);
+        t.off_cls_s = try advance(&pos, @as(u64, n_clusters) * 4, b.len);
+        t.off_b_tok = try advance(&pos, @as(u64, vocab) * 4, b.len);
+        t.off_b_cls = try advance(&pos, @as(u64, n_clusters) * 4, b.len);
+        t.off_g_final = try advance(&pos, @as(u64, d) * 4, b.len);
 
         for (0..n_layers) |l| {
             var lo: LayerOffsets = undefined;
-            lo.g_attn = pos;
-            pos += d * 4;
-            lo.w_qkv_q = pos;
-            pos += 3 * d * d;
-            lo.w_qkv_s = pos;
-            pos += 3 * d * 4;
-            lo.w_o_q = pos;
-            pos += d * d;
-            lo.w_o_s = pos;
-            pos += d * 4;
-            lo.g_ffn = pos;
-            pos += d * 4;
-            lo.w_f1_q = pos;
-            pos += d_ff * d;
-            lo.w_f1_s = pos;
-            pos += d_ff * 4;
-            lo.w_f2_q = pos;
-            pos += d * d_ff;
-            lo.w_f2_s = pos;
-            pos += d * 4;
+            lo.g_attn = try advance(&pos, @as(u64, d) * 4, b.len);
+            lo.w_qkv_q = try advance(&pos, @as(u64, 3 * d) * d, b.len);
+            lo.w_qkv_s = try advance(&pos, @as(u64, 3 * d) * 4, b.len);
+            lo.w_o_q = try advance(&pos, @as(u64, d) * d, b.len);
+            lo.w_o_s = try advance(&pos, @as(u64, d) * 4, b.len);
+            lo.g_ffn = try advance(&pos, @as(u64, d) * 4, b.len);
+            lo.w_f1_q = try advance(&pos, @as(u64, d_ff) * d, b.len);
+            lo.w_f1_s = try advance(&pos, @as(u64, d_ff) * 4, b.len);
+            lo.w_f2_q = try advance(&pos, @as(u64, d) * d_ff, b.len);
+            lo.w_f2_s = try advance(&pos, @as(u64, d) * 4, b.len);
             t.layers[l] = lo;
         }
-        if (pos != b.len) return error.BadNeuralModel;
+        t.bytes = b[0..@intCast(pos)];
         return t;
     }
 

@@ -1493,3 +1493,180 @@ test "a selection key in the word cursor decodes without the walk's caret" {
     _ = try s.chr(session_mod.default_keys[slot.?..][0..1], 0, session_mod.default_keys[slot.?..][0..1]);
     try s.expectPreedit("你好麻");
 }
+
+test "Part 37: a speculated reranker decision is reused only for the committing key, with equal output" {
+    const rerank26 = @import("../rerank26.zig");
+    const rows = h.tsv(
+        \\ㄋㄧˇ|你|-5
+        \\ㄋㄧˇ|妳|-6
+        \\ㄏㄠˇ|好|-5
+        \\ㄋㄧˇ-ㄏㄠˇ|你好|-3
+        \\ㄋㄧˇ-ㄏㄠˇ|妳好|-3.2
+        \\
+    );
+    var commits: [3][]const u8 = undefined;
+    var hits: [3]u64 = undefined;
+    for (0..3) |mode| {
+        const s = try Harness.init(rows);
+        defer s.deinit();
+        const rr = try rerank26.Reranker.create(t.allocator, try rerank26.testModelDims(t.allocator, 3, 16, 32), 2, false);
+        rr.gate = .{ .w = 1e6, .stick = -1e9, .tau = -std.math.inf(f64) };
+        s.engine.decoder.rerank26 = rr;
+        if (mode == 2) {
+            try s.typed("su3");
+            _ = try s.session.speculate(); // later keys make it stale
+            try s.typed("cl3");
+        } else {
+            try s.typed("su3cl3");
+            if (mode == 1) _ = try s.session.speculate();
+        }
+        const res = try s.enter();
+        commits[mode] = try t.allocator.dupe(u8, res.commit orelse "");
+        hits[mode] = rr.stats.spec_hits;
+        try t.expect(rr.stats.scored > 0);
+    }
+    defer for (commits) |c| t.allocator.free(c);
+    try t.expectEqualStrings(commits[0], commits[1]);
+    try t.expectEqualStrings(commits[0], commits[2]);
+    try t.expectEqual(@as(u64, 0), hits[0]);
+    try t.expectEqual(@as(u64, 1), hits[1]);
+    try t.expectEqual(@as(u64, 0), hits[2]);
+}
+
+test "Part 47: a cancelled speculation leaves no decision, and Return computes as usual" {
+    const rerank26 = @import("../rerank26.zig");
+    const Base = @import("../electra_rerank.zig").Base;
+    const rows = h.tsv(
+        \\ㄋㄧˇ|你|-5
+        \\ㄋㄧˇ|妳|-6
+        \\ㄏㄠˇ|好|-5
+        \\ㄋㄧˇ-ㄏㄠˇ|你好|-3
+        \\ㄋㄧˇ-ㄏㄠˇ|妳好|-3.2
+        \\
+    );
+    var commits: [2][]const u8 = undefined;
+    for (0..2) |mode| {
+        const s = try Harness.init(rows);
+        defer s.deinit();
+        const rr = try rerank26.Reranker.create(t.allocator, try rerank26.testModelDims(t.allocator, 3, 16, 32), 2, false);
+        rr.gate = .{ .w = 1e6, .stick = -1e9, .tau = -std.math.inf(f64) };
+        s.engine.decoder.rerank26 = rr;
+        try s.typed("su3cl3");
+        if (mode == 1) {
+            Base.cancel_requested.store(true, .release);
+            const ran = s.session.speculate();
+            Base.cancel_requested.store(false, .release);
+            try t.expect(!try ran);
+            try t.expect(s.session.spec_shown == null);
+        }
+        const res = try s.enter();
+        commits[mode] = try t.allocator.dupe(u8, res.commit orelse "");
+        try t.expectEqual(@as(u64, 0), rr.stats.spec_hits);
+    }
+    defer for (commits) |c| t.allocator.free(c);
+    try t.expectEqualStrings(commits[0], commits[1]);
+}
+
+test "Part 70: Return may commit a homophone the decoder's pool lacks; the preview and the default do not change" {
+    const rerank26 = @import("../rerank26.zig");
+    const rows = h.tsv(
+        \\ㄋㄧˇ|你|-5
+        \\ㄋㄧˇ|妳|-5.5
+        \\ㄋㄧˇ|擬|-6
+        \\ㄏㄠˇ|好|-5
+        \\ㄋㄧˇ-ㄏㄠˇ|你好|-3
+        \\
+    );
+    const Case = struct { positions: usize, off: f64, alone: f64, want: []const u8 };
+    for ([_]Case{
+        .{ .positions = 0, .off = 0, .alone = -std.math.inf(f64), .want = "你好" }, // off
+        .{ .positions = 2, .off = 0, .alone = -std.math.inf(f64), .want = "擬好" }, // never 妳: the keys cannot decide it
+        .{ .positions = 2, .off = 500, .alone = -std.math.inf(f64), .want = "你好" }, // handicap too large
+        .{ .positions = 2, .off = 0, .alone = std.math.inf(f64), .want = "你好" }, // nothing in the pool, no pass of its own
+    }) |c| {
+        const s = try Harness.init(rows);
+        defer s.deinit();
+        const rr = try rerank26.Reranker.create(t.allocator, try rerank26.testModelDims(t.allocator, 3, 16, 32), 1, false);
+        // The pool holds the decode top only; score and stay bonus decide (w = 0).
+        rr.gate = .{ .w = 0, .stick = -100, .tau = -1e9, .packed_pass = true, .pool_gap = 0 };
+        try rr.eval.keepSentence();
+        s.engine.decoder.rerank26 = rr;
+        s.engine.decoder.rerank26_propose = .{ .positions = c.positions, .min_logit = -std.math.inf(f64), .w = 1, .off = c.off, .alone_min = c.alone };
+        try s.typed("su3cl3");
+        try s.expectPreedit("你好");
+        const res = try s.enter();
+        try t.expectEqualStrings(c.want, res.commit orelse "");
+        try t.expectEqual(@as(u64, @intFromBool(std.mem.eql(u8, c.want, "擬好"))), rr.stats.proposed_changed);
+    }
+}
+
+test "Part 76: the head of a long composition is judged before it is committed by itself, only when asked to" {
+    const rerank26 = @import("../rerank26.zig");
+    const rows = h.tsv(
+        \\ㄋㄧˇ|你|-5
+        \\ㄏㄠˇ|好|-5
+        \\ㄨㄛˇ|我|-5
+        \\ㄨㄛˇ|婐|-5.5
+        \\ㄋㄧˇ-ㄏㄠˇ|你好|-8
+        \\
+    );
+    var heads: [3][]const u8 = undefined;
+    defer for (heads) |x| t.allocator.free(x);
+    for (0..3) |mode| { // without a judge, judge without the setting, with it
+        const s = try Harness.init(rows);
+        defer s.deinit();
+        s.engine.settings.auto_commit_syllables = 6;
+        if (mode > 0) {
+            const rr = try rerank26.Reranker.create(t.allocator, try rerank26.testModelDims(t.allocator, 3, 16, 32), 1, false);
+            // Score and stay bonus decide (w = 0): any other reading wins.
+            rr.gate = .{ .w = 0, .stick = -100, .tau = -1e9, .packed_pass = true };
+            s.engine.decoder.rerank26 = rr;
+            s.engine.decoder.rerank26_head = mode == 2;
+        }
+        var head: ?[]const u8 = null;
+        for ("ji3cl3su3cl3su3cl3su3cl3") |ch| {
+            const r = try s.chr(&.{ch}, 0, &.{ch});
+            if (r.commit) |c| {
+                try t.expect(head == null);
+                head = try t.allocator.dupe(u8, c);
+            }
+        }
+        heads[mode] = head.?;
+    }
+    try t.expectEqualStrings(heads[0], heads[1]);
+    try t.expect(!std.mem.eql(u8, heads[0], heads[2]));
+    try t.expectEqual(heads[0].len, heads[2].len);
+    try t.expect(std.mem.indexOf(u8, heads[2], "婐") != null);
+}
+
+test "Part 76: one decode at Return serves the revision and the judge" {
+    const rerank26 = @import("../rerank26.zig");
+    const rows = h.tsv(
+        \\ㄋㄧˇ|你|-5
+        \\ㄏㄠˇ|好|-5
+        \\ㄏㄠˇ|郝|-5.5
+        \\ㄇㄚ˙|嗎|-4
+        \\ㄨㄛˇ|我|-4
+        \\ㄋㄧˇ-ㄏㄠˇ|你好|-8
+        \\
+    );
+    // Toned, with a correction, toneless, and twice in a row (nothing of the first list may reach the second Return).
+    for ([_][]const u8{ "su3cl3a87ji3", "su3cl3a87ji3su3cl3" }) |keys| {
+        var commits: [2][2][]const u8 = undefined;
+        defer for (commits) |x| for (x) |c| t.allocator.free(c);
+        for (0..2) |mode| {
+            const s = try Harness.init(rows);
+            defer s.deinit();
+            const rr = try rerank26.Reranker.create(t.allocator, try rerank26.testModelDims(t.allocator, 3, 16, 32), 1, false);
+            rr.gate = .{ .w = 0, .stick = -100, .tau = -1e9, .packed_pass = true };
+            s.engine.decoder.rerank26 = rr;
+            s.engine.decoder.commit_one_decode = mode == 1;
+            for (0..2) |i| {
+                try s.typed(if (i == 0) keys else "ji3cl3");
+                commits[mode][i] = try t.allocator.dupe(u8, (try s.enter()).commit orelse "");
+                try t.expect(s.session.commit_list == null);
+            }
+        }
+        for (commits[0], commits[1]) |x, y| try t.expectEqualStrings(x, y);
+    }
+}

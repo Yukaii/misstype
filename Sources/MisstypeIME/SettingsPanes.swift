@@ -337,6 +337,15 @@ final class ChordRecorder {
 
 final class DecodingPane: SettingsPane {
     override func build() {
+        if MisstypePrefs.trialDirectory != nil {
+            group(L("Local trial"), rows: [
+                row(L("Sentence ranking"),
+                    detail: L("Smart reranking uses an offline model. Enable “Correct earlier words when sending” in General to use it."),
+                    control: popup(key: MisstypePrefs.trialKey, options: [
+                        (L("Standard"), "standard"), (L("Smart reranking"), "smart"),
+                    ])),
+            ])
+        }
         group(footer: L("Changes apply on the next keystroke. Decoding always runs offline."), rows: [
             row(L("Fuzzy repair"),
                 detail: L("Recovers from transposed, substituted, missing or extra keys. Gentle suits precise typists: what you type wins unless it makes no sense. Strong suits frequent slips: a wrong key that still spells a real syllable is also fixed when the fix completes a word. Slower on long input without tones."),

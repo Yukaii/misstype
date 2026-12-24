@@ -59,6 +59,24 @@ public final class ZigEngine {
 
     deinit { misstype_engine_free(handle) }
 
+    /// One engine is shared by all clients. Only load or unload between
+    /// events, and do not keep retrying a broken installation on every key.
+    private var requestedTrial: String?
+    public private(set) var trialActive = false
+
+    public func setTrialReranker(directory: String?) {
+        guard requestedTrial != directory else { return }
+        requestedTrial = directory
+        if trialActive {
+            _ = misstype_engine_set_trial_reranker(handle, nil)
+            trialActive = false
+        }
+        if let directory {
+            trialActive = directory.withCString { misstype_engine_set_trial_reranker(handle, $0) != 0 }
+            if !trialActive { NSLog("Misstype: trial resources unavailable, using standard decoding") }
+        }
+    }
+
     public var isEnglish: Bool { misstype_engine_is_english(handle) != 0 }
 
     public func setSettings(_ settings: misstype_settings) {

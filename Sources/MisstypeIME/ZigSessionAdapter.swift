@@ -43,6 +43,7 @@ final class ZigSessionAdapter {
     }
 
     func commit() -> String? {
+        if MisstypePrefs.trialDirectory != nil { syncSettings() }
         guard let text = misstype_session_commit(handle) else { refresh(); return nil }
         defer { misstype_string_free(text) }
         let result = String(cString: text)
@@ -55,6 +56,9 @@ final class ZigSessionAdapter {
 
     private func syncSettings() {
         let settings = settingsProvider()
+        if MisstypePrefs.trialDirectory != nil {
+            engine.setTrialReranker(directory: MisstypePrefs.rerankerDirectory(commitRevision: settings.commitRevision))
+        }
         let candidateKeys = settings.candidateKeys
         candidateKeys.withCString { keys in
             var value = misstype_settings(

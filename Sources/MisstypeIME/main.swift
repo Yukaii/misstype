@@ -435,7 +435,8 @@ ProcessInfo.processInfo.disableAutomaticTermination("MisstypeIME Input Method")
 ProcessInfo.processInfo.disableSuddenTermination()
 
 let app = NSApplication.shared
-_ = Runtime.zigEngine
+MisstypePrefs.register()
+Runtime.zigEngine.setTrialReranker(directory: MisstypePrefs.rerankerDirectory(commitRevision: MisstypePrefs.commitRevision))
 let connectionName = Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String ?? "org.misstype.inputmethod.Misstype_Connection"
 guard NSClassFromString("MisstypeInputController") != nil,
       let bundleID = Bundle.main.bundleIdentifier,
@@ -465,7 +466,6 @@ extension NSApplication {
     }
 }
 
-MisstypePrefs.register()
 MainActor.assumeIsolated { UpdateController.shared.start() }
 // Retained: DistributedNotificationCenter returns an opaque token that must
 // stay alive, otherwise the observer is released immediately and the

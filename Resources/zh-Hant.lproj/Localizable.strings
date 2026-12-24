@@ -155,3 +155,7 @@
 "The clipboard does not hold a theme: four hex colors, or two such lists separated by |." = "剪貼簿中沒有主題：需要四個 16 進位色碼，或以 | 分隔的兩組色碼。";
 "Record key codes for calibration (experimental)" = "記錄按鍵代碼以供校準（實驗性）";
 "Writes which keys you press, with Shift and mode state, to a log on this Mac so typing simulations can be calibrated against real typing. Never records characters or text, and never uploads anything; share the file only if you choose to." = "將你按下的按鍵（含 Shift 與模式狀態）寫入本機的記錄檔，用來以真實打字校準打字模擬。不記錄任何字元或文字，也不會上傳；只有你選擇分享時才會交出這個檔案。";
+"Local trial" = "本機試用版";
+"Sentence ranking" = "整句排序";
+"Smart reranking" = "智慧重排";
+"Smart reranking uses an offline model. Enable “Correct earlier words when sending” in General to use it." = "智慧重排使用離線模型。請在「一般」開啟「送出時修正前面的詞」才能使用。";

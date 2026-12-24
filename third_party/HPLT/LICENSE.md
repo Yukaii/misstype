@@ -1,4 +1,4 @@
-# HPLT 2.0 (zho_Hant) — attribution for `homophone.bin` and `word_model.bin`
+# HPLT 2.0 (zho_Hant) — attribution for `homophone.bin`, `word_model.bin` and the V82 model
 
 `Resources/homophone.bin` is a table of word-pair association statistics,
 and `Resources/word_model.bin` a word bigram/trigram language model, both
@@ -45,7 +45,9 @@ web pages the counts were drawn from, which remain their owners'.
 words with smoothed unigram probabilities and backoff weights, 8,000,000
 (previous word, word) pairs and 2,500,000 (word, word, word) trigrams, each a
 word ID and a quantized conditional probability, kept by how much they improve
-prediction, plus an embedded 3.65 MB int8 character reranker. Sentences cannot
+prediction, plus an embedded 3.65 MB int8 character reranker and a 10.87 MB modified
+Chinese ELECTRA discriminator. See the separate [Apache license and change
+notice](../ChineseELECTRA/README.md) for the latter. Sentences cannot
 be rebuilt from it. Before counting, any text run identical to one of Misstype's
 evaluation sentences was dropped. Misstype dedicates whatever rights it holds in
 the HPLT-derived parameters to the public domain under CC0 1.0, on the same terms
@@ -57,6 +59,25 @@ wherever `word_model.bin` is distributed. Its vocabulary includes the place name
 of `place_names.tsv` (`third_party/TaiwanOpenData/LICENSE.md`); the model carries
 only hashes of them. Build steps and checksums: `sources.json`, `word_model`.
 
+## The V82 model
+
+The V82 sentence reranker (`V82/` in the macOS preview build, `models/v82/` in
+the repository) starts from Chinese ELECTRA base, which is Apache-2.0
+([notice](../ChineseELECTRA/README.md)). Misstype trained it further to choose
+between candidate conversions. The training text was short clauses (up to 32
+characters) from `.tw` pages in shards `train-00000` to `train-00003`, the
+shards pinned in `sources.json`. Text a user typed was not used.
+
+HPLT's CC0 grant covers its packaging, not those pages. Their owners did not
+individually license them for this training, and Misstype claims no rights in
+them. Whether such training needs permission differs between countries and is
+not settled. Anyone redistributing the model should make their own assessment.
+
+The files hold quantized network weights, a character vocabulary and exit
+parameters, and no stored training clauses. The model scores candidates the
+decoder already proposed; it does not generate text. We have not tested
+whether training text can be recovered from the weights.
+
 ## Take-down
 
 If HPLT removes sources, or a rights holder raises a legitimate objection,
@@ -64,3 +85,9 @@ the table is regenerated without the affected sources (the steps are in
 `sources.json`) and a new version ships; the table is optional and the
 decoder falls back to its unchanged behavior without it. Deleting
 `homophone.bin` or `word_model.bin` from an install turns that feature off.
+
+The same applies to the V82 model: a rights holder can open an issue at
+https://github.com/Yukaii/misstype/issues. After a legitimate objection the
+model is withdrawn from new releases or retrained without the affected
+sources. Copies already downloaded cannot be recalled. Choosing Standard in
+Settings → Decoding stops using it.

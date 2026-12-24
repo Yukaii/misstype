@@ -350,3 +350,17 @@ Verified 2026-10-04 on macOS 27 (arm64 host, ad-hoc signed, local feed on
 - Delta updates, release channels, downgrade protection beyond Sparkle's
   build-number comparison.
 - Linux packaging (see `docs/linux-port.md` L4).
+
+### V82 macOS preview
+
+The preview branch keeps the four inference files in `models/v82/` (the
+weights in Git LFS) and sets `MISSTYPE_V82_DIR` in `release.yml`. For a local
+build, pass the same variable to `script/package_release.sh`. Without it the
+package has no V82 files or control. `script/stage_v82.py` checks the word
+model and each file by SHA-256, and `tests/capi/v82_trial.py` replays both
+modes on the signed app before notarization.
+
+Tag a preview as `vX.Y.Z-rcN`. The hyphen makes it a GitHub pre-release and
+skips AUR. The Sparkle feed is read from the latest stable release, so stable
+installs are not offered a preview. Preview installs are offered the next
+stable release, because its build number is higher.

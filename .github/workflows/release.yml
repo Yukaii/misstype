@@ -365,6 +365,7 @@ jobs:
         env:
           BUILD_NUMBER: ${{ github.run_number }}
           MISSTYPE_SKIP_ZIG_BUILD: "1"
+          MISSTYPE_V82_DIR: ${{ github.workspace }}/models/v82
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: ./script/package_release.sh "$VERSION"

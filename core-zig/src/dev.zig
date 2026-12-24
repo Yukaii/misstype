@@ -8,6 +8,8 @@
 //!                [--repair-strength off|light|standard|strong] [--auto-space]
 //!                [--user-lexicon PATH] [--user-dictionary PATH] [--channel PATH]
 //!   misstype-dev --session-batch FILE|- [--carry] [--learned-out PATH] [same trace flags]
+//!   misstype-dev --local-batch FILE|-  `KEYS<TAB>TEXT<TAB>A:B...`: re-decode each
+//!                                  syllable span with TEXT pinned outside it
 //!   misstype-dev --build-mode     (Debug, ReleaseFast, ...: latency is only
 //!                                  meaningful from an optimized build)
 //!   misstype-dev --touch TAPS [--beam] [--no-spatial] [--no-fuzzy] [--top N]
@@ -208,6 +210,124 @@ const Cli = struct {
             if (std.c.getenv("MISSTYPE_NEURAL_MAX_CANDS")) |n| {
                 lexicon.neural_max_cands = try std.fmt.parseInt(usize, std.mem.span(n), 10);
             }
+        }
+        if (std.c.getenv("MISSTYPE_ELECTRA_MODEL")) |path| {
+            if (core.storage.mapBytes(self.io, std.mem.span(path))) |mapped| {
+                const table = core.electra_rerank.Table.parse(mapped) catch |err| {
+                    core.storage.unmap(mapped);
+                    return err;
+                };
+                try lexicon.adoptMappedElectraModel(table, mapped);
+            } else {
+                const bytes = core.storage.readBytes(self.io, self.gpa, std.mem.span(path)) orelse return error.MissingElectraModel;
+                const table = core.electra_rerank.Table.parse(bytes) catch |err| {
+                    self.gpa.free(bytes);
+                    return err;
+                };
+                try lexicon.adoptElectraModel(table, bytes);
+            }
+            lexicon.electra_weight = core.Lexicon.default_electra_weight;
+        }
+        if (lexicon.electra_model != null) {
+            if (std.c.getenv("MISSTYPE_ELECTRA_WEIGHT")) |w| {
+                lexicon.electra_weight = try std.fmt.parseFloat(f64, std.mem.span(w));
+            }
+            if (std.c.getenv("MISSTYPE_ELECTRA_MARGIN")) |m| {
+                lexicon.electra_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
+            }
+            if (std.c.getenv("MISSTYPE_ELECTRA_MAX_CANDS")) |n| {
+                lexicon.electra_max_cands = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+            }
+            if (std.c.getenv("MISSTYPE_ELECTRA_PAD")) |n| {
+                lexicon.electra_pad = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+            }
+            if (std.c.getenv("MISSTYPE_ELECTRA_MAX_TOKS")) |n| {
+                lexicon.electra_max_toks = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+            }
+            if (std.c.getenv("MISSTYPE_LOCAL_REDECODE")) |n| {
+                lexicon.local_redecode_positions = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+            }
+            if (std.c.getenv("MISSTYPE_LOCAL_REDECODE_MARGIN")) |m| {
+                lexicon.local_redecode_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
+            }
+            if (std.c.getenv("MISSTYPE_ELECTRA_THREADS")) |n| {
+                lexicon.electra_threads = try std.fmt.parseInt(usize, std.mem.span(n), 10);
+            }
+            if (std.c.getenv("MISSTYPE_ELECTRA_COMMIT_MARGIN")) |m| {
+                lexicon.electra_commit_margin = try std.fmt.parseFloat(f64, std.mem.span(m));
+            }
+        }
+        if (std.c.getenv("MISSTYPE_RERANK26")) |path| {
+            // Part 26 experimental reranker (lab notebook); off unless set.
+            const env = struct {
+                fn float(name: [*:0]const u8, d: f64) !f64 {
+                    return if (std.c.getenv(name)) |v| try std.fmt.parseFloat(f64, std.mem.span(v)) else d;
+                }
+                fn int(name: [*:0]const u8, d: usize) !usize {
+                    return if (std.c.getenv(name)) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else d;
+                }
+            };
+            const how: core.rerank26.Reranker.Load = switch (try env.int("MISSTYPE_RERANK26_MAP", 0)) {
+                0 => .read,
+                4 => .map4,
+                else => .map,
+            };
+            core.electra_rerank.Base.worker_interactive = try env.int("MISSTYPE_RERANK26_WQOS", 0) != 0;
+            const rr = core.rerank26.Reranker.load(self.gpa, self.io, std.mem.span(path), try env.int("MISSTYPE_RERANK26_THREADS", 4), try env.int("MISSTYPE_RERANK26_POOL", 1) != 0, how, if (std.c.getenv("MISSTYPE_RERANK26_CACHE")) |c| std.mem.span(c) else null) catch |err| {
+                std.debug.print("misstype-dev: cannot load reranker {s}: {s}\n", .{ std.mem.span(path), @errorName(err) });
+                return err;
+            };
+            rr.gate = .{
+                .w = try env.float("MISSTYPE_RERANK26_W", 0.5),
+                .stick = try env.float("MISSTYPE_RERANK26_STICK", 5.0),
+                .tau = try env.float("MISSTYPE_RERANK26_TAU", 6.0),
+                .gap = try env.float("MISSTYPE_RERANK26_GAP", 4.0),
+                .pool_gap = try env.float("MISSTYPE_RERANK26_POOL_GAP", 4.0),
+                .cap = try env.int("MISSTYPE_RERANK26_CAP", 8),
+                .long_toks = try env.int("MISSTYPE_RERANK26_LONG_TOKS", 0),
+                .long_keep = try env.int("MISSTYPE_RERANK26_LONG_KEEP", 2),
+                .extra_cap = try env.int("MISSTYPE_RERANK26_EXTRA_CAP", 4),
+                .extra_mode = @intCast(try env.int("MISSTYPE_RERANK26_EXTRA_MODE", 0)),
+                .pad = try env.int("MISSTYPE_RERANK26_PAD", 4),
+                .near = try env.float("MISSTYPE_RERANK26_NEAR", std.math.inf(f64)),
+                .near_window = try env.int("MISSTYPE_RERANK26_NEAR_WINDOW", 0) != 0,
+                .packed_pass = try env.int("MISSTYPE_RERANK26_PACKED", 0) != 0,
+                .skip = if (std.c.getenv("MISSTYPE_RERANK26_SKIP")) |v| try core.rerank26.SkipModel.parse(std.mem.span(v)) else null,
+            };
+            rr.eval.share_spans = try env.int("MISSTYPE_RERANK26_SPANS", 0) != 0;
+            if (std.c.getenv("MISSTYPE_RERANK26_EXIT")) |x| {
+                const b = try std.Io.Dir.cwd().readFileAlloc(self.io, std.mem.span(x), self.gpa, .limited(1 << 20));
+                defer self.gpa.free(b);
+                rr.exit = try core.rerank26.Base.Exit.parse(self.gpa, b, rr.table);
+                rr.exit.?.slack = try env.float("MISSTYPE_RERANK26_EXIT_SLACK", 0);
+                if (std.c.getenv("MISSTYPE_RERANK26_EXIT_SUS")) |v| { // "MSEX" file (Part 71)
+                    const sb = try std.Io.Dir.cwd().readFileAlloc(self.io, std.mem.span(v), self.gpa, .limited(1 << 20));
+                    defer self.gpa.free(sb);
+                    try rr.setSuspicion(sb);
+                }
+            }
+            rr.record = std.c.getenv("MISSTYPE_RERANK26_STATS") != null;
+            rr.row_split = try env.int("MISSTYPE_RERANK26_ROWSPLIT", 0) != 0;
+            rr.row_split_max_toks = try env.int("MISSTYPE_RERANK26_ROWSPLIT_MAX", 0);
+            lexicon.rerank26 = rr;
+            lexicon.rerank26_redecode = try env.int("MISSTYPE_RERANK26_REDECODE", 0) != 0;
+            lexicon.rerank26_local = try env.int("MISSTYPE_RERANK26_LOCAL", 0);
+            lexicon.rerank26_local_per = try env.int("MISSTYPE_RERANK26_LOCAL_PER", 2);
+            lexicon.commit_one_decode = try env.int("MISSTYPE_COMMIT_ONE_DECODE", 0) != 0;
+            lexicon.rerank26_head = try env.int("MISSTYPE_RERANK26_HEAD", 0) != 0;
+            lexicon.rerank26_propose = .{
+                .positions = try env.int("MISSTYPE_RERANK26_PROPOSE", 0),
+                .per = try env.int("MISSTYPE_RERANK26_PROPOSE_PER", 6),
+                .min_logit = try env.float("MISSTYPE_RERANK26_PROPOSE_MIN", 5),
+                .w = try env.float("MISSTYPE_RERANK26_PROPOSE_W", 0.35),
+                .off = try env.float("MISSTYPE_RERANK26_PROPOSE_OFF", 7.4),
+                .alone_min = try env.float("MISSTYPE_RERANK26_PROPOSE_ALONE", std.math.inf(f64)),
+            };
+            if (lexicon.rerank26_propose.positions != 0) try rr.eval.keepSentence();
+        }
+        lexicon.commit_reuse = if (std.c.getenv("MISSTYPE_COMMIT_REUSE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+        if (std.c.getenv("MISSTYPE_COMMIT_NO_RECOVER")) |v| {
+            lexicon.commit_revise_skip_recover = !std.mem.eql(u8, std.mem.span(v), "0");
         }
         if (std.c.getenv("MISSTYPE_SLIP_RECOVERY")) |v| {
             lexicon.slip_recovery = !std.mem.eql(u8, std.mem.span(v), "0");
@@ -448,6 +568,78 @@ fn decodeBatch(cli: Cli, path: []const u8) !void {
     }
 }
 
+/// `--local-batch FILE` (`-` = stdin): `KEYS<TAB>TEXT<TAB>A:B<TAB>A:B...`.
+/// For each syllable span A:B, pins every character of TEXT outside the span
+/// (settled-pin `@offset` keys, one character per syllable, single-run input
+/// only) and re-decodes with the
+/// normal reranks, so only the span varies. Prints per span
+/// `A:B<TAB>TOP<TAB>TOP_SCORE<TAB>TEXT_SCORE` (TEXT_SCORE `nan` when TEXT fell
+/// out of the list); the records of one line are joined with ` | `.
+/// Measurement only (tools/probes/local-redecode-18/).
+fn localBatch(cli: Cli, path: []const u8) !void {
+    const data = if (std.mem.eql(u8, path, "-")) try readStdin(cli) else cli.read(path) orelse return usageError("cannot read", path);
+    defer cli.gpa.free(data);
+    const lexicon = try cli.loadDecoder();
+    defer lexicon.destroy();
+    var arena: std.heap.ArenaAllocator = .init(cli.gpa);
+    defer arena.deinit();
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        _ = arena.reset(.{ .retain_with_limit = 256 * 1024 });
+        const a = arena.allocator();
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const keys = fields.next().?;
+        const text = fields.next() orelse "";
+        const composition = try compose(a, keys);
+        const parsed = try composition.parsed(a);
+        const segments = try composition.segments(a);
+        const plain = try lexicon.decodeSegments(a, segments, parsed.pending, .{});
+        const chars = try core.unicode.characters(a, text);
+        var first = true;
+        while (fields.next()) |span_text| {
+            if (!first) try cli.print(" | ", .{});
+            first = false;
+            const colon = std.mem.indexOfScalar(u8, span_text, ':') orelse continue;
+            const lo = try std.fmt.parseInt(usize, span_text[0..colon], 10);
+            const hi = try std.fmt.parseInt(usize, span_text[colon + 1 ..], 10);
+            try cli.print("{s}\t", .{span_text});
+            if (plain.len == 0 or plain[0].unresolved != 0 or chars.len != plain[0].syllables.len or hi > chars.len or lo >= hi) {
+                try cli.print("-\tnan\tnan", .{});
+                continue;
+            }
+            const top = plain[0];
+            var pins: core.user_lexicon.UserLexicon = .init(a);
+            if (top.runs.len != 1) {
+                try cli.print("-\tnan\tnan", .{});
+                continue;
+            }
+            // Settled-pin keys ("@" UTF-16 offset): per-character hits, as the
+            // session settles text, so words crossing the span edge keep their
+            // credit for the pinned characters.
+            for (chars, 0..) |ch, i| {
+                if (i >= lo and i < hi) continue;
+                const key = try std.fmt.allocPrint(a, "@{d}", .{i});
+                try pins.setSingle(key, ch, .{ .count = 1, .updated_at = 0 });
+            }
+            const local = try lexicon.decodeSegments(a, segments, parsed.pending, .{ .locked = if (pins.isEmpty()) null else &pins });
+            if (local.len == 0) {
+                try cli.print("-\tnan\tnan", .{});
+                continue;
+            }
+            try cli.print("{s}\t", .{local[0].text});
+            try writeDouble(cli, a, local[0].score);
+            try cli.print("\t", .{});
+            const hit = for (local) |c| {
+                if (std.mem.eql(u8, c.text, text)) break c;
+            } else null;
+            if (hit) |c| try writeDouble(cli, a, c.score) else try cli.print("nan", .{});
+        }
+        try cli.print("\n", .{});
+    }
+}
+
 // MARK: - Cursor replay (tools/cursor_replay.py)
 
 const Model = enum { aligned, start_at_cursor };
@@ -646,7 +838,10 @@ fn typeKeys(cli: Cli, a: Allocator, session: *session_mod.Session, keys: []const
         count += 1;
         clock += 0.2;
         var buf: [2]session_mod.KeyEvent = undefined;
+        if (spec_mode == 1 and expected == null and std.mem.eql(u8, label, "⏎")) try specTimed(cli, session);
+        if (cadence) |*c| if (expected == null) try c.gap(session, std.mem.eql(u8, label, "⏎"));
         const started = Io.Timestamp.now(cli.io, .awake);
+        if (cadence) |*c| c.arrive(std.mem.eql(u8, label, "⏎"));
         var commit: ?[]const u8 = null;
         for (traceEvents(label, clock, &buf)) |event| {
             const result = try session.handle(event);
@@ -655,6 +850,8 @@ fn typeKeys(cli: Cli, a: Allocator, session: *session_mod.Session, keys: []const
         const ms = @as(f64, @floatFromInt(started.durationTo(Io.Timestamp.now(cli.io, .awake)).nanoseconds)) / 1e6;
         try typed.ms.append(a, ms);
         if (trace_out) try cli.print("time\t{d}\t{d:.1}\n", .{ count, ms });
+        spec_key = @intCast(count);
+        if (spec_mode == 2 and expected == null and it.i < keys.len and !std.mem.eql(u8, label, "⏎")) try specTimed(cli, session);
         const view = try session.view();
         const shown = try withCursor(a, view.preedit, view.caret);
         if (keep_views) try typed.views.append(a, try a.dupe(u8, shown));
@@ -669,6 +866,8 @@ fn typeKeys(cli: Cli, a: Allocator, session: *session_mod.Session, keys: []const
         }
     }
     typed.before_fix = try a.dupe(u8, try std.mem.concat(a, u8, &.{ typed.committed.items, (try session.view()).preedit }));
+    // Part 37: before the final Return (keys without a trailing ⏎).
+    if (spec_mode != 0 and expected == null and (try session.view()).preedit.len != 0) try specTimed(cli, session);
     if (expected) |want| try correct(a, session, want, &typed, &clock);
     // With a word cursor open, Return confirms the word and moves on; it
     // commits once the cursor is past the end. Returns beyond the first
@@ -941,6 +1140,9 @@ fn batch(cli: Cli, path: []const u8) !void {
     defer cli.gpa.free(input);
     const engine = try traceEngine(cli);
     defer engine.release();
+    spec_mode = if (std.c.getenv("MISSTYPE_RERANK26_SPEC")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0 else 0;
+    cadence = if (std.c.getenv("MISSTYPE_CADENCE")) |v| try Cadence.parse(cli.io, std.mem.span(v)) else null;
+    defer if (cadence) |*c| c.report();
     const carry = cli.flag("--carry");
     defer if (cli.value("--learned-out")) |out| {
         // What the engine learned by the end (with --carry: over all lines).
@@ -949,6 +1151,9 @@ fn batch(cli: Cli, path: []const u8) !void {
             _ = core.storage.writeAtomic(cli.io, cli.gpa, out, data);
         } else |_| {}
     };
+    var rr_lines: std.ArrayList([2]u64) = .empty;
+    defer rr_lines.deinit(cli.gpa);
+    var line_no: u64 = 0;
     var lines = std.mem.splitScalar(u8, input, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
@@ -966,7 +1171,13 @@ fn batch(cli: Cli, path: []const u8) !void {
         var fields = std.mem.splitScalar(u8, line, '\t');
         const keys = fields.next().?;
         const expected = fields.next();
+        spec_line = line_no;
+        const rr_before = if (engine.decoder.rerank26) |rr| rr.stats.scored else 0;
         const typed = try typeKeys(cli, a, session, keys, cli.flag("--show"), false, expected);
+        if (engine.decoder.rerank26) |rr| if (rr.record and rr.stats.scored > rr_before) {
+            try rr_lines.append(cli.gpa, .{ line_no, rr.stats.ns.items[rr.stats.ns.items.len - 1] });
+        };
+        line_no += 1;
         try cli.print("{f}\n", .{std.json.fmt(.{
             .final = typed.committed.items,
             .before_fix = typed.before_fix,
@@ -978,6 +1189,41 @@ fn batch(cli: Cli, path: []const u8) !void {
             .views = typed.views.items,
         }, .{})});
     }
+    if (engine.decoder.rerank26) |rr| if (std.c.getenv("MISSTYPE_RERANK26_STATS") != null) {
+        const st = &rr.stats;
+        std.mem.sort(u64, st.ns.items, {}, std.sort.asc(u64));
+        const t = st.ns.items;
+        const at = struct {
+            fn f(x: []const u64, q: usize) f64 {
+                return if (x.len == 0) 0 else @as(f64, @floatFromInt(x[@min(x.len - 1, x.len * q / 100)])) / 1e6;
+            }
+        }.f;
+        const now = memNow();
+        std.debug.print("rerank26 spec_runs={d} spec_scored={d} spec_hits={d} spec_ms={d:.1}\n", .{ st.spec_runs, st.spec_scored, st.spec_hits, @as(f64, @floatFromInt(st.spec_ns)) / 1e6 });
+        std.debug.print("rerank26 extra={d} rescued={d}\n", .{ st.extra, st.rescued });
+        std.mem.sort(u64, st.work.items, {}, std.sort.asc(u64));
+        const w = st.work.items;
+        std.debug.print("rerank26 proposed={d} alone={d} proposal_commits={d} work={d} work_p50={d} work_p95={d}\n", .{
+            st.proposed,                         st.proposed_alone,                          st.proposed_changed, rr.eval.work,
+            if (w.len == 0) 0 else w[w.len / 2], if (w.len == 0) 0 else w[w.len * 95 / 100],
+        });
+        std.debug.print("rerank26 returns={d} scored={d} changed={d} capped={d} skipped={d} stopped={d} workers={d} p50_ms={d:.3} p95_ms={d:.3} p99_ms={d:.3} footprint_now={d} resident_now={d} mapped={}\n", .{
+            st.returns, st.scored, st.changed, st.capped, st.skipped, st.stopped, rr.workers, at(t, 50), at(t, 95), at(t, 99), now[0], now[1], rr.mapped != null,
+        });
+        if (std.c.getenv("MISSTYPE_RERANK26_SPEC_TIMES")) |sp| _ = core.storage.writeAtomic(cli.io, cli.gpa, std.mem.span(sp), spec_log.items);
+        if (std.c.getenv("MISSTYPE_RERANK26_STAGES")) |path_z| {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(cli.gpa);
+            for (st.stages.items) |e| try buf.print(cli.gpa, "{d}\t{d}\t{d}\t{d}\n", .{ e[0], e[1], e[2], e[3] });
+            _ = core.storage.writeAtomic(cli.io, cli.gpa, std.mem.span(path_z), buf.items);
+        }
+        if (std.c.getenv("MISSTYPE_RERANK26_TIMES")) |times_path| {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(cli.gpa);
+            for (rr_lines.items) |e| try buf.print(cli.gpa, "{d}\t{d}\n", .{ e[0], e[1] });
+            _ = core.storage.writeAtomic(cli.io, cli.gpa, std.mem.span(times_path), buf.items);
+        }
+    };
 }
 
 /// `text` with a `|` at a UTF-16 caret offset (clamped).
@@ -1085,13 +1331,17 @@ pub fn main(init: std.process.Init) !void {
     var out_buf: [8192]u8 = undefined;
     var out_file: Io.File.Writer = .init(.stdout(), init.io, &out_buf);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const cli: Cli = .{ .gpa = init.gpa, .io = init.io, .args = args[1..], .out = &out_file.interface };
+    const cli: Cli = .{ .gpa = std.heap.c_allocator, .io = init.io, .args = args[1..], .out = &out_file.interface };
     if (cli.flag("--build-mode")) {
         try cli.print("{t}\n", .{@import("builtin").mode});
     } else if (cli.value("--decode")) |keys| {
         try decode(cli, keys);
+    } else if (cli.value("--cancel-bench")) |path| {
+        try cancelBench(cli, path);
     } else if (cli.value("--decode-batch")) |path| {
         try decodeBatch(cli, path);
+    } else if (cli.value("--local-batch")) |path| {
+        try localBatch(cli, path);
     } else if (cli.value("--session-trace")) |keys| {
         try trace(cli, keys);
     } else if (cli.value("--session-batch")) |path| {
@@ -1162,4 +1412,241 @@ test "touch taps parse surfaces and reject bad input" {
     try std.testing.expectError(error.InvalidArgument, parseTaps(arena.allocator(), "x:0.5,0.5"));
     try std.testing.expectError(error.InvalidArgument, parseTaps(arena.allocator(), "l:0.5"));
     try std.testing.expectError(error.InvalidArgument, parseTaps(arena.allocator(), "l:1.5,0.5"));
+}
+
+/// Current physical footprint and resident size in bytes (macOS
+/// `proc_pid_rusage`; zeros elsewhere). Measurement only (Part 28).
+fn memNow() [2]u64 {
+    if (comptime @import("builtin").os.tag != .macos) return .{ 0, 0 };
+    const Info = extern struct {
+        uuid: [16]u8,
+        user_time: u64,
+        system_time: u64,
+        pkg_idle_wkups: u64,
+        interrupt_wkups: u64,
+        pageins: u64,
+        wired_size: u64,
+        resident_size: u64,
+        phys_footprint: u64,
+        proc_start_abstime: u64,
+        proc_exit_abstime: u64,
+    };
+    const ext = struct {
+        extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *Info) c_int;
+        extern "c" fn getpid() c_int;
+    };
+    var info: Info = undefined;
+    if (ext.proc_pid_rusage(ext.getpid(), 0, &info) != 0) return .{ 0, 0 };
+    return .{ info.phys_footprint, info.resident_size };
+}
+
+/// Part 47: `MISSTYPE_CADENCE=median_ms:sigma:pause_p:pause_min_s:pause_max_s:return_median_ms:idle_ms:real` types
+/// each line on an assumed cadence (lognormal gaps, uniform mid-sentence pauses) and speculates on a background thread
+/// once the typist has been idle for `idle_ms`. The next key cancels it and waits for it to stop; Return waits for its
+/// result instead. That wait is part of the measured key / Return time. With `real` 0 only the part of a gap in
+/// which a speculation runs passes in real time; with 1 every gap is slept in full. idle_ms < 0: never speculate.
+var cadence: ?Cadence = null;
+
+const Cadence = struct {
+    io: Io,
+    v: [8]f64,
+    prng: std.Random.DefaultPrng = .init(47),
+    thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = .init(false),
+    started: u64 = 0,
+    finished: u64 = 0,
+    cancelled: u64 = 0,
+    returns: u64 = 0,
+    return_ready: u64 = 0,
+    return_joined: u64 = 0,
+    key_waits: [4096]u32 = undefined, // microseconds, the last ones
+    key_wait_n: usize = 0,
+
+    const Base = core.electra_rerank.Base;
+
+    fn parse(io: Io, text: []const u8) !Cadence {
+        var v: [8]f64 = undefined;
+        var it = std.mem.splitScalar(u8, text, ':');
+        for (&v) |*x| x.* = try std.fmt.parseFloat(f64, it.next() orelse return error.BadCadence);
+        interactive();
+        return .{ .io = io, .v = v };
+    }
+
+    fn sleepMs(ms: f64) void {
+        const ns: u64 = @intFromFloat(@max(0, ms) * 1e6);
+        var ts: std.c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+        _ = std.c.nanosleep(&ts, null);
+    }
+
+    /// `MISSTYPE_CADENCE_QOS=1` (macOS): run the typing and speculation threads at user-interactive QoS, as an input
+    /// method's main thread does; the default is the shell's.
+    fn interactive() void {
+        if (comptime @import("builtin").os.tag != .macos) return;
+        if (std.c.getenv("MISSTYPE_CADENCE_QOS") == null) return;
+        const ext = struct {
+            extern "c" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) c_int;
+        };
+        _ = ext.pthread_set_qos_class_self_np(0x21, 0);
+    }
+
+    fn work(self: *Cadence, session: *session_mod.Session) void {
+        interactive();
+        _ = session.speculate() catch {};
+        self.done.store(true, .release);
+    }
+
+    /// The pause before a key: idle, then a speculation for as long as the pause lasts.
+    fn gap(self: *Cadence, session: *session_mod.Session, is_return: bool) !void {
+        const r = self.prng.random();
+        var ms = @exp(@log(if (is_return) self.v[5] else self.v[0]) + self.v[1] * r.floatNorm(f64));
+        if (!is_return and r.float(f64) < self.v[2]) ms += 1000 * (self.v[3] + (self.v[4] - self.v[3]) * r.float(f64));
+        const idle = self.v[6];
+        const real = self.v[7] != 0;
+        if (idle < 0 or ms <= idle) {
+            if (real) sleepMs(ms);
+            return;
+        }
+        if (real) sleepMs(idle);
+        self.done.store(false, .monotonic);
+        self.started += 1;
+        const t0 = Io.Timestamp.now(self.io, .awake);
+        self.thread = try std.Thread.spawn(.{}, work, .{ self, session });
+        while (true) {
+            const left = ms - idle - @as(f64, @floatFromInt(t0.durationTo(Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1e6;
+            if (left <= 0) return;
+            if (self.done.load(.acquire)) {
+                if (real) sleepMs(left);
+                return;
+            }
+            sleepMs(@min(left, 0.25));
+        }
+    }
+
+    /// A key arrives: take the session back from the background thread.
+    fn arrive(self: *Cadence, is_return: bool) void {
+        if (is_return) self.returns += 1;
+        const th = self.thread orelse return;
+        self.thread = null;
+        if (self.done.load(.acquire)) {
+            th.join();
+            self.finished += 1;
+            if (is_return) self.return_ready += 1;
+            return;
+        }
+        if (is_return) {
+            th.join();
+            self.finished += 1;
+            self.return_joined += 1;
+            return;
+        }
+        const t0 = Io.Timestamp.now(self.io, .awake);
+        Base.cancel_requested.store(true, .release);
+        th.join();
+        Base.cancel_requested.store(false, .release);
+        self.cancelled += 1;
+        self.key_waits[self.key_wait_n % self.key_waits.len] = @intCast(@divTrunc(t0.durationTo(Io.Timestamp.now(self.io, .awake)).nanoseconds, 1000));
+        self.key_wait_n += 1;
+    }
+
+    fn report(self: *Cadence) void {
+        const w = self.key_waits[0..@min(self.key_wait_n, self.key_waits.len)];
+        std.mem.sort(u32, w, {}, std.sort.asc(u32));
+        const at = struct {
+            fn f(x: []const u32, q: usize) f64 {
+                return if (x.len == 0) 0 else @as(f64, @floatFromInt(x[@min(x.len - 1, x.len * q / 100)])) / 1000;
+            }
+        }.f;
+        std.debug.print("cadence started={d} finished={d} cancelled={d} returns={d} return_ready={d} return_joined={d} cancel_wait_p50={d:.3} cancel_wait_p95={d:.3} cancel_wait_max={d:.3}\n", .{
+            self.started, self.finished, self.cancelled, self.returns, self.return_ready, self.return_joined, at(w, 50), at(w, 95), at(w, 100),
+        });
+    }
+};
+
+/// Part 37: `MISSTYPE_RERANK26_SPEC` (0 off, 1 before Return, 2 after every key); read once in `batch`.
+var spec_mode: u8 = 0;
+
+var spec_key: u32 = 0;
+var spec_line: u64 = 0;
+var spec_log: std.ArrayList(u8) = .empty;
+
+fn specTimed(cli: Cli, session: *session_mod.Session) !void {
+    const rr = session.engine.decoder.rerank26 orelse return;
+    const before = rr.stats.scored;
+    const t0 = Io.Timestamp.now(cli.io, .awake);
+    _ = try session.speculate();
+    const ns: u64 = @intCast(t0.durationTo(Io.Timestamp.now(cli.io, .awake)).nanoseconds);
+    rr.stats.spec_ns += ns;
+    // Part 38: line, key index (after which key), ns, whether the reranker scored.
+    if (std.c.getenv("MISSTYPE_RERANK26_SPEC_TIMES") != null) try spec_log.print(cli.gpa, "{d}\t{d}\t{d}\t{d}\n", .{ spec_line, spec_key, ns, rr.stats.scored - before });
+}
+
+/// Part 38 `--cancel-bench WINDOWS.tsv` (MISSTYPE_RERANK26 = model, MISSTYPE_RERANK26_THREADS, _MAP): for every pool
+/// (Part 25 window file: windows tab-separated, then a scores line), score it once in full on a background thread
+/// (timing it), then again with `cancel_requested` set at a random point of that duration; prints p50 / p95 / max of
+/// the time from setting the flag to the background thread returning.
+fn cancelBench(cli: Cli, path: []const u8) !void {
+    const model = std.c.getenv("MISSTYPE_RERANK26") orelse return usageError("set", "MISSTYPE_RERANK26");
+    const threads: usize = if (std.c.getenv("MISSTYPE_RERANK26_THREADS")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 4;
+    const how: core.rerank26.Reranker.Load = if (std.c.getenv("MISSTYPE_RERANK26_MAP")) |v| (if (std.mem.eql(u8, std.mem.span(v), "4")) .map4 else .map) else .read;
+    const rr = try core.rerank26.Reranker.load(cli.gpa, cli.io, std.mem.span(model), threads, true, how, null);
+    defer rr.destroy();
+    const text = cli.read(path) orelse return usageError("cannot read", path);
+    defer cli.gpa.free(text);
+    const Base = core.electra_rerank.Base;
+    const Job = struct {
+        rr: *core.rerank26.Reranker,
+        ids: []const []const u16,
+        out: []f64,
+        fn run(j: *@This()) void {
+            var lo: usize = 0;
+            while (lo < j.ids.len) : (lo += core.electra_rerank.max_cands) {
+                const hi = @min(j.ids.len, lo + core.electra_rerank.max_cands);
+                j.rr.eval.scoreBatchThreads(j.rr.table, j.ids[lo..hi], j.out[lo..hi], j.rr.threads);
+            }
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(38);
+    var lat: std.ArrayList(u64) = .empty;
+    defer lat.deinit(cli.gpa);
+    var full: std.ArrayList(u64) = .empty;
+    defer full.deinit(cli.gpa);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var bufs: [16][64]u16 = undefined;
+    var ids: [16][]const u16 = undefined;
+    var out: [16]f64 = undefined;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        _ = lines.next();
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, line, '\t');
+        while (it.next()) |w| {
+            if (n == 16) break;
+            ids[n] = bufs[n][0..rr.eval.encodeUtf8(w, bufs[n][0..62])];
+            n += 1;
+        }
+        var job: Job = .{ .rr = rr, .ids = ids[0..n], .out = out[0..n] };
+        const t0 = Io.Timestamp.now(cli.io, .awake);
+        const th = try std.Thread.spawn(.{}, Job.run, .{&job});
+        th.join();
+        const dur: u64 = @intCast(t0.durationTo(Io.Timestamp.now(cli.io, .awake)).nanoseconds);
+        try full.append(cli.gpa, dur);
+        const at = prng.random().uintLessThan(u64, @max(dur, 1));
+        const th2 = try std.Thread.spawn(.{}, Job.run, .{&job});
+        const t1 = Io.Timestamp.now(cli.io, .awake);
+        while (@as(u64, @intCast(t1.durationTo(Io.Timestamp.now(cli.io, .awake)).nanoseconds)) < at) std.atomic.spinLoopHint();
+        const tc = Io.Timestamp.now(cli.io, .awake);
+        Base.cancel_requested.store(true, .monotonic);
+        th2.join();
+        try lat.append(cli.gpa, @intCast(tc.durationTo(Io.Timestamp.now(cli.io, .awake)).nanoseconds));
+        Base.cancel_requested.store(false, .monotonic);
+    }
+    for ([_]*std.ArrayList(u64){ &full, &lat }) |l| std.mem.sort(u64, l.items, {}, std.sort.asc(u64));
+    const q = struct {
+        fn f(x: []const u64, p: usize) f64 {
+            return @as(f64, @floatFromInt(x[@min(x.len - 1, x.len * p / 100)])) / 1e6;
+        }
+    }.f;
+    try cli.print("pools {d} threads {d} workers {d}: full p50 {d:.3} p95 {d:.3} ms | cancel->return p50 {d:.3} p95 {d:.3} p99 {d:.3} max {d:.3} ms\n", .{
+        full.items.len, threads, rr.workers, q(full.items, 50), q(full.items, 95), q(lat.items, 50), q(lat.items, 95), q(lat.items, 99), q(lat.items, 100),
+    });
 }

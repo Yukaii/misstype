@@ -6,10 +6,17 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-16 (latest release v0.6.4, 2026-12-02).
+Last reviewed: 2026-12-24 (latest stable release v0.7.4, 2026-12-16).
 
 ## Platforms
 
+- **macOS V82 preview (v0.8.0-rc1, 2026-12-24)**: an offline sentence
+  reranker (63.8 MB) that reconsiders the text at Return, on by default in
+  this build only; Settings → Decoding switches back to Standard. On 4,395
+  held-out web sentences, scored once at engine level, whole-sentence accuracy was
+  81.2 % against 78.0 % for Standard. Return p95 at an assumed typing cadence
+  was 22.1 ms against 10.1 ms. Open: daily use in the GUI, and Return latency
+  on a busy machine (about 50 ms p95).
 - **macOS IME** (Zig core + IMK adapter): daily-usable. Live conversion,
   syllable cursor (Return ends the walk in one press, Cmd+←/→ jump to
   the first word / back to the end, grid columns on ←/→ once the keys are

@@ -623,6 +623,7 @@ const Hypotheses = struct {
             .user_lexicon = h.opts.user_lexicon,
             .recover = false,
             .rerank_neural = rerank,
+            .rerank_electra = false,
             .run_cache = h.run_cache,
         });
         var extra: f64 = 0;

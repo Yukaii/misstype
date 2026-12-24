@@ -13,6 +13,8 @@
 const std = @import("std");
 const keyboard = @import("keyboard.zig");
 const unicode = @import("unicode.zig");
+const electra_rerank = @import("electra_rerank.zig");
+const rerank26 = @import("rerank26.zig");
 const punctuation = @import("punctuation.zig");
 const candidate_mod = @import("candidate.zig");
 const composition_mod = @import("composition.zig");
@@ -587,6 +589,9 @@ pub const Session = struct {
     pick_arena: std.heap.ArenaAllocator,
     /// Per-composition memo of decoded Zhuyin runs for `mixedPass`.
     mixed_run_cache: Lexicon.RunCache,
+    /// Cross-keystroke forward DP beam caches for `livePreview` (clean + recovery lane).
+    beam_cache: Lexicon.BeamCache,
+    lane_beam_cache: Lexicon.BeamCache,
     /// Last `livePreview` decode input key + candidates (skips redundant full
     /// re-decode when an unfinished syllable key leaves `segments` and
     /// `pending[0..cut]` unchanged).
@@ -609,6 +614,15 @@ pub const Session = struct {
     /// starts Chinese after it (auto space).
     latin_run_closed: bool = false,
     pinned_pick: ?[]u8 = null,
+    /// Part 59: ns of the last commit's revision step (kept only while a reranker records).
+    revise_ns: u64 = 0,
+    /// Part 37: an experimental-reranker decision computed ahead of Return for the state after key event
+    /// `spec_gen` (`speculate`); valid only for the next event if it commits. Owned by `gpa`.
+    spec_shown: ?[]u8 = null,
+    spec_choice: ?[]u8 = null,
+    spec_keep: bool = false,
+    spec_gen: u64 = 0,
+    key_gen: u64 = 0,
     explicit_pick: bool = false,
     cursor: ?usize = null,
     segment_texts: ?[]const []const u8 = null,
@@ -618,6 +632,8 @@ pub const Session = struct {
     session_pins: UserLexicon,
     learn_pins: UserLexicon,
     settled_pins: UserLexicon,
+    /// Part 76: the pin-free list `revisedCommit` just decoded, for `rerank26Commit` within the same event.
+    commit_list: ?[]const Candidate = null,
     raw_tail: []const u8 = &.{},
     /// Trailing keys no clean reading covers (the raw tail before typo
     /// repair converted them): what a Shift tap may re-read as English.
@@ -652,6 +668,8 @@ pub const Session = struct {
             .result_arena = .init(gpa),
             .pick_arena = .init(gpa),
             .mixed_run_cache = .init(gpa),
+            .beam_cache = .init(gpa),
+            .lane_beam_cache = .init(gpa),
             .session_pins = .init(gpa),
             .learn_pins = .init(gpa),
             .settled_pins = .init(gpa),
@@ -667,12 +685,15 @@ pub const Session = struct {
         self.result_arena.deinit();
         self.pick_arena.deinit();
         self.mixed_run_cache.deinit();
+        self.beam_cache.deinit();
+        self.lane_beam_cache.deinit();
         self.live_cache_key.deinit(gpa);
         self.composition.deinit(gpa);
         self.session_pins.deinit();
         self.learn_pins.deinit();
         self.settled_pins.deinit();
         if (self.pinned_pick) |p| gpa.free(p);
+        self.dropSpec();
         if (self.retype_before) |r| gpa.free(r);
         self.retypes.deinit(gpa);
         const engine = self.engine;
@@ -690,7 +711,7 @@ pub const Session = struct {
 
     // MARK: Host API
 
-    const arena_retain_limit: usize = 256 * 1024;
+    const arena_retain_limit: usize = 64 * 1024;
     const arena_idle_limit: usize = 16 * 1024;
 
     pub fn rawPhonetic(self: *Session) ![]const u8 {
@@ -799,6 +820,7 @@ pub const Session = struct {
     }
 
     pub fn handle(self: *Session, event_: KeyEvent) !KeyResult {
+        self.key_gen +%= 1;
         _ = self.result_arena.reset(.{ .retain_with_limit = arena_retain_limit });
         self.settings = self.engine.settings;
         const mods = event_.mods;
@@ -904,11 +926,12 @@ pub const Session = struct {
         const keys = self.composition.keys();
         if (cut_index < keys.len and keys[cut_index].isTone()) cut_index += 1;
         if (c.chars.end > shown.utf16_len) return null;
-        const chunk = try unicode.utf16Slice(self.result_arena.allocator(), shown.text, 0, c.chars.end);
+        const judged = (try self.judgedHead(shown, c)) orelse shown;
+        const chunk = try unicode.utf16Slice(self.result_arena.allocator(), judged.text, 0, c.chars.end);
         if (chunk.len == 0) return null;
         const owned = try self.result_arena.allocator().dupe(u8, chunk);
         // The rest of the composition continues after the committed chunk.
-        self.noteCommitted(owned, shown);
+        self.noteCommitted(owned, judged);
         self.composition.dropHead(cut_index);
         self.clearRetypeBefore();
         self.candidates = &.{};
@@ -917,6 +940,45 @@ pub const Session = struct {
         self.selected = 0;
         try self.refresh(false);
         return owned;
+    }
+
+    /// Part 76 (experimental, only with `Lexicon.rerank26_head`): the head `commitSettledHead` is about to commit has never
+    /// been seen by the reranker, and Return will only judge what follows it. Judge every finished syllable now, the
+    /// ones after the head serving as context; null keeps `shown`. Toned one-character syllables only, and the
+    /// other reading must have a word boundary at the same place.
+    fn judgedHead(self: *Session, shown: Candidate, cut: Span) !?Candidate {
+        const dec = self.decoder();
+        const rr = dec.rerank26 orelse return null;
+        if (!dec.rerank26_head or self.selected != 0 or self.segment_texts != null or self.showingComplete()) return null;
+        const n = shown.syllables.len;
+        if (shown.english_spans.len != 0 or shown.runs.len != 1 or shown.utf16_len != n or cut.chars.end != cut.syllables.end) return null;
+        var done: u32 = 0; // finished syllables
+        while (done < n and shown.syllables[done].tone != null) done += 1;
+        if (done < cut.syllables.end) return null;
+        const a = self.arena();
+        const user_lex = self.engine.activeUserLexicon(self.settings);
+        var opts: Lexicon.DecodeOptions = .{
+            .fuzzy = self.settings.fuzzyRepair(),
+            .tone_tolerance = self.settings.tone_tolerance,
+            .user_lexicon = user_lex,
+            .before = self.beforeContext(),
+        };
+        self.reuseBeams(&opts, user_lex);
+        const list = try dec.decodeSegments(a, try self.composition.segments(a), (try self.composition.parsed(a)).pending, opts);
+        var entries: std.ArrayList(rerank26.Entry) = .empty;
+        var from: std.ArrayList(Candidate) = .empty;
+        // Readings that differ only after the head stay in: one of them winning keeps a head that is fine (706 sentences
+        // over 24 characters: +28 / -7 with them, +27 / -11 without).
+        next: for (list) |c| {
+            if (c.english_spans.len != 0 or c.utf16_len != n or c.syllables.len != n) continue;
+            for (c.alignment) |w| {
+                if (w.syllables.end == cut.syllables.end and w.chars.end == cut.chars.end) break;
+            } else continue :next;
+            try entries.append(a, .{ .text = (try c.slice(a, .{ .start = 0, .end = done })).?, .score = c.score, .repairs = @intCast(c.repairs), .unresolved = @intCast(c.unresolved) });
+            try from.append(a, c);
+        }
+        const picked = (try rr.choose(a, entries.items, (try shown.slice(a, .{ .start = 0, .end = done })).?, self.engine.io)) orelse return null;
+        return from.items[picked];
     }
 
     /// Panel click (or any host-side pick) on row `index` of the view.
@@ -1554,6 +1616,34 @@ pub const Session = struct {
         return true;
     }
 
+    /// Everything besides the keys, pins and context that a cached beam depends on.
+    fn decodeStamp(self: *Session, user_lex: ?*const UserLexicon) Lexicon.RunCache.Stamp {
+        const settings = self.settings;
+        const dec = self.decoder();
+        return .{
+            .fuzzy = settings.fuzzyRepair(),
+            .tone_tolerance = settings.tone_tolerance,
+            .repair_cost_offset = dec.repair_cost_offset,
+            .repair_valid_readings = dec.repair_valid_readings,
+            .has_channel = dec.channel != null,
+            .learning_revision = self.engine.learning_revision,
+            .user_lex_ptr = if (user_lex) |u| @intFromPtr(u) else 0,
+            .user_lex_count = if (user_lex) |u| u.count() else 0,
+            .user_dict_revision = dec.user_dict_revision,
+        };
+    }
+
+    /// Part 59 (`Lexicon.commit_reuse`): let a commit-time decode read and leave its columns in the live beam caches.
+    /// They are matched on syllables, pins, context and stamp, so the result is that of a fresh decode; the reranker's
+    /// pool decode then finds every column of the revision decode just made.
+    fn reuseBeams(self: *Session, opts: *Lexicon.DecodeOptions, user_lex: ?*const UserLexicon) void {
+        const dec = self.decoder();
+        if (!dec.commit_reuse or dec.channel != null) return;
+        opts.beam_cache = &self.beam_cache;
+        opts.lane_beam_cache = &self.lane_beam_cache;
+        opts.beam_stamp = self.decodeStamp(user_lex);
+    }
+
     const Live = struct { candidates: []Candidate, raw_tail: []const u8, unread_tail: usize };
 
     /// Candidates for everything converted so far plus the raw tail.
@@ -1569,41 +1659,41 @@ pub const Session = struct {
         const cut = try dec.livePendingCut(a, pending, settings.fuzzyRepair(), settings.tone_tolerance);
         const clean_cut = if (settings.fuzzyRepair()) try dec.livePendingCut(a, pending, false, settings.tone_tolerance) else cut;
         // Explicit pins win: settled pins are dropped from runs with one.
-        var pins = UserLexicon.init(self.gpa);
-        defer pins.deinit();
-        var explicit_runs: std.StringHashMapUnmanaged(void) = .empty;
-        for (self.session_pins.entries.keys()) |key| try explicit_runs.put(a, firstRunPart(key), {});
-        {
-            var it = self.settled_pins.entries.iterator();
-            while (it.next()) |e| {
-                if (explicit_runs.contains(firstRunPart(e.key_ptr.*))) continue;
-                try copyTexts(&pins, e.key_ptr.*, e.value_ptr);
+        // Fast path (99.9% of typing): no explicit session pins -> borrow
+        // `settled_pins` directly without copying its hash map on every key.
+        var pins_owned: UserLexicon = undefined;
+        var has_owned_pins = false;
+        defer if (has_owned_pins) pins_owned.deinit();
+        const pins: *const UserLexicon = if (self.session_pins.isEmpty())
+            &self.settled_pins
+        else blk: {
+            pins_owned = UserLexicon.init(self.gpa);
+            has_owned_pins = true;
+            var explicit_runs: std.StringHashMapUnmanaged(void) = .empty;
+            for (self.session_pins.entries.keys()) |key| try explicit_runs.put(a, firstRunPart(key), {});
+            {
+                var it = self.settled_pins.entries.iterator();
+                while (it.next()) |e| {
+                    if (explicit_runs.contains(firstRunPart(e.key_ptr.*))) continue;
+                    try copyTexts(&pins_owned, e.key_ptr.*, e.value_ptr);
+                }
             }
-        }
-        {
-            var it = self.session_pins.entries.iterator();
-            while (it.next()) |e| {
-                pins.remove(e.key_ptr.*);
-                try copyTexts(&pins, e.key_ptr.*, e.value_ptr);
+            {
+                var it = self.session_pins.entries.iterator();
+                while (it.next()) |e| {
+                    pins_owned.remove(e.key_ptr.*);
+                    try copyTexts(&pins_owned, e.key_ptr.*, e.value_ptr);
+                }
             }
-        }
+            break :blk &pins_owned;
+        };
         const segments = try self.composition.segments(a);
         const before_ctx = self.beforeContext();
-        const live_stamp: Lexicon.RunCache.Stamp = .{
-            .fuzzy = settings.fuzzyRepair(),
-            .tone_tolerance = settings.tone_tolerance,
-            .repair_cost_offset = dec.repair_cost_offset,
-            .repair_valid_readings = dec.repair_valid_readings,
-            .has_channel = dec.channel != null,
-            .learning_revision = self.engine.learning_revision,
-            .user_lex_ptr = if (user_lex) |u| @intFromPtr(u) else 0,
-            .user_lex_count = if (user_lex) |u| u.count() else 0,
-            .user_dict_revision = dec.user_dict_revision,
-        };
+        const live_stamp = self.decodeStamp(user_lex);
         var live_key: std.ArrayList(u8) = .empty;
         const can_live_cache = dec.channel == null;
         if (can_live_cache) {
-            try appendLiveCacheKey(&live_key, a, segments, pending[0..cut], before_ctx, &pins);
+            try appendLiveCacheKey(&live_key, a, segments, pending[0..cut], before_ctx, pins);
             if (cache_armed and std.meta.eql(self.live_cache_stamp, live_stamp) and std.mem.eql(u8, self.live_cache_key.items, live_key.items)) {
                 const copy = try a.alloc(Candidate, self.live_cache_cands.len);
                 for (self.live_cache_cands, copy) |c, *dst| dst.* = try c.deepCopy(a);
@@ -1616,8 +1706,12 @@ pub const Session = struct {
             .fuzzy = settings.fuzzyRepair(),
             .tone_tolerance = settings.tone_tolerance,
             .user_lexicon = user_lex,
-            .locked = if (pins.isEmpty()) null else &pins,
+            .locked = if (pins.isEmpty()) null else pins,
             .before = before_ctx,
+            .rerank_electra = false,
+            .beam_cache = if (can_live_cache) &self.beam_cache else null,
+            .lane_beam_cache = if (can_live_cache) &self.lane_beam_cache else null,
+            .beam_stamp = live_stamp,
         });
         if (!pins.isEmpty() and candidates.len > 0) {
             const floor = candidates[0].score - user_lexicon.pin_bonus / 2;
@@ -1777,20 +1871,42 @@ pub const Session = struct {
     /// with a raw tail or an English reading commits as shown.
     fn revisedCommit(self: *Session) !?Candidate {
         const dec = self.decoder();
+        self.commit_list = null;
         const margin = dec.commit_revise_margin;
-        if (!self.settings.commit_revision or std.math.isInf(margin) or self.settled_pins.isEmpty()) return null;
+        const has_electra = dec.electra_model != null and dec.electra_eval != null and dec.electra_weight > 0;
+        if (!self.settings.commit_revision or std.math.isInf(margin) or (!has_electra and self.settled_pins.isEmpty())) return null;
         if (self.explicit_pick or !self.session_pins.isEmpty() or self.selecting or self.cursor != null or
             self.segment_texts != null or self.composition.caret != null or self.symbol_menu != null or
             self.raw_tail.len != 0 or !self.hasSelected() or self.selected != 0 or self.showingComplete()) return null;
         const shown = self.candidates[self.selected];
         if (shown.runs.len == 0 or shown.english_spans.len != 0) return null;
-        const last_run = shown.runs.len - 1;
+        const all_toned = blk: {
+            for (shown.syllables) |s| if (s.tone == null) break :blk false;
+            break :blk true;
+        };
         const a = self.arena();
+        // Fast path when no pins settled yet: live candidates already hold the
+        // full un-pinned beam (minus ELECTRA), so rerank directly with zero re-decode.
+        if (self.settled_pins.isEmpty()) {
+            if (!has_electra or !all_toned or shown.runs.len != 1 or self.candidates.len < 2) return null;
+            if (self.candidates[0].score - self.candidates[1].score > dec.electra_margin) return null;
+            const copy = try a.dupe(Candidate, self.candidates);
+            dec.rerankElectra(copy, self.beforeContext(), .none);
+            const top = copy[0];
+            if (unicode.equal(top.text, shown.text) or top.english_spans.len != 0 or top.utf16_len != shown.utf16_len) return null;
+            for (copy[1..]) |c| if (unicode.equal(c.text, shown.text)) {
+                return if (top.score - c.score >= dec.electra_commit_margin) top else null;
+            };
+            return null;
+        }
+        const last_run = shown.runs.len - 1;
         // Keep the settled pins of earlier runs only.
         var pins = UserLexicon.init(self.gpa);
         defer pins.deinit();
         var released = false;
-        {
+        if (last_run == 0) {
+            released = true;
+        } else {
             var it = self.settled_pins.entries.iterator();
             while (it.next()) |e| {
                 const run = std.fmt.parseInt(usize, firstRunPart(e.key_ptr.*), 10) catch continue;
@@ -1807,29 +1923,387 @@ pub const Session = struct {
         const cut = try dec.livePendingCut(a, pending, settings.fuzzyRepair(), settings.tone_tolerance);
         if (cut != pending.len) return null;
         const user_lex = self.engine.activeUserLexicon(settings);
-        const revised = try dec.decodeSegments(a, try self.composition.segments(a), pending, .{
+        const share = dec.commit_one_decode and dec.rerank26 != null and pins.isEmpty();
+        const skip_rec = dec.commit_revise_skip_recover and shown.repairs == 0 and shown.unresolved == 0;
+        var opts: Lexicon.DecodeOptions = .{
             .fuzzy = settings.fuzzyRepair(),
             .tone_tolerance = settings.tone_tolerance,
             .user_lexicon = user_lex,
             .locked = if (pins.isEmpty()) null else &pins,
             .before = self.beforeContext(),
-        });
+            .recover = !skip_rec or share,
+        };
+        self.reuseBeams(&opts, user_lex);
+        var revised: []const Candidate = try dec.decodeSegments(a, try self.composition.segments(a), pending, opts);
+        if (share) {
+            self.commit_list = revised;
+            // The judge needs the recovery lane (slips that read cleanly); the revision of a clean preview must not see it.
+            if (skip_rec) {
+                var clean: std.ArrayList(Candidate) = .empty;
+                for (revised) |c| if (!c.recovered) try clean.append(a, c);
+                revised = clean.items;
+            }
+        }
         if (revised.len == 0) return null;
         const top = revised[0];
         if (unicode.equal(top.text, shown.text) or top.english_spans.len != 0 or top.utf16_len != shown.utf16_len) return null;
+        const eff_margin = if (has_electra and all_toned) dec.electra_commit_margin else margin;
         // Shown text outside the new list is a beam artifact, not evidence
         // against it (the pins only steered the search): keep it.
         for (revised[1..]) |c| if (unicode.equal(c.text, shown.text)) {
-            return if (top.score - c.score >= margin) top else null;
+            return if (top.score - c.score >= eff_margin) top else null;
         };
         return null;
+    }
+
+    /// Part 18 local re-decode (off unless `Lexicon.local_redecode_positions`
+    /// > 0). The text about to be committed (`revised`, else the preview) is
+    /// scored by the MSED discriminator per character; around each of its most
+    /// suspicious characters a 3-syllable span is re-decoded with every other
+    /// character pinned as settled text, so the beam searches only that span
+    /// with the context on both sides fixed and the usual reranks. The best
+    /// span reading replaces the commit when it beats the committed text in
+    /// the same list by `Lexicon.local_redecode_margin`. Same guards as
+    /// `revisedCommit`, plus: fully toned, one run, one character per syllable.
+    fn localRefine(self: *Session, revised: ?Candidate) !?Candidate {
+        const dec = self.decoder();
+        const positions = dec.local_redecode_positions;
+        if (positions == 0 or dec.electra_model == null or dec.electra_eval == null) return null;
+        if (!self.settings.commit_revision or self.explicit_pick or !self.session_pins.isEmpty() or self.selecting or
+            self.cursor != null or self.segment_texts != null or self.composition.caret != null or self.symbol_menu != null or
+            self.raw_tail.len != 0 or !self.hasSelected() or self.selected != 0 or self.showingComplete()) return null;
+        const base = revised orelse self.candidates[self.selected];
+        const lists = (try self.localLists(base, positions)) orelse return null;
+        var best: ?Candidate = null;
+        var best_gain: f64 = dec.local_redecode_margin;
+        for (lists) |local| {
+            if (local.len == 0) continue;
+            const top = local[0];
+            if (unicode.equal(top.text, base.text) or top.english_spans.len != 0 or top.utf16_len != base.utf16_len) continue;
+            for (local[1..]) |c| if (unicode.equal(c.text, base.text)) {
+                const gain = top.score - c.score;
+                if (gain >= best_gain) {
+                    best_gain = gain;
+                    best = top;
+                }
+                break;
+            };
+        }
+        return best;
+    }
+
+    /// MSED per-character logits of `text` (`n` characters; higher = looks replaced), or null when it cannot be scored.
+    fn suspicion(self: *Session, text: []const u8, n: usize) !?[]f32 {
+        const dec = self.decoder();
+        const table = dec.electra_model orelse return null;
+        const eval = dec.electra_eval orelse return null;
+        const a = self.arena();
+        const max_n = @min(table.max_seq - 2, electra_rerank.Evaluator.max_logit_tokens);
+        const tokens = try a.alloc(u16, n);
+        if (eval.encodeUtf8(text, tokens) != n) return null;
+        // Longer text is covered by a head and a tail window, keeping the larger logit where they overlap.
+        const logits = try a.alloc(f32, n);
+        @memset(logits, -std.math.inf(f32));
+        var scratch: [electra_rerank.Evaluator.max_logit_tokens]f32 = undefined;
+        var start: usize = 0;
+        while (true) {
+            const len = @min(max_n, n - start);
+            if (!eval.tokenLogits(table, tokens[start..][0..len], scratch[0..len])) return null;
+            for (0..len) |i| logits[start + i] = @max(logits[start + i], scratch[i]);
+            if (start + len >= n) break;
+            start = n - max_n;
+        }
+        return logits;
+    }
+
+    /// Character indices, most suspicious first.
+    fn suspicionOrder(a: std.mem.Allocator, logits: []const f32) ![]usize {
+        const order = try a.alloc(usize, logits.len);
+        for (order, 0..) |*o, i| o.* = i;
+        std.mem.sort(usize, order, logits, struct {
+            fn gt(lg: []const f32, x: usize, y: usize) bool {
+                return lg[x] > lg[y] or (lg[x] == lg[y] and x < y);
+            }
+        }.gt);
+        return order;
+    }
+
+    /// Part 70 (experimental, only with `Lexicon.rerank26_propose`): `shown` with one of the characters the reranker
+    /// itself finds most suspicious replaced by another of the same reading, best unigram scores first. Scores are
+    /// relative to `shown`: `w` of the unigram difference minus `off`. Reaches names and rare words that no lexicon
+    /// word supplies.
+    const Homophones = struct {
+        session: *Session,
+        shown: Candidate,
+        out: std.ArrayList(Candidate) = .empty,
+
+        /// The small MSED finds some character suspicious enough for a pass the gate would skip.
+        fn alone(ctx: *anyopaque) anyerror!bool {
+            const self: *Homophones = @ptrCast(@alignCast(ctx));
+            const least = self.session.decoder().rerank26_propose.alone_min;
+            if (least == -std.math.inf(f64)) return true;
+            const logits = (try self.session.suspicion(self.shown.text, self.shown.syllables.len)) orelse return false;
+            for (logits) |v| if (v >= least) return true;
+            return false;
+        }
+
+        fn make(ctx: *anyopaque, a: std.mem.Allocator, logits: []const f32) anyerror![]const rerank26.Entry {
+            const self: *Homophones = @ptrCast(@alignCast(ctx));
+            const dec = self.session.decoder();
+            const p = dec.rerank26_propose;
+            const shown = self.shown;
+            const chars = try unicode.characters(a, shown.text);
+            if (chars.len != logits.len) return &.{};
+            const starts = try a.alloc(usize, chars.len);
+            var at: usize = 0;
+            for (chars, starts) |c, *s| {
+                s.* = at;
+                at += c.len;
+            }
+            for ((try suspicionOrder(a, logits))[0..@min(p.positions, chars.len)]) |j| {
+                if (logits[j] < p.min_logit) break;
+                const options = try dec.segmentOptions(a, shown.syllables, .{ .start = @intCast(j), .end = @intCast(j + 1) }, false, false);
+                var own: f64 = -13; // about the rarest unigram score of the lexicon
+                for (options) |o| if (unicode.equal(o.text, chars[j])) {
+                    own = o.score;
+                    break;
+                };
+                var taken: usize = 0;
+                for (options) |o| {
+                    if (taken >= p.per) break;
+                    // One BMP Han character, as everything the packed pass was trained on.
+                    if (o.text.len != 3 or chars[j].len != 3 or unicode.equal(o.text, chars[j]) or unicode.characterCount(o.text) != 1) continue;
+                    var c = shown;
+                    c.text = try std.mem.concat(a, u8, &.{ shown.text[0..starts[j]], o.text, shown.text[starts[j] + 3 ..] });
+                    c.score = p.w * (o.score - own) - p.off;
+                    try self.out.append(a, c);
+                    taken += 1;
+                }
+            }
+            const entries = try a.alloc(rerank26.Entry, self.out.items.len);
+            for (self.out.items, entries) |c, *e| e.* = .{ .text = c.text, .score = c.score, .repairs = @intCast(c.repairs), .unresolved = 0 };
+            return entries;
+        }
+    };
+
+    /// Null unless `shown` can take homophone proposals: one run, one character per syllable.
+    fn homophoneProposer(h: *Homophones) ?rerank26.Reranker.Proposer {
+        const p = h.session.decoder().rerank26_propose;
+        const c = h.shown;
+        const n = c.syllables.len;
+        if (p.positions == 0 or n < 2 or c.runs.len != 1 or c.unresolved != 0 or n != c.utf16_len or n != unicode.characterCount(c.text)) return null;
+        return .{ .ctx = h, .make = &Homophones.make, .alone = if (p.alone_min == std.math.inf(f64)) null else &Homophones.alone };
+    }
+
+    /// The Part 18 span re-decodes around the `positions` most suspicious characters of `base` (MSED per-character
+    /// logits), one decode list per position, or null when `base` is not fully toned, one run, one character per
+    /// syllable, or no MSED is loaded. Shared by `localRefine` and the Part 42 reranker pool.
+    fn localLists(self: *Session, base: Candidate, positions: usize) !?[]const []const Candidate {
+        const dec = self.decoder();
+        if (dec.electra_model == null or dec.electra_eval == null) return null;
+        if (base.runs.len != 1 or base.english_spans.len != 0 or base.unresolved != 0) return null;
+        for (base.syllables) |syl| if (syl.tone == null) return null;
+        const a = self.arena();
+        const chars = try unicode.characters(a, base.text);
+        const n = chars.len;
+        if (n < 2 or n != base.syllables.len or n != base.utf16_len) return null;
+        const logits = (try self.suspicion(base.text, n)) orelse return null;
+        const order = try suspicionOrder(a, logits);
+        const settings = self.settings;
+        const pending = (try self.composition.parsed(a)).pending;
+        const segments = try self.composition.segments(a);
+        const user_lex = self.engine.activeUserLexicon(settings);
+        const lists = try a.alloc([]const Candidate, @min(positions, n));
+        for (order[0..@min(positions, n)], lists) |j, *out| {
+            const lo = j -| 1;
+            const hi = @min(n, j + 2);
+            var pins = UserLexicon.init(self.gpa);
+            defer pins.deinit();
+            for (chars, 0..) |ch, i| {
+                if (i >= lo and i < hi) continue;
+                const key = try std.fmt.allocPrint(a, "0#@{d}", .{i});
+                try pins.setSingle(key, ch, .{ .count = 1, .updated_at = 0 });
+            }
+            const local = try dec.decodeSegments(a, segments, pending, .{
+                .fuzzy = settings.fuzzyRepair(),
+                .tone_tolerance = settings.tone_tolerance,
+                .user_lexicon = user_lex,
+                .locked = &pins,
+                .before = self.beforeContext(),
+                // A clean commit needs no recovery lane (as `revisedCommit`).
+                .recover = !(dec.commit_revise_skip_recover and base.repairs == 0 and base.unresolved == 0),
+            });
+            out.* = local;
+        }
+        return lists;
+    }
+
+    /// Part 26 experimental reranker (lab notebook Part 26; null unless
+    /// `Lexicon.rerank26` is set, which only `misstype-dev` does). Rescores
+    /// the commit's pool with a separate model and may replace the commit
+    /// under the Part 25 gate. Same guards as `revisedCommit`: never after a
+    /// pick, pin, open list or cursor, nor with a raw tail, English, or any
+    /// toneless syllable. The
+    /// pool comes from the live list plus the shipped MSED rerank when no pin
+    /// has settled, else from a fresh decode (`rerank26_redecode` forces it).
+    fn dropSpec(self: *Session) void {
+        if (self.spec_shown) |b| self.gpa.free(b);
+        if (self.spec_choice) |b| self.gpa.free(b);
+        self.spec_shown = null;
+        self.spec_choice = null;
+        self.spec_keep = false;
+    }
+
+    /// Part 37 (experimental, only with `Lexicon.rerank26`): compute now what the reranker would decide if the
+    /// next key event committed, so that commit can reuse it. Pure with respect to the visible state; a later key
+    /// event makes it stale (`key_gen`). Returns whether the reranker ran.
+    pub fn speculate(self: *Session) !bool {
+        self.dropSpec();
+        const rr = self.decoder().rerank26 orelse return false;
+        if (self.composition.isEmpty()) return false;
+        defer self.commit_list = null;
+        var revised = try self.revisedCommit();
+        if (try self.localRefine(revised)) |c| revised = c;
+        if (self.rerank26Guards(revised) == null) return false;
+        const shown = (self.rerank26Guards(revised)).?;
+        const before = rr.stats.scored;
+        const got = try self.rerank26Commit(revised);
+        rr.stats.spec_runs += 1;
+        rr.stats.spec_scored += rr.stats.scored - before;
+        // Part 47: a cancelled run scored nothing meaningful; keep no decision, so Return computes as usual.
+        if (electra_rerank.Base.cancel_requested.load(.acquire)) return false;
+        self.spec_shown = try self.gpa.dupe(u8, shown.text);
+        if (got) |c| self.spec_choice = try self.gpa.dupe(u8, c.text) else self.spec_keep = true;
+        self.spec_gen = self.key_gen;
+        return rr.stats.scored != before;
+    }
+
+    /// The text the reranker would revise, or null when a guard skips it.
+    fn rerank26Guards(self: *Session, revised: ?Candidate) ?Candidate {
+        if (self.explicit_pick or !self.session_pins.isEmpty() or self.selecting or self.cursor != null or
+            self.segment_texts != null or self.composition.caret != null or self.symbol_menu != null or
+            self.raw_tail.len != 0 or !self.hasSelected() or self.selected != 0 or self.showingComplete()) return null;
+        const shown = revised orelse self.candidates[self.selected];
+        if (shown.runs.len == 0 or shown.english_spans.len != 0) return null;
+        for (shown.syllables) |syl| if (syl.tone == null) return null;
+        return shown;
+    }
+
+    fn rerank26Commit(self: *Session, revised: ?Candidate) !?Candidate {
+        const dec = self.decoder();
+        const rr = dec.rerank26 orelse return null;
+        if (self.explicit_pick or !self.session_pins.isEmpty() or self.selecting or self.cursor != null or
+            self.segment_texts != null or self.composition.caret != null or self.symbol_menu != null or
+            self.raw_tail.len != 0 or !self.hasSelected() or self.selected != 0 or self.showingComplete()) return null;
+        const shown = revised orelse self.candidates[self.selected];
+        if (shown.runs.len == 0 or shown.english_spans.len != 0) return null;
+        // Like the shipped MSED rerank: never revise toneless or partly toned
+        // text the typist has already read in the preview.
+        for (shown.syllables) |syl| if (syl.tone == null) return null;
+        // Part 37: a decision speculated for exactly this state (only the committing event since).
+        if (self.spec_shown) |ss| if (self.spec_gen +% 1 == self.key_gen and std.mem.eql(u8, ss, shown.text)) {
+            rr.stats.spec_hits += 1;
+            if (self.spec_keep) return null;
+            if (self.spec_choice) |want| for (self.candidates) |c| {
+                if (std.mem.eql(u8, c.text, want)) {
+                    if (c.english_spans.len != 0 or c.utf16_len != shown.utf16_len) return null;
+                    return c;
+                }
+            };
+        };
+        const a = self.arena();
+        const t0 = std.Io.Clock.Timestamp.now(self.engine.io, .awake);
+        const list: []const Candidate = if (self.settled_pins.isEmpty() and !dec.rerank26_redecode) blk: {
+            const copy = try a.dupe(Candidate, self.candidates);
+            dec.rerankElectra(copy, self.beforeContext(), .none);
+            break :blk copy;
+        } else if (self.commit_list) |list| list else blk: {
+            const settings = self.settings;
+            const pending = (try self.composition.parsed(a)).pending;
+            const user_lex = self.engine.activeUserLexicon(settings);
+            var opts: Lexicon.DecodeOptions = .{
+                .fuzzy = settings.fuzzyRepair(),
+                .tone_tolerance = settings.tone_tolerance,
+                .user_lexicon = user_lex,
+                .before = self.beforeContext(),
+            };
+            self.reuseBeams(&opts, user_lex);
+            break :blk try dec.decodeSegments(a, try self.composition.segments(a), pending, opts);
+        };
+        const entries = try a.alloc(rerank26.Entry, list.len);
+        for (list, entries) |c, *e| e.* = .{ .text = c.text, .score = c.score, .repairs = @intCast(c.repairs), .unresolved = @intCast(c.unresolved) };
+        const extra = try self.rerank26Extra(shown, list);
+        const xe = try a.alloc(rerank26.Entry, extra.len);
+        for (extra, xe) |c, *e| e.* = .{ .text = c.text, .score = c.score, .repairs = @intCast(c.repairs), .unresolved = @intCast(c.unresolved) };
+        const list_ns: u64 = @intCast(t0.untilNow(self.engine.io).raw.nanoseconds);
+        var h: Homophones = .{ .session = self, .shown = shown };
+        const picked = try rr.chooseWithProposals(a, entries, xe, homophoneProposer(&h), shown.text, self.engine.io);
+        if (rr.record) try rr.stats.stages.append(rr.gpa, .{
+            self.revise_ns, list_ns, @as(u64, @intCast(t0.untilNow(self.engine.io).raw.nanoseconds)) - list_ns, @intFromBool(!self.settled_pins.isEmpty()),
+        });
+        const chosen = picked orelse return null;
+        const c = if (chosen < list.len) list[chosen] else if (chosen < list.len + extra.len) extra[chosen - list.len] else h.out.items[chosen - list.len - extra.len];
+        if (c.english_spans.len != 0 or c.utf16_len != shown.utf16_len) return null;
+        return c;
+    }
+
+    /// Part 42: span re-decode alternatives of `shown` for the reranker pool (empty unless
+    /// `Lexicon.rerank26_local`). A local list's score difference to `shown` is moved onto the live list's scale:
+    /// score = score of `shown` in `list` + (alternative − `shown`, both in the same span re-decode).
+    fn rerank26Extra(self: *Session, shown: Candidate, list: []const Candidate) ![]const Candidate {
+        const dec = self.decoder();
+        if (dec.rerank26_local == 0) return &.{};
+        var base_main: ?f64 = null;
+        for (list) |c| if (unicode.equal(c.text, shown.text)) {
+            base_main = c.score;
+            break;
+        };
+        const bm = base_main orelse return &.{};
+        const lists = (try self.localLists(shown, dec.rerank26_local)) orelse return &.{};
+        const a = self.arena();
+        var out: std.ArrayList(Candidate) = .empty;
+        for (lists) |local| {
+            var base_local: ?f64 = null;
+            for (local) |c| if (unicode.equal(c.text, shown.text)) {
+                base_local = c.score;
+                break;
+            };
+            const bl = base_local orelse continue;
+            var taken: usize = 0;
+            for (local) |c| {
+                if (taken >= dec.rerank26_local_per) break;
+                if (unicode.equal(c.text, shown.text) or c.english_spans.len != 0 or c.utf16_len != shown.utf16_len) continue;
+                taken += 1;
+                var seen = false;
+                for (out.items) |o| if (unicode.equal(o.text, c.text)) {
+                    seen = true;
+                    break;
+                };
+                if (seen) continue;
+                var cc = c;
+                cc.score = bm + (c.score - bl);
+                try out.append(a, cc);
+            }
+        }
+        return out.items;
     }
 
     fn commitText(self: *Session, raw: bool) !?[]const u8 {
         if (self.composition.isEmpty()) return null;
         const r = self.result_arena.allocator();
         const learnable = !raw and self.raw_tail.len == 0 and self.hasSelected() and !self.showingComplete();
-        const revised = if (raw) null else try self.revisedCommit();
+        const t0 = std.Io.Clock.Timestamp.now(self.engine.io, .awake);
+        defer self.commit_list = null;
+        var revised = if (raw) null else try self.revisedCommit();
+        if (self.decoder().rerank26) |rr| if (rr.record) {
+            self.revise_ns = @intCast(t0.untilNow(self.engine.io).raw.nanoseconds);
+        };
+        if (!raw) if (try self.localRefine(revised)) |c| {
+            revised = c;
+        };
+        if (!raw) if (try self.rerank26Commit(revised)) |c| {
+            revised = c;
+        };
         var text: []const u8 = if (raw) try self.composition.rawPhonetic(r) else if (revised) |c| try r.dupe(u8, c.text) else try r.dupe(u8, try self.previewText(r));
         if (text.len == 0) {
             const a = self.arena();
@@ -1876,6 +2350,8 @@ pub const Session = struct {
         self.unpicked_top = null;
         _ = self.pick_arena.reset(.free_all);
         self.mixed_run_cache.clear();
+        self.beam_cache.clear();
+        self.lane_beam_cache.clear();
         self.live_cache_valid = false;
         self.live_cache_cands = &.{};
         _ = self.arenas[1 - self.cur].reset(.free_all);
@@ -2460,4 +2936,130 @@ test "1000 sessions with cursor edits and commits release all memory" {
         _ = try session.commit();
         try std.testing.expectEqualStrings("", (try session.view()).preedit);
     }
+}
+
+test "cross-keystroke BeamCache matches uncached decode across typing, settle, and backspace" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const tsv =
+        "ㄋㄧˇ\t你\t-4.0\n" ++
+        "ㄋㄧˇ\t妳\t-5.0\n" ++
+        "ㄏㄠˇ\t好\t-4.0\n" ++
+        "ㄋㄧˇ-ㄏㄠˇ\t你好\t-5.0\n" ++
+        "ㄇㄚ˙\t嗎\t-4.0\n" ++
+        "ㄨㄛˇ\t我\t-4.0\n" ++
+        "ㄐㄧㄣ\t今\t-4.0\n" ++
+        "ㄊㄧㄢ\t天\t-4.0\n" ++
+        "ㄐㄧㄣ-ㄊㄧㄢ\t今天\t-4.5\n" ++
+        "ㄏㄣˇ\t很\t-4.0\n" ++
+        "ㄎㄞ\t開\t-4.0\n" ++
+        "ㄒㄧㄣ\t心\t-4.0\n" ++
+        "ㄎㄞ-ㄒㄧㄣ\t開心\t-4.5\n";
+    const dec = try Lexicon.create(a, &.{tsv}, "");
+    const engine = try Engine.create(a, threaded.io(), dec);
+    defer engine.release();
+
+    const s_cached = try Session.create(engine);
+    defer s_cached.destroy();
+    const s_fresh = try Session.create(engine);
+    defer s_fresh.destroy();
+
+    // Type 9 syllables (triggers settled_pins growth across keys), then backspace twice, then retype.
+    const seq = "su3cl3a87ji3rup w0 c/3d9 vu ";
+    var ts: f64 = 1000;
+    for (seq) |ch| {
+        ts += 0.05;
+        const ev: KeyEvent = if (ch == ' ')
+            .{ .kind = .space, .timestamp = ts }
+        else
+            .{ .kind = .character, .label = &.{ch}, .text = &.{ch}, .timestamp = ts };
+        _ = try s_cached.handle(ev);
+        s_fresh.beam_cache.clear();
+        s_fresh.lane_beam_cache.clear();
+        _ = try s_fresh.handle(ev);
+        const vc = try s_cached.view();
+        const vf = try s_fresh.view();
+        try std.testing.expectEqualStrings(vf.preedit, vc.preedit);
+        try std.testing.expectEqual(vf.candidates.len, vc.candidates.len);
+        for (vf.candidates, vc.candidates) |e, g| try std.testing.expectEqualStrings(e, g);
+    }
+    try std.testing.expect(s_cached.beam_cache.valid);
+    for (0..3) |_| {
+        ts += 0.05;
+        _ = try s_cached.handle(.{ .kind = .backspace, .timestamp = ts });
+        s_fresh.beam_cache.clear();
+        s_fresh.lane_beam_cache.clear();
+        _ = try s_fresh.handle(.{ .kind = .backspace, .timestamp = ts });
+        const vc = try s_cached.view();
+        const vf = try s_fresh.view();
+        try std.testing.expectEqualStrings(vf.preedit, vc.preedit);
+        try std.testing.expectEqual(vf.candidates.len, vc.candidates.len);
+    }
+}
+
+test "commit_reuse commits the same text as fresh commit-time decodes across typing, edits and learning (Part 59)" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const tsv =
+        "ㄋㄧˇ\t你\t-4.0\n" ++
+        "ㄋㄧˇ\t妳\t-4.1\n" ++
+        "ㄏㄠˇ\t好\t-4.0\n" ++
+        "ㄋㄧˇ-ㄏㄠˇ\t你好\t-5.0\n" ++
+        "ㄇㄚ˙\t嗎\t-4.0\n" ++
+        "ㄨㄛˇ\t我\t-4.0\n" ++
+        "ㄐㄧㄣ\t今\t-4.0\n" ++
+        "ㄐㄧㄣ\t金\t-3.9\n" ++
+        "ㄊㄧㄢ\t天\t-4.0\n" ++
+        "ㄐㄧㄣ-ㄊㄧㄢ\t今天\t-4.5\n" ++
+        "ㄏㄣˇ\t很\t-4.0\n" ++
+        "ㄎㄞ\t開\t-4.0\n" ++
+        "ㄒㄧㄣ\t心\t-4.0\n" ++
+        "ㄒㄧㄣ\t新\t-3.9\n" ++
+        "ㄎㄞ-ㄒㄧㄣ\t開心\t-4.5\n";
+    var engines: [2]*Engine = undefined;
+    var sessions: [2]*Session = undefined;
+    for (0..2) |i| {
+        const dec = try Lexicon.create(a, &.{tsv}, "");
+        dec.commit_reuse = i == 1;
+        engines[i] = try Engine.create(a, threaded.io(), dec);
+        sessions[i] = try Session.create(engines[i]);
+    }
+    defer for (0..2) |i| {
+        sessions[i].destroy();
+        engines[i].release();
+    };
+    // Keys, then `<` backspace, `[` left, `]` right, `!` Return; the last runs follow what earlier commits taught.
+    const seqs = [_][]const u8{
+        "su3cl3a87ji3rup wu0 c/3d9 vup !",
+        "su3cl3a87ji3rup wu0 c/3d9 vup <<<vup !",
+        "su3cl3a87ji3rup wu0 [[[su3]]]d9 vup !",
+        "sucla8jirupwu0c/d9vup!",
+        "su3cl3a87ji3rup wu0 c/3d9 vup !",
+    };
+    var ts: f64 = 1000;
+    var commits: usize = 0;
+    for (seqs) |seq| for (seq) |ch| {
+        ts += 0.05;
+        const ev: KeyEvent = switch (ch) {
+            ' ' => .{ .kind = .space, .timestamp = ts },
+            '<' => .{ .kind = .backspace, .timestamp = ts },
+            '[' => .{ .kind = .left, .timestamp = ts },
+            ']' => .{ .kind = .right, .timestamp = ts },
+            '!' => .{ .kind = .enter, .timestamp = ts },
+            else => .{ .kind = .character, .label = &.{ch}, .text = &.{ch}, .timestamp = ts },
+        };
+        const want = try sessions[0].handle(ev);
+        const got = try sessions[1].handle(ev);
+        try std.testing.expectEqual(want.commit == null, got.commit == null);
+        if (want.commit) |w| {
+            try std.testing.expectEqualStrings(w, got.commit.?);
+            commits += 1;
+        }
+        const vw = try sessions[0].view();
+        const vg = try sessions[1].view();
+        try std.testing.expectEqualStrings(vw.preedit, vg.preedit);
+        try std.testing.expectEqual(vw.candidates.len, vg.candidates.len);
+        for (vw.candidates, vg.candidates) |x, y| try std.testing.expectEqualStrings(x, y);
+    };
+    try std.testing.expectEqual(seqs.len, commits);
 }

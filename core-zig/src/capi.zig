@@ -135,6 +135,66 @@ fn joinPath(dir: []const u8, name: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, name });
 }
 
+fn trialFile(dir: []const u8, name: []const u8) ![]u8 {
+    const path = try joinPath(dir, name);
+    defer gpa.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(io(), path, gpa, .limited(1 << 20));
+}
+
+/// Load the signed trial assets together. No worker or decoder state changes
+/// until the model, both exit probes and the skip classifier are ready.
+fn loadTrial(dir: []const u8) !*core.rerank26.Reranker {
+    const skip = try trialFile(dir, "skip.txt");
+    defer gpa.free(skip);
+    const exit = try trialFile(dir, "h8b_p46.msex");
+    defer gpa.free(exit);
+    const suspicion = try trialFile(dir, "h8b_own_p46.msex");
+    defer gpa.free(suspicion);
+    const path = try joinPath(dir, "h8bv3.msed");
+    defer gpa.free(path);
+    const rr = try core.rerank26.Reranker.load(gpa, io(), path, 4, false, .map, null);
+    errdefer rr.destroy();
+    rr.gate = .{
+        .w = 0.7,
+        .stick = 1.5,
+        .tau = 2,
+        .gap = 8,
+        .pool_gap = 8,
+        .cap = 16,
+        .extra_cap = 4,
+        .near = 8,
+        .packed_pass = true,
+        .skip = try core.rerank26.SkipModel.parse(skip),
+    };
+    rr.eval.share_spans = true;
+    rr.exit = try core.rerank26.Base.Exit.parse(gpa, exit, rr.table);
+    rr.exit.?.slack = 8;
+    try rr.setSuspicion(suspicion);
+    try rr.eval.keepSentence();
+    rr.workers = rr.eval.startPoolWithQoS(rr.threads, true);
+    return rr;
+}
+
+export fn misstype_engine_set_trial_reranker(engine_: ?*Engine, dir_: ?[*:0]const u8) callconv(.c) i32 {
+    const engine = engine_ orelse return 0;
+    const dec = engine.decoder;
+    const enabled = dir_ != null;
+    if ((dec.rerank26 != null) == enabled) return 1;
+    if (dir_) |dir| {
+        if (comptime @import("builtin").os.tag == .wasi) return 0;
+        if (dec.word_model == null) return 0;
+        dec.rerank26 = loadTrial(std.mem.span(dir)) catch return 0;
+    } else if (dec.rerank26) |rr| {
+        rr.destroy();
+        dec.rerank26 = null;
+    }
+    dec.commit_reuse = enabled;
+    dec.commit_one_decode = enabled;
+    dec.rerank26_head = enabled;
+    dec.rerank26_propose = .{ .positions = if (enabled) 2 else 0 };
+    return 1;
+}
+
 fn loadDecoder(dir: []const u8) !?*core.Lexicon {
     const lexicon_path = try joinPath(dir, "lexicon.tsv");
     defer gpa.free(lexicon_path);

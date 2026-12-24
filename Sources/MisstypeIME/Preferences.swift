@@ -12,6 +12,18 @@ import MisstypeMacKit
 /// - candidateKeys: selection keys, active only in selection mode (Down/Tab
 ///   or the syllable cursor); they are Zhuyin keys while typing.
 enum MisstypePrefs {
+    static let trialDirectory: String? = {
+        guard Bundle.main.object(forInfoDictionaryKey: "MisstypeV82Trial") as? Bool == true else { return nil }
+        return Bundle.main.resourceURL?.appendingPathComponent("V82").path
+    }()
+    static let trialKey = "MisstypeV82Mode"
+
+    static func rerankerDirectory(commitRevision: Bool) -> String? {
+        guard let trialDirectory, commitRevision,
+              UserDefaults.standard.string(forKey: trialKey) == "smart" else { return nil }
+        return trialDirectory
+    }
+
     static func register() {
         // Repair was an on/off switch before 2026-10-06: carry an explicit
         // "off" over once, then drop the old key.
@@ -26,6 +38,7 @@ enum MisstypePrefs {
         for key in ["MisstypeJevEnabled", "MisstypeJevRichContext", "MisstypeJevApiKey", "MisstypeJevModel"] {
             defaults.removeObject(forKey: key)
         }
+        if trialDirectory != nil { defaults.register(defaults: [trialKey: "smart"]) }
         UserDefaults.standard.register(defaults: [
             "MisstypeRepairStrength": RepairStrength.standard.rawValue,
             "MisstypeToneTolerance": true,

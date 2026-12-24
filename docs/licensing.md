@@ -65,3 +65,10 @@ files matched Hairline and the installed npm packages. Both footer links and
 all local links on the license page worked at the root and under `/misstype/`.
 The Python suite passed all 68 tests. `--build-only` also preserved the running
 IME process. The DMG and update ZIP were not regenerated for this check.
+
+The compact word model includes a modified Chinese ELECTRA small discriminator.
+The optional macOS V82 model derives from the base discriminator. Both upstream
+model cards identify Apache-2.0. Ship the license and change notice under
+`third_party/ChineseELECTRA/` with the corresponding models. V82's training
+text, what its source terms do not cover, and the take-down process are in
+`third_party/HPLT/LICENSE.md`.
