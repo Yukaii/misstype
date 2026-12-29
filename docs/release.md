@@ -351,9 +351,9 @@ Verified 2026-10-04 on macOS 27 (arm64 host, ad-hoc signed, local feed on
   build-number comparison.
 - Linux packaging (see `docs/linux-port.md` L4).
 
-### V82 macOS preview
+### V82 reranker and previews
 
-The preview branch keeps the four inference files in `models/v82/` (the
+The repository keeps the four inference files in `models/v82/` (the
 weights in Git LFS) and sets `MISSTYPE_V82_DIR` in `release.yml`. For a local
 build, pass the same variable to `script/package_release.sh`. Without it the
 package has no V82 files or control. `script/stage_v82.py` checks the word

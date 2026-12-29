@@ -184,7 +184,7 @@ void misstype_engine_set_channel_learning(misstype_engine *engine, int32_t enabl
  * it while fuzzy_repair stays 1; fuzzy_repair = 0 means off. */
 void misstype_engine_set_repair_strength(misstype_engine *engine, int32_t level);
 
-/* Optional offline V82 trial. Pass a trusted bundle directory to enable
+/* Optional offline V82 sentence reranker. Pass a trusted bundle directory to enable
  * once, NULL to unload. Call between events, serialized with all engine
  * sessions. 1 on success, 0 on load failure (standard remains active). */
 int32_t misstype_engine_set_trial_reranker(misstype_engine *engine, const char *directory);

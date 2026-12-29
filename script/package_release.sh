@@ -53,7 +53,7 @@ notarize() {
 # --- The input method -------------------------------------------------------
 SWIFT_BUILD_FLAGS="$ARCHS" ./script/build_and_run.sh --build-only
 set_version "$APP_DIR/Contents/Info.plist"
-# A trial release must include the exact offline model before signing.
+# The offline V82 reranker: exact files, staged before signing.
 if [[ -n "${MISSTYPE_V82_DIR:-}" ]]; then
   python3 script/stage_v82.py "$MISSTYPE_V82_DIR" "$APP_DIR/Contents/Resources"
   /usr/bin/plutil -insert MisstypeV82Trial -bool true "$APP_DIR/Contents/Info.plist"

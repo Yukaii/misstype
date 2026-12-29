@@ -413,16 +413,15 @@ falls back to the existing optional homophone table on failure. No model or
 new weight becomes a shipping default. Results and limitations are in
 [lightweight-models.md](lightweight-models.md).
 
-### V82 preview (2026-12-24)
+### V82 sentence reranker on macOS (v0.8.0)
 
-The macOS preview bundle alone sets `MisstypeV82Trial`. Its Decoding pane
+Packaged macOS releases set `MisstypeV82Trial`; source builds do not. The Decoding pane
 stores the choice in `MisstypeV82Mode` (smart by default). On startup and
 between events, the shared engine enables the offline model only when both
 smart ranking and commit revision are on. The C ABI entry point
 `misstype_engine_set_trial_reranker` takes a trusted resource directory
 or NULL to unload. It publishes the mapped model and both probes together
 and leaves standard decoding active on failure. Switching does not replace
-the session, its raw input or the user's dictionary. The preview shares its
-bundle ID, settings and learning with the stable app. Its Standard mode uses
+the session, its raw input or the user's dictionary. Standard mode uses
 the newer word model, so it is not identical to v0.7.4. Linux packages carry
 the word model but not V82.

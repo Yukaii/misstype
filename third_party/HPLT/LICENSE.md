@@ -61,7 +61,7 @@ only hashes of them. Build steps and checksums: `sources.json`, `word_model`.
 
 ## The V82 model
 
-The V82 sentence reranker (`V82/` in the macOS preview build, `models/v82/` in
+The V82 sentence reranker (`V82/` in the macOS app, `models/v82/` in
 the repository) starts from Chinese ELECTRA base, which is Apache-2.0
 ([notice](../ChineseELECTRA/README.md)). Misstype trained it further to choose
 between candidate conversions. The training text was short clauses (up to 32

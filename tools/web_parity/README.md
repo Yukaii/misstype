@@ -2,7 +2,7 @@
 
 The browser editor and embed run the same Zig core as the desktop IMEs, built
 for wasm32-wasi. `run.sh` checks that they also decode the same: it types the
-synthetic `tools/eval/typing_eval` corpus (all personas, toned, toneless,
+synthetic `tools/typing_eval.py` corpus (all personas, toned, toneless,
 partial tones, typos, mixed English without Shift; about 4,800 sentences,
 95,000 keys, each ending in Enter) into
 

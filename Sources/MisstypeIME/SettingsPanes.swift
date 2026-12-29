@@ -338,7 +338,7 @@ final class ChordRecorder {
 final class DecodingPane: SettingsPane {
     override func build() {
         if MisstypePrefs.trialDirectory != nil {
-            group(L("Local trial"), rows: [
+            group(rows: [
                 row(L("Sentence ranking"),
                     detail: L("Smart reranking uses an offline model. Enable “Correct earlier words when sending” in General to use it."),
                     control: popup(key: MisstypePrefs.trialKey, options: [
