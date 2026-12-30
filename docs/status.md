@@ -6,11 +6,11 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-29 (v0.8.0 being prepared; v0.7.4 released 2026-12-16).
+Last reviewed: 2026-12-30 (latest stable release v0.8.0, 2026-12-30).
 
 ## Platforms
 
-- **macOS V82 sentence reranker (v0.8.0; preview v0.8.0-rc1, 2026-12-24)**:
+- **macOS V82 sentence reranker (v0.8.0, 2026-12-30; preview v0.8.0-rc1, 2026-12-24)**:
   an offline model (63.8 MB) that reconsiders the text at Return, on by
   default in packaged macOS releases; Settings → Decoding switches back to Standard. On 4,395
   held-out web sentences, scored once at engine level, whole-sentence accuracy was
