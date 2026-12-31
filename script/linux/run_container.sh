@@ -4,9 +4,12 @@ set -euo pipefail
 mkdir -p /w
 /src/script/ci/time.sh container-copy bash -euo pipefail -c '
     tar -C /src --exclude=./.build --exclude=./dist --exclude=./build \
-        --exclude=./.cache/linux-build --exclude=./.cache/zig \
+        --exclude=./.cache \
         --exclude=./core-zig/.zig-cache --exclude=./core-zig/zig-out -cf - . \
         | tar -C /w -xf -
+    for d in mcbopomofo naer frequencywords; do
+        [ -d "/src/.cache/$d" ] && mkdir -p /w/.cache && cp -aL "/src/.cache/$d" "/w/.cache/$d" || true
+    done
 '
 cd /w
 if [ -x /src/.cache/zig/0.17.0/zig ] && \
