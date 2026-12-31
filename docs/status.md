@@ -6,42 +6,47 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2026-12-30 (latest stable release v0.8.0, 2026-12-30).
+Last reviewed: 2027-01-01 (latest stable release v0.8.0, 2026-12-30; next release candidate in progress on `feat/syllable-encoder`).
 
 ## Platforms
 
-- **macOS V82 sentence reranker (v0.8.0, 2026-12-30; preview v0.8.0-rc1, 2026-12-24)**:
-  an offline model (63.8 MB) that reconsiders the text at Return, on by
-  default in packaged macOS releases; Settings → Decoding switches back to Standard. On 4,395
-  held-out web sentences, scored once at engine level, whole-sentence accuracy was
-  81.2 % against 78.0 % for Standard. Return p95 at an assumed typing cadence
-  was 22.1 ms against 10.1 ms. Open: Return latency
-  on a busy machine (about 50 ms p95).
-- **macOS IME** (Zig core + IMK adapter): daily-usable. Live conversion,
-  syllable cursor (Return ends the walk in one press, Cmd+←/→ jump to
-  the first word / back to the end, grid columns on ←/→ once the keys are
-  armed; 2026-11-12), candidate window, learning, a user dictionary
-  (Shift+←/→ marks a phrase, Return files it; `user_dictionary.tsv`,
-  Settings editor), chunked auto-commit, AppKit Settings with themes and a
-  learned-phrase manager (2026-10-12). Packaging is verified on a Mac
-  (2026-10-04, macOS 27) except a few GUI paths: per-user installer app in a
-  DMG, Sparkle 2 updates from GitHub Releases, signed and notarized by
-  `release.yml`; the sandboxed IME updates itself in place and refuses bad
-  signatures. Design and what is unchecked: [`release.md`](release.md).
+- **macOS sentence reranker and syllable encoder (next release, replacing v0.8.0 V82)**:
+  packaged macOS releases ship the updated 8-layer judge (`t83v3.msed`,
+  60.87 MiB, trained for toneless, partial-tone and full-tone commits with a
+  separate toneless call gate and early-exit probes), a 4-layer native int8
+  bidirectional syllable-to-character encoder (`model94b.mssy`, 9.36 MiB), and
+  the word model with its 10.37 MiB embedded small judge stripped at packaging
+  time (`script/strip_word_model_msed.py`, 43.72 MiB). Total shipped models
+  and resources are 124.11 MiB (≤ v0.8.0's 124.8 MiB). Settings → Decoding
+  switches off only the 8-layer judge; the syllable encoder stays on so
+  Standard mode keeps full-tone accuracy level (81.97 % vs 82.00 % on 9,000
+  selection rows) without the small judge. On a frozen evaluation of unseen
+  Taiwan web pages (3,600 sentences per style, clustered 95 % CI vs v0.8.0):
+  no tones +7.67 pp (60.53 → 68.19 %), partial tones +6.42 pp (72.42 → 78.83 %),
+  full tones +0.47 pp (81.94 → 82.42 %), all toned slips +0.73 pp (uncorrected
+  5-type slips −0.45 pp). Open: slower Return latency when tones are omitted
+  (about 10–11 ms p95 batch, ~30 ms CPU/sentence), Return latency on a busy
+  machine, and Linux/x86_64 CI verification.
 - **Linux**: fcitx5 addon and IBus engine (2026-10-10), both held to the
   conformance scenarios C1–C15 ([`cross-platform.md`](cross-platform.md));
   a core behavior change is not done until Linux still passes. Native
   packages for Ubuntu 24.04, Fedora 43 and Arch (x86_64, aarch64), AUR
   `-git` and release-pinned `-bin` packages (2026-10-11/12). `misstypectl`
   and a GTK4 dictionary editor; settings shared with `misstypectl config`
-  ([`linux-port.md`](linux-port.md)). Open: L6 desktop acceptance in a real
-  session.
+  ([`linux-port.md`](linux-port.md)). Ships the unchanged `Resources/word_model.bin`
+  for now; switching Linux to the stripped word model + `model94b.mssy` (−1.01 MiB,
+  partial tones +1.67 pp, full tones −0.03 pp, native Return p95 ≤ +1.03 ms)
+  is staged on a separate branch pending Linux/x86_64 conformance tests.
+  Open: L6 desktop acceptance in a real session.
 - **Web**: the landing page demo and a web editor (site/, Vite): notes with
   folders, per-note and per-workspace CRDT merging, sync to Dropbox or
   Google Drive (2026-11-01/03), an on-screen Zhuyin keyboard for touch
   devices, PWA. Design: [`editor.md`](editor.md). The npm package
   `misstype-wasm` (drop-in `enable` layer, host hooks) and an Obsidian plugin
-  (desktop and mobile, 2026-10-25) use the same binding.
+  (desktop and mobile, 2026-10-25) use the same binding. Web and Obsidian keep
+  `Resources/word_model.bin` (with the embedded small judge) rather than the
+  syllable encoder, because scalar wasm32 Return p95 rises by +19–32 ms with
+  the encoder.
   Since 2026-12-15 the site loads the app's resource set (word model with the
   neural reranker, place names, local phrases) through
   `misstype_engine_new_from_resources` and decodes exactly as the desktop

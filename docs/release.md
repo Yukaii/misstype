@@ -351,14 +351,16 @@ Verified 2026-10-04 on macOS 27 (arm64 host, ad-hoc signed, local feed on
   build-number comparison.
 - Linux packaging (see `docs/linux-port.md` L4).
 
-### V82 reranker and previews
+### Neural reranker, syllable encoder, and previews
 
-The repository keeps the four inference files in `models/v82/` (the
-weights in Git LFS) and sets `MISSTYPE_V82_DIR` in `release.yml`. For a local
-build, pass the same variable to `script/package_release.sh`. Without it the
-package has no V82 files or control. `script/stage_v82.py` checks the word
-model and each file by SHA-256, and `tests/capi/v82_trial.py` replays both
-modes on the signed app before notarization.
+The repository keeps the six macOS inference files in `models/v82/` (`t83v3.msed`
+and `model94b.mssy` in Git LFS, plus two exit probes and two skip gates) and sets
+`MISSTYPE_V82_DIR` in `release.yml`. `script/build_and_run.sh --build-only` also
+stages `models/v82/` automatically when the LFS weights are checked out (pass
+`MISSTYPE_SKIP_V82=1` to build without them). `script/stage_v82.py` derives the
+stripped macOS `word_model.bin` via `script/strip_word_model_msed.py`, verifies
+every file by SHA-256, and `tests/capi/v82_trial.py` replays Smart and Standard
+modes, fallbacks, and live toggling on the signed app before notarization.
 
 Tag a preview as `vX.Y.Z-rcN`. The hyphen makes it a GitHub pre-release and
 skips AUR. The Sparkle feed is read from the latest stable release, so stable

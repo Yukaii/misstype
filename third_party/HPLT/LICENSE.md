@@ -59,24 +59,59 @@ wherever `word_model.bin` is distributed. Its vocabulary includes the place name
 of `place_names.tsv` (`third_party/TaiwanOpenData/LICENSE.md`); the model carries
 only hashes of them. Build steps and checksums: `sources.json`, `word_model`.
 
-## The V82 model
+## The macOS sentence judge and syllable encoder
 
-The V82 sentence reranker (`V82/` in the macOS app, `models/v82/` in
-the repository) starts from Chinese ELECTRA base, which is Apache-2.0
-([notice](../ChineseELECTRA/README.md)). Misstype trained it further to choose
-between candidate conversions. The training text was short clauses (up to 32
-characters) from `.tw` pages in shards `train-00000` to `train-00003`, the
-shards pinned in `sources.json`. Text a user typed was not used.
+Packaged macOS releases ship two neural models (`models/v82/` in the
+repository; `Contents/Resources/V82/` and `Contents/Resources/model94b.mssy`
+in the app bundle) alongside a stripped `word_model.bin` (with the embedded
+10.37 MiB small ELECTRA section removed at packaging time):
 
-HPLT's CC0 grant covers its packaging, not those pages. Their owners did not
-individually license them for this training, and Misstype claims no rights in
-them. Whether such training needs permission differs between countries and is
-not settled. Anyone redistributing the model should make their own assessment.
+1. **8-layer sentence judge (`t83v3.msed`, 60.87 MiB, plus probes `t83_p46.msex`,
+   `t83_own_0.95.msex` and gates `skip.txt`, `toneless_skip.txt`)**:
+   - *Starting weights*: continued from v0.8.0's eight-layer `h8bv3` weights,
+     originally distilled from Chinese ELECTRA base under Apache-2.0
+     ([notice](../ChineseELECTRA/README.md)).
+   - *Training text*: short clauses from `.tw` pages in HPLT 2.0 `zho_Hant`
+     shards `train-00000` to `train-00003` (pinned in `sources.json`), with
+     all evaluation sentences and held-out source documents excluded; zero
+     user-typed text. Training used candidate pools generated offline by
+     Misstype's decoder across toneless, partial-tone, and full-tone styles.
+   - *Tools*: PyTorch (BSD-3-Clause) and Misstype's Zig `misstype-dev`.
+2. **4-layer syllable-to-character encoder (`model94b.mssy`, 9.36 MiB)**:
+   - *Starting weights*: random initialization (trained from scratch; no
+     third-party pretrained weights).
+   - *Training text*: clauses from HPLT 2.0 `zho_Hant` shards `train-00000` to
+     `train-00003` (pinned in `sources.json`), excluding all evaluation
+     sentences and held-out source documents; zero user-typed text. Phonetic
+     syllable sequences and per-syllable allowed-character lists were derived
+     from Misstype's McBopomofo-based lexicon (`third_party/McBopomofo/LICENSE.txt`,
+     MIT) and `Resources/local_phrases.tsv`.
+   - *Tools*: PyTorch (BSD-3-Clause), exported to int8 `MSSY` v1.
 
-The files hold quantized network weights, a character vocabulary and exit
-parameters, and no stored training clauses. The model scores candidates the
-decoder already proposed; it does not generate text. We have not tested
-whether training text can be recovered from the weights.
+HPLT's CC0 grant covers its packaging, not those web pages. Their owners did
+not individually license them for this training, and Misstype claims no rights
+in them. Whether such training needs permission differs between countries and
+is not settled. Anyone redistributing either model should make their own
+assessment.
+
+The files hold quantized network weights, character vocabularies (and, for
+`model94b.mssy`, a lexicon-derived syllable-to-character allowlist), and exit
+or gate parameters, with no stored training clauses. Neither model generates
+free-form text; both only score candidates or lexicon-allowed characters for
+the typed syllables. We have not tested whether training text can be recovered
+from the weights.
+
+### Open / unclear license points (not resolved here)
+
+- Underlying web page copyright in HPLT 2.0 `zho_Hant` shards (same open point
+  as v0.8.0's V82 model above).
+- Whether training `t83v3.msed` on candidate pools produced by `word_model.bin`
+  (which blends CC BY 4.0 ChiaKey and libchewing statistics) creates any
+  attribution obligation on the resulting weights; Misstype retains all
+  existing CC BY 4.0 notices in the app bundle.
+- Outbound license choice for `model94b.mssy` itself (MIT vs CC0 1.0), given
+  that its binary embeds a lexicon-derived syllable-to-character allowlist
+  built from McBopomofo (MIT) while its parameters are trained on HPLT web text.
 
 ## Take-down
 
@@ -86,8 +121,10 @@ the table is regenerated without the affected sources (the steps are in
 decoder falls back to its unchanged behavior without it. Deleting
 `homophone.bin` or `word_model.bin` from an install turns that feature off.
 
-The same applies to the V82 model: a rights holder can open an issue at
-https://github.com/Yukaii/misstype/issues. After a legitimate objection the
-model is withdrawn from new releases or retrained without the affected
-sources. Copies already downloaded cannot be recalled. Choosing Standard in
-Settings → Decoding stops using it.
+The same applies to `t83v3.msed` and `model94b.mssy`: a rights holder can open
+an issue at https://github.com/Yukaii/misstype/issues. After a legitimate
+objection the affected model is withdrawn from new releases or retrained
+without the affected sources. Copies already downloaded cannot be recalled.
+Choosing Standard in Settings → Decoding turns off the 8-layer judge
+(`t83v3.msed`); deleting `model94b.mssy` from the app resources turns off the
+syllable encoder as well (the engine falls back cleanly).

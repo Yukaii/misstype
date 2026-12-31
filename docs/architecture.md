@@ -413,15 +413,38 @@ falls back to the existing optional homophone table on failure. No model or
 new weight becomes a shipping default. Results and limitations are in
 [lightweight-models.md](lightweight-models.md).
 
-### V82 sentence reranker on macOS (v0.8.0)
+### Sentence reranker and syllable encoder on macOS
 
-Packaged macOS releases set `MisstypeV82Trial`; source builds do not. The Decoding pane
-stores the choice in `MisstypeV82Mode` (smart by default). On startup and
-between events, the shared engine enables the offline model only when both
-smart ranking and commit revision are on. The C ABI entry point
-`misstype_engine_set_trial_reranker` takes a trusted resource directory
-or NULL to unload. It publishes the mapped model and both probes together
-and leaves standard decoding active on failure. Switching does not replace
-the session, its raw input or the user's dictionary. Standard mode uses
-the newer word model, so it is not identical to v0.7.4. Linux packages carry
-the word model but not V82.
+Packaged macOS releases set `MisstypeV82Trial` and stage three model layers
+through `script/stage_v82.py`:
+
+1. **Stripped word model (`word_model.bin`, 43.72 MiB)**: derived at packaging
+   time from `Resources/word_model.bin` by `script/strip_word_model_msed.py`,
+   clearing `MSTL` v2 flag `0x08` and dropping the trailing 10.37 MiB small
+   MSED section (verified by pinned input/output SHA-256). One Zig engine reads
+   both `word_model.bin` variants (`flags=0x1e` with small MSED for Web, npm,
+   Obsidian and current Linux; `flags=0x16` without it for macOS).
+2. **Native int8 syllable encoder (`model94b.mssy`, 9.36 MiB, `core-zig/src/syl_enc.zig`)**:
+   a 4-layer Pre-LN bidirectional Transformer (`d=320`, `h=5`, `d_ff=1280`,
+   `max_len=64`, `MSSY` v1 with CRC32) auto-loaded by `loadDecoder` when
+   present in the resource directory (and loadable via
+   `misstype_engine_load_syl_enc`). It runs at most once per clause at Return
+   (zero work on ordinary keys), scores only lexicon-allowed characters per
+   typed `(base_id, tone_id)`, feeds a `w=0.08` search bonus into Return-time
+   word search, and supplies an auxiliary score with repair-neutral position
+   masking to the accept rule. Loading it disables any embedded small MSED so
+   older `word_model.bin` files also work cleanly. Missing, corrupted, or
+   unsupported-version files fall back silently without losing typed text.
+3. **8-layer sentence judge (`V82/`: `t83v3.msed`, 60.87 MiB, two exit probes,
+   and `skip.txt` + `toneless_skip.txt`)**: loaded via
+   `misstype_engine_set_trial_reranker` when both Smart ranking
+   (`MisstypeV82Mode == "smart"`, default) and commit revision are on. It
+   covers full-tone, partial-tone, and toneless commits with style-dependent
+   thresholds and a separate toneless call gate.
+
+Switching Settings → Decoding to Standard turns off **only** the 8-layer judge;
+the syllable encoder stays active so Return-time reranking maintains full-tone
+quality without the embedded small judge. Switching never replaces the session,
+its raw input, or the user's dictionary. Web, npm, Obsidian, and current Linux
+packages continue to ship the unmodified `Resources/word_model.bin` without
+`V82/` or `model94b.mssy`.
