@@ -15,6 +15,7 @@ pub const sparse_lm = @import("sparse_lm.zig");
 pub const trigram_lm = @import("trigram_lm.zig");
 pub const neural_lm = @import("neural_lm.zig");
 pub const electra_rerank = @import("electra_rerank.zig");
+pub const syl_enc = @import("syl_enc.zig");
 pub const rerank26 = @import("rerank26.zig");
 pub const word_model = @import("word_model.zig");
 pub const word_lm = @import("word_lm.zig");

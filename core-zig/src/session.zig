@@ -14,6 +14,7 @@ const std = @import("std");
 const keyboard = @import("keyboard.zig");
 const unicode = @import("unicode.zig");
 const electra_rerank = @import("electra_rerank.zig");
+const syl_enc = @import("syl_enc.zig");
 const rerank26 = @import("rerank26.zig");
 const punctuation = @import("punctuation.zig");
 const candidate_mod = @import("candidate.zig");
@@ -592,6 +593,7 @@ pub const Session = struct {
     /// Cross-keystroke forward DP beam caches for `livePreview` (clean + recovery lane).
     beam_cache: Lexicon.BeamCache,
     lane_beam_cache: Lexicon.BeamCache,
+    variant_beam_caches: [Lexicon.recovery_joins]Lexicon.BeamCache,
     /// Last `livePreview` decode input key + candidates (skips redundant full
     /// re-decode when an unfinished syllable key leaves `segments` and
     /// `pending[0..cut]` unchanged).
@@ -670,6 +672,7 @@ pub const Session = struct {
             .mixed_run_cache = .init(gpa),
             .beam_cache = .init(gpa),
             .lane_beam_cache = .init(gpa),
+            .variant_beam_caches = .{ .init(gpa), .init(gpa), .init(gpa) },
             .session_pins = .init(gpa),
             .learn_pins = .init(gpa),
             .settled_pins = .init(gpa),
@@ -687,6 +690,7 @@ pub const Session = struct {
         self.mixed_run_cache.deinit();
         self.beam_cache.deinit();
         self.lane_beam_cache.deinit();
+        for (&self.variant_beam_caches) |*vc| vc.deinit();
         self.live_cache_key.deinit(gpa);
         self.composition.deinit(gpa);
         self.session_pins.deinit();
@@ -954,6 +958,9 @@ pub const Session = struct {
         if (shown.english_spans.len != 0 or shown.runs.len != 1 or shown.utf16_len != n or cut.chars.end != cut.syllables.end) return null;
         var done: u32 = 0; // finished syllables
         while (done < n and shown.syllables[done].tone != null) done += 1;
+        if (done < cut.syllables.end and dec.rerank26_toneless_head) {
+            done = @intCast(if (n > cut.syllables.end) n - 1 else n);
+        }
         if (done < cut.syllables.end) return null;
         const a = self.arena();
         const user_lex = self.engine.activeUserLexicon(self.settings);
@@ -977,7 +984,11 @@ pub const Session = struct {
             try entries.append(a, .{ .text = (try c.slice(a, .{ .start = 0, .end = done })).?, .score = c.score, .repairs = @intCast(c.repairs), .unresolved = @intCast(c.unresolved) });
             try from.append(a, c);
         }
-        const picked = (try rr.choose(a, entries.items, (try shown.slice(a, .{ .start = 0, .end = done })).?, self.engine.io)) orelse return null;
+        const head_has_toneless = blk: {
+            for (shown.syllables[0..done]) |syl| if (syl.tone == null) break :blk true;
+            break :blk false;
+        };
+        const picked = (try rr.chooseWithProposalsFor(a, entries.items, &.{}, null, (try shown.slice(a, .{ .start = 0, .end = done })).?, head_has_toneless, self.engine.io)) orelse return null;
         return from.items[picked];
     }
 
@@ -1641,6 +1652,7 @@ pub const Session = struct {
         if (!dec.commit_reuse or dec.channel != null) return;
         opts.beam_cache = &self.beam_cache;
         opts.lane_beam_cache = &self.lane_beam_cache;
+        opts.variant_beam_caches = &self.variant_beam_caches;
         opts.beam_stamp = self.decodeStamp(user_lex);
     }
 
@@ -1711,6 +1723,7 @@ pub const Session = struct {
             .rerank_electra = false,
             .beam_cache = if (can_live_cache) &self.beam_cache else null,
             .lane_beam_cache = if (can_live_cache) &self.lane_beam_cache else null,
+            .variant_beam_caches = if (can_live_cache) &self.variant_beam_caches else null,
             .beam_stamp = live_stamp,
         });
         if (!pins.isEmpty() and candidates.len > 0) {
@@ -1874,7 +1887,8 @@ pub const Session = struct {
         self.commit_list = null;
         const margin = dec.commit_revise_margin;
         const has_electra = dec.electra_model != null and dec.electra_eval != null and dec.electra_weight > 0;
-        if (!self.settings.commit_revision or std.math.isInf(margin) or (!has_electra and self.settled_pins.isEmpty())) return null;
+        const has_syl_no_judge = dec.rerank26 == null and dec.syl_enc != null and dec.syl_enc_w > 0;
+        if (!self.settings.commit_revision or std.math.isInf(margin) or (!has_electra and !has_syl_no_judge and self.settled_pins.isEmpty())) return null;
         if (self.explicit_pick or !self.session_pins.isEmpty() or self.selecting or self.cursor != null or
             self.segment_texts != null or self.composition.caret != null or self.symbol_menu != null or
             self.raw_tail.len != 0 or !self.hasSelected() or self.selected != 0 or self.showingComplete()) return null;
@@ -1887,7 +1901,7 @@ pub const Session = struct {
         const a = self.arena();
         // Fast path when no pins settled yet: live candidates already hold the
         // full un-pinned beam (minus ELECTRA), so rerank directly with zero re-decode.
-        if (self.settled_pins.isEmpty()) {
+        if (self.settled_pins.isEmpty() and !has_syl_no_judge) {
             if (!has_electra or !all_toned or shown.runs.len != 1 or self.candidates.len < 2) return null;
             if (self.candidates[0].score - self.candidates[1].score > dec.electra_margin) return null;
             const copy = try a.dupe(Candidate, self.candidates);
@@ -1932,6 +1946,8 @@ pub const Session = struct {
             .locked = if (pins.isEmpty()) null else &pins,
             .before = self.beforeContext(),
             .recover = !skip_rec or share,
+            .allow_partial_toneless_search = !all_toned and share and dec.rerank26_toneless_partial_prune,
+            .use_syl_enc = dec.syl_enc_w > 0 and (dec.syl_enc != null or dec.syl_enc_cur != null),
         };
         self.reuseBeams(&opts, user_lex);
         var revised: []const Candidate = try dec.decodeSegments(a, try self.composition.segments(a), pending, opts);
@@ -1945,6 +1961,18 @@ pub const Session = struct {
             }
         }
         if (revised.len == 0) return null;
+        // Part 102: when 8L judge is off and S_calm encoder is active, apply the same S_calm + A1
+        // encoder rerank (`s_plain + w_e * enc_a1`) over the Return pool without requiring the 8L judge.
+        if (has_syl_no_judge and dec.syl_enc_calm and revised.len >= 2) {
+            if (try self.buildSylEncContext(a, shown)) |sc| {
+                const pick_idx = try rerank26.chooseSylEncOnly(a, revised, shown.text, sc);
+                if (pick_idx) |pi| {
+                    const cand = revised[pi];
+                    if (!unicode.equal(cand.text, shown.text) and cand.english_spans.len == 0 and cand.utf16_len == shown.utf16_len) return cand;
+                }
+                return null;
+            }
+        }
         const top = revised[0];
         if (unicode.equal(top.text, shown.text) or top.english_spans.len != 0 or top.utf16_len != shown.utf16_len) return null;
         const eff_margin = if (has_electra and all_toned) dec.electra_commit_margin else margin;
@@ -2185,8 +2213,86 @@ pub const Session = struct {
             self.raw_tail.len != 0 or !self.hasSelected() or self.selected != 0 or self.showingComplete()) return null;
         const shown = revised orelse self.candidates[self.selected];
         if (shown.runs.len == 0 or shown.english_spans.len != 0) return null;
-        for (shown.syllables) |syl| if (syl.tone == null) return null;
+        if (!self.decoder().rerank26_toneless) for (shown.syllables) |syl| if (syl.tone == null) return null;
         return shown;
+    }
+
+    /// Part 102: build `rerank26.SylEncContext` for `shown` (hitting the runner's 1-entry cache
+    /// on single-clause sentences for zero extra forward pass, and evaluating each Chinese clause
+    /// independently for multi-clause commits).
+    fn buildSylEncContext(self: *Session, a: Allocator, shown: Candidate) !?rerank26.SylEncContext {
+        const dec = self.decoder();
+        const runner = dec.syl_enc orelse return null;
+        if (!dec.syl_enc_calm or dec.syl_enc_w <= 0 or shown.runs.len == 0) return null;
+
+        // Map UTF-16 offsets of `shown.text` to codepoint indices (exact for BMP + surrogate pairs).
+        const utf16_to_cp = try a.alloc(usize, shown.utf16_len + 1);
+        var u16_pos: usize = 0;
+        var cp_pos: usize = 0;
+        var it = (std.unicode.Utf8View.init(shown.text) catch return null).iterator();
+        while (it.nextCodepoint()) |cp| {
+            const units: usize = if (cp > 0xFFFF) 2 else 1;
+            if (u16_pos <= shown.utf16_len) utf16_to_cp[u16_pos] = cp_pos;
+            if (units == 2 and u16_pos + 1 <= shown.utf16_len) utf16_to_cp[u16_pos + 1] = cp_pos;
+            u16_pos += units;
+            cp_pos += 1;
+        }
+        if (u16_pos != shown.utf16_len) return null;
+        utf16_to_cp[u16_pos] = cp_pos;
+
+        const n_runs = shown.runs.len;
+        const run_res = try a.alloc(?syl_enc.RunResult, n_runs);
+        const run_starts = try a.alloc(usize, n_runs);
+        const run_lens = try a.alloc(usize, n_runs);
+        @memset(run_res, null);
+        @memset(run_starts, 0);
+        @memset(run_lens, 0);
+
+        var any_active = false;
+        for (shown.runs, 0..) |r, ri| {
+            if (r.isEmpty() or r.end > shown.syllables.len or r.len() > runner.table.max_len) continue;
+            var c_start: u32 = std.math.maxInt(u32);
+            var c_end: u32 = 0;
+            for (shown.alignment) |sp| {
+                if (sp.syllables.start >= r.start and sp.syllables.end <= r.end) {
+                    if (sp.chars.start < c_start) c_start = sp.chars.start;
+                    if (sp.chars.end > c_end) c_end = sp.chars.end;
+                }
+            }
+            if (c_start >= c_end or c_end > shown.utf16_len) continue;
+            const cp_s = utf16_to_cp[c_start];
+            const cp_e = utf16_to_cp[c_end];
+            if (cp_e - cp_s != r.len()) continue;
+            if (try runner.evalRun(shown.syllables[r.start..r.end])) |er| {
+                run_res[ri] = if (n_runs > 1) try syl_enc.Runner.dupeResult(a, er) else er;
+                run_starts[ri] = cp_s;
+                run_lens[ri] = cp_e - cp_s;
+                any_active = true;
+            }
+        }
+        if (!any_active) return null;
+
+        // Style classification matching Part 98A / Part 99: 0=none, 1=part, 2=full.
+        var n_toned: usize = 0;
+        for (shown.syllables) |s| if (s.tone != null) {
+            n_toned += 1;
+        };
+        const w_j: f64 = 0.8;
+        const w_e: f64 = if (n_toned == shown.syllables.len) 0.5 else if (n_toned == 0 and cp_pos <= 9) 0.3 else 0.2;
+        const stick: f64 = if (n_toned == shown.syllables.len or (n_toned == 0 and cp_pos <= 9)) 2.0 else 1.5;
+        const tau: f64 = 2.0;
+
+        return .{
+            .runner = runner,
+            .w_search = dec.syl_enc_w,
+            .runs = run_res,
+            .run_cp_starts = run_starts,
+            .run_cp_lens = run_lens,
+            .w_j = w_j,
+            .w_e = w_e,
+            .stick = stick,
+            .tau = tau,
+        };
     }
 
     fn rerank26Commit(self: *Session, revised: ?Candidate) !?Candidate {
@@ -2199,7 +2305,11 @@ pub const Session = struct {
         if (shown.runs.len == 0 or shown.english_spans.len != 0) return null;
         // Like the shipped MSED rerank: never revise toneless or partly toned
         // text the typist has already read in the preview.
-        for (shown.syllables) |syl| if (syl.tone == null) return null;
+        const all_toned = blk: {
+            for (shown.syllables) |syl| if (syl.tone == null) break :blk false;
+            break :blk true;
+        };
+        if (!all_toned and !dec.rerank26_toneless) return null;
         // Part 37: a decision speculated for exactly this state (only the committing event since).
         if (self.spec_shown) |ss| if (self.spec_gen +% 1 == self.key_gen and std.mem.eql(u8, ss, shown.text)) {
             rr.stats.spec_hits += 1;
@@ -2213,7 +2323,9 @@ pub const Session = struct {
         };
         const a = self.arena();
         const t0 = std.Io.Clock.Timestamp.now(self.engine.io, .awake);
-        const list: []const Candidate = if (self.settled_pins.isEmpty() and !dec.rerank26_redecode) blk: {
+        const partial_wide = !all_toned and dec.rerank26_toneless_partial_prune;
+        const use_syl_enc = dec.syl_enc_w > 0 and (dec.syl_enc != null or dec.syl_enc_cur != null);
+        const list: []const Candidate = if (self.settled_pins.isEmpty() and !dec.rerank26_redecode and !partial_wide and !use_syl_enc) blk: {
             const copy = try a.dupe(Candidate, self.candidates);
             dec.rerankElectra(copy, self.beforeContext(), .none);
             break :blk copy;
@@ -2226,6 +2338,8 @@ pub const Session = struct {
                 .tone_tolerance = settings.tone_tolerance,
                 .user_lexicon = user_lex,
                 .before = self.beforeContext(),
+                .allow_partial_toneless_search = partial_wide,
+                .use_syl_enc = use_syl_enc,
             };
             self.reuseBeams(&opts, user_lex);
             break :blk try dec.decodeSegments(a, try self.composition.segments(a), pending, opts);
@@ -2236,8 +2350,9 @@ pub const Session = struct {
         const xe = try a.alloc(rerank26.Entry, extra.len);
         for (extra, xe) |c, *e| e.* = .{ .text = c.text, .score = c.score, .repairs = @intCast(c.repairs), .unresolved = @intCast(c.unresolved) };
         const list_ns: u64 = @intCast(t0.untilNow(self.engine.io).raw.nanoseconds);
+        const syl_ctx = try self.buildSylEncContext(a, shown);
         var h: Homophones = .{ .session = self, .shown = shown };
-        const picked = try rr.chooseWithProposals(a, entries, xe, homophoneProposer(&h), shown.text, self.engine.io);
+        const picked = try rr.chooseWithProposalsForSyl(a, entries, xe, homophoneProposer(&h), shown.text, !all_toned, syl_ctx, self.engine.io);
         if (rr.record) try rr.stats.stages.append(rr.gpa, .{
             self.revise_ns, list_ns, @as(u64, @intCast(t0.untilNow(self.engine.io).raw.nanoseconds)) - list_ns, @intFromBool(!self.settled_pins.isEmpty()),
         });
@@ -2352,6 +2467,7 @@ pub const Session = struct {
         self.mixed_run_cache.clear();
         self.beam_cache.clear();
         self.lane_beam_cache.clear();
+        for (&self.variant_beam_caches) |*vc| vc.clear();
         self.live_cache_valid = false;
         self.live_cache_cands = &.{};
         _ = self.arenas[1 - self.cur].reset(.free_all);
@@ -2976,6 +3092,7 @@ test "cross-keystroke BeamCache matches uncached decode across typing, settle, a
         _ = try s_cached.handle(ev);
         s_fresh.beam_cache.clear();
         s_fresh.lane_beam_cache.clear();
+        for (&s_fresh.variant_beam_caches) |*vc| vc.clear();
         _ = try s_fresh.handle(ev);
         const vc = try s_cached.view();
         const vf = try s_fresh.view();
@@ -2989,6 +3106,7 @@ test "cross-keystroke BeamCache matches uncached decode across typing, settle, a
         _ = try s_cached.handle(.{ .kind = .backspace, .timestamp = ts });
         s_fresh.beam_cache.clear();
         s_fresh.lane_beam_cache.clear();
+        for (&s_fresh.variant_beam_caches) |*vc| vc.clear();
         _ = try s_fresh.handle(.{ .kind = .backspace, .timestamp = ts });
         const vc = try s_cached.view();
         const vf = try s_fresh.view();
@@ -3062,4 +3180,328 @@ test "commit_reuse commits the same text as fresh commit-time decodes across typ
         for (vw.candidates, vg.candidates) |x, y| try std.testing.expectEqualStrings(x, y);
     };
     try std.testing.expectEqual(seqs.len, commits);
+}
+
+test "rerank26_toneless gates toneless and partial commits (Part 83)" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const tsv =
+        "ㄋㄧˇ\t你\t-4.0\n" ++
+        "ㄋㄧˇ\t泥\t-4.1\n" ++
+        "ㄏㄠˇ\t好\t-4.0\n" ++
+        "ㄏㄠˋ\t號\t-4.1\n";
+    for ([_]bool{ false, true }) |allow_toneless| {
+        const dec = try Lexicon.create(a, &.{tsv}, "");
+        const rr = try rerank26.Reranker.create(a, try rerank26.testModelDims(a, 83, 16, 32), 1, false);
+        rr.gate = .{ .tau = std.math.inf(f64) };
+        dec.rerank26 = rr;
+        dec.rerank26_toneless = allow_toneless;
+        const engine = try Engine.create(a, threaded.io(), dec);
+        defer engine.release();
+        const s = try Session.create(engine);
+        defer s.destroy();
+        var ts: f64 = 1000;
+        // Partial tones: first syllable toned (su3), second syllable toneless (cl).
+        for ("su3cl") |ch| {
+            ts += 0.05;
+            _ = try s.handle(.{ .kind = .character, .label = &.{ch}, .text = &.{ch}, .timestamp = ts });
+        }
+        try std.testing.expectEqual(allow_toneless, try s.speculate());
+        ts += 0.05;
+        const res = try s.handle(.{ .kind = .enter, .timestamp = ts });
+        try std.testing.expect(res.commit != null);
+        // When off, neither speculate nor Return reaches the reranker; when on, both do (speculate hits once, Return reuses it).
+        try std.testing.expectEqual(@as(u64, if (allow_toneless) 1 else 0), rr.stats.returns);
+    }
+}
+
+test "rerank26_toneless_partial_prune leaves full-tone commits untouched (Part 84)" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const tsv =
+        "ㄋㄧˇ\t你\t-4.0\n" ++
+        "ㄋㄧˇ\t泥\t-4.1\n" ++
+        "ㄏㄠˇ\t好\t-4.0\n" ++
+        "ㄏㄠˋ\t號\t-4.1\n" ++
+        "ㄇㄚ˙\t嗎\t-4.0\n" ++
+        "ㄨㄛˇ\t我\t-4.0\n";
+    var commits: [2][]const u8 = undefined;
+    var engines: [2]*Engine = undefined;
+    var sessions: [2]*Session = undefined;
+    for (0..2) |i| {
+        const dec = try Lexicon.create(a, &.{tsv}, "");
+        const rr = try rerank26.Reranker.create(a, try rerank26.testModelDims(a, 84, 16, 32), 1, false);
+        rr.gate = .{ .tau = std.math.inf(f64) };
+        dec.rerank26 = rr;
+        dec.rerank26_toneless = true;
+        dec.rerank26_toneless_partial_prune = i == 1;
+        dec.rerank26_toneless_head = i == 1;
+        engines[i] = try Engine.create(a, threaded.io(), dec);
+        sessions[i] = try Session.create(engines[i]);
+    }
+    defer for (0..2) |i| {
+        sessions[i].destroy();
+        engines[i].release();
+    };
+    var ts: f64 = 1000;
+    for ("su3cl3a87ji3") |ch| {
+        ts += 0.05;
+        for (0..2) |i| _ = try sessions[i].handle(.{ .kind = .character, .label = &.{ch}, .text = &.{ch}, .timestamp = ts });
+    }
+    ts += 0.05;
+    for (0..2) |i| commits[i] = (try sessions[i].handle(.{ .kind = .enter, .timestamp = ts })).commit.?;
+    try std.testing.expectEqualStrings(commits[0], commits[1]);
+}
+
+test "rerank26_toneless_partial_nn_max and toneless_skip leave full-tone commits untouched (Part 89)" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const tsv =
+        "ㄋㄧˇ\t你\t-4.0\n" ++
+        "ㄋㄧˇ\t泥\t-4.1\n" ++
+        "ㄏㄠˇ\t好\t-4.0\n" ++
+        "ㄏㄠˋ\t號\t-4.1\n" ++
+        "ㄇㄚ˙\t嗎\t-4.0\n" ++
+        "ㄨㄛˇ\t我\t-4.0\n";
+    var commits: [2][]const u8 = undefined;
+    var engines: [2]*Engine = undefined;
+    var sessions: [2]*Session = undefined;
+    var rrs: [2]*rerank26.Reranker = undefined;
+    const never_skip: rerank26.SkipModel = .{ .mu = @splat(0), .sd = @splat(1), .w = @splat(0), .thr = 0.0 };
+    const always_skip: rerank26.SkipModel = .{ .mu = @splat(0), .sd = @splat(1), .w = @splat(0), .thr = 1.0 };
+    for (0..2) |i| {
+        const dec = try Lexicon.create(a, &.{tsv}, "");
+        const rr = try rerank26.Reranker.create(a, try rerank26.testModelDims(a, 89, 16, 32), 1, false);
+        rr.gate = .{ .tau = std.math.inf(f64), .skip = never_skip, .toneless_skip = if (i == 1) always_skip else null };
+        dec.rerank26 = rr;
+        dec.rerank26_toneless = true;
+        dec.rerank26_toneless_partial_prune = true;
+        dec.rerank26_toneless_head = true;
+        dec.rerank26_toneless_partial_nn_max = if (i == 1) 5 else 0;
+        engines[i] = try Engine.create(a, threaded.io(), dec);
+        sessions[i] = try Session.create(engines[i]);
+        rrs[i] = rr;
+    }
+    defer for (0..2) |i| {
+        sessions[i].destroy();
+        engines[i].release();
+    };
+    var ts: f64 = 1000;
+    // Full-tone commit: both configs must score identically (0 skipped).
+    for ("su3cl3a87ji3") |ch| {
+        ts += 0.05;
+        for (0..2) |i| _ = try sessions[i].handle(.{ .kind = .character, .label = &.{ch}, .text = &.{ch}, .timestamp = ts });
+    }
+    ts += 0.05;
+    for (0..2) |i| commits[i] = (try sessions[i].handle(.{ .kind = .enter, .timestamp = ts })).commit.?;
+    try std.testing.expectEqualStrings(commits[0], commits[1]);
+    try std.testing.expectEqual(@as(u64, 0), rrs[1].stats.skipped);
+    try std.testing.expectEqual(rrs[0].stats.scored, rrs[1].stats.scored);
+    // Partial-tone commit (omit tone on last syllable): config 1 skips via toneless_skip.
+    for ("su3cl3a87ji") |ch| {
+        ts += 0.05;
+        for (0..2) |i| _ = try sessions[i].handle(.{ .kind = .character, .label = &.{ch}, .text = &.{ch}, .timestamp = ts });
+    }
+    ts += 0.05;
+    for (0..2) |i| _ = try sessions[i].handle(.{ .kind = .enter, .timestamp = ts });
+    try std.testing.expectEqual(@as(u64, 0), rrs[0].stats.skipped);
+    try std.testing.expectEqual(@as(u64, 1), rrs[1].stats.skipped);
+}
+
+test "slip_recovery_cache matches uncached across toneless typing, backspace, and mid-sentence edits (Part 91B)" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const tsv =
+        "ㄨㄛˇ\t我\t-3.5\n" ++
+        "ㄐㄧㄣ\t今\t-3.8\n" ++
+        "ㄊㄧㄢ\t天\t-3.7\n" ++
+        "ㄧㄠˋ\t要\t-3.6\n" ++
+        "ㄑㄩˋ\t去\t-3.6\n" ++
+        "ㄇㄞˇ\t買\t-4.0\n" ++
+        "ㄇㄞˋ\t賣\t-4.2\n" ++
+        "ㄉㄨㄥ\t東\t-3.9\n" ++
+        "ㄒㄧ\t西\t-3.9\n" ++
+        "ㄐㄧㄣ ㄊㄧㄢ\t今天\t-2.5\n" ++
+        "ㄉㄨㄥ ㄒㄧ\t東西\t-2.6\n";
+    var engines: [2]*Engine = undefined;
+    var sessions: [2]*Session = undefined;
+    for (0..2) |i| {
+        const dec = try Lexicon.create(a, &.{tsv}, "");
+        dec.slip_recovery = true;
+        dec.slip_recovery_cache = i == 1;
+        engines[i] = try Engine.create(a, threaded.io(), dec);
+        sessions[i] = try Session.create(engines[i]);
+    }
+    defer for (0..2) |i| {
+        sessions[i].destroy();
+        engines[i].release();
+    };
+    const Step = union(enum) { ch: u8, bs, left, right, enter };
+    // Pure toneless sentence with stray key, backspace, left cursor, mid-sentence edit, and Return.
+    const seq = [_]Step{
+        .{ .ch = 'j' }, .{ .ch = 'i' }, // 我
+        .{ .ch = 'r' }, .{ .ch = 'u' }, .{ .ch = 'p' }, // 今
+        .{ .ch = 'w' }, .{ .ch = 'u' }, .{ .ch = '0' }, // 天
+        .{ .ch = 'u' }, .{ .ch = 'l' }, // 要
+        .{ .ch = 'f' }, .{ .ch = 'm' }, // 去
+        .{ .ch = 'a' }, .{ .ch = '9' }, // 買
+        .{ .ch = '2' }, .{ .ch = 'j' }, .{ .ch = '/' }, // 東
+        .{ .ch = 'v' }, .{ .ch = 'u' }, // 西
+        .bs,            .bs,
+        .{ .ch = 'v' }, .{ .ch = 'u' },
+        .left,          .left,
+        .{ .ch = 'f' }, .{ .ch = 'm' },
+        .bs,            .bs,
+        .right,         .right,
+        .enter,
+    };
+    var ts: f64 = 1000;
+    for (seq) |step| {
+        ts += 0.05;
+        const ev: KeyEvent = switch (step) {
+            .ch => |c| .{ .kind = .character, .label = &.{c}, .text = &.{c}, .timestamp = ts },
+            .bs => .{ .kind = .backspace, .timestamp = ts },
+            .left => .{ .kind = .left, .timestamp = ts },
+            .right => .{ .kind = .right, .timestamp = ts },
+            .enter => .{ .kind = .enter, .timestamp = ts },
+        };
+        const r0 = try sessions[0].handle(ev);
+        const r1 = try sessions[1].handle(ev);
+        try std.testing.expectEqualStrings(r0.commit orelse "", r1.commit orelse "");
+        try std.testing.expectEqual(sessions[0].candidates.len, sessions[1].candidates.len);
+        for (sessions[0].candidates, sessions[1].candidates) |c0, c1| {
+            try std.testing.expectEqualStrings(c0.text, c1.text);
+            try std.testing.expectEqual(c0.score, c1.score);
+        }
+    }
+}
+
+test "syl_enc_w=0 is untouched and syl_enc_w>0 biases Return search only (Part 94A)" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const tsv =
+        "ㄇㄞˇ\t買\t-3.5\n" ++
+        "ㄇㄞˋ\t賣\t-4.0\n" ++
+        "ㄉㄨㄥ\t東\t-3.5\n" ++
+        "ㄒㄧ\t西\t-3.5\n";
+    const dec = try Lexicon.create(a, &.{tsv}, "");
+    const rr = try rerank26.Reranker.create(a, try rerank26.testModelDims(a, 94, 16, 32), 1, false);
+    rr.gate = .{ .w = 0, .stick = -1e9, .tau = -std.math.inf(f64) };
+    dec.rerank26 = rr;
+    dec.rerank26_toneless = true;
+    const pos0_e = [_]Lexicon.SylEncEntry{ .{ .cp = '賣', .lp = -0.05 }, .{ .cp = '買', .lp = -5.0 } };
+    const pos1_e = [_]Lexicon.SylEncEntry{.{ .cp = '東', .lp = -0.05 }};
+    const pos2_e = [_]Lexicon.SylEncEntry{.{ .cp = '西', .lp = -0.05 }};
+    const pos_arr = [_]Lexicon.SylEncPos{
+        .{ .floor_lp = -10.0, .entries = &pos0_e },
+        .{ .floor_lp = -10.0, .entries = &pos1_e },
+        .{ .floor_lp = -10.0, .entries = &pos2_e },
+    };
+    dec.syl_enc_cur = &pos_arr;
+    dec.syl_enc_w = 1.0;
+    const eng = try Engine.create(a, threaded.io(), dec);
+    defer eng.release();
+    const s = try Session.create(eng);
+    defer s.destroy();
+    var ts: f64 = 1000;
+    for ("a92j/vu") |ch| {
+        ts += 0.05;
+        _ = try s.handle(.{ .kind = .character, .label = &.{ch}, .text = &.{ch}, .timestamp = ts });
+    }
+    // Live preview stays unaffected by Return-only syl_enc.
+    try std.testing.expectEqualStrings("買東西", s.candidates[0].text);
+    // At Return, syl_enc boosts 賣東西 above 買東西.
+    ts += 0.05;
+    const r = try s.handle(.{ .kind = .enter, .timestamp = ts });
+    try std.testing.expectEqualStrings("賣東西", r.commit.?);
+}
+
+test "Part 102 native syl_enc: 0 passes on ordinary keys, multi-clause, mixed EN, long > max_len, pinned text" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const tsv =
+        "ㄇㄞˇ\t買\t-3.5\n" ++
+        "ㄇㄞˋ\t賣\t-4.0\n" ++
+        "ㄉㄨㄥ\t東\t-3.5\n" ++
+        "ㄒㄧ\t西\t-3.5\n";
+    // Build a small synthetic MSSY v1 model (max_len=4) with base keys "a9","2j/","vu"
+    const mssy_bytes = try syl_enc.buildTestModelForSession(a, &.{ "", "a9", "2j/", "vu" }, &.{ 0, 0, '買', '賣', '東', '西' }, 4);
+    const runner = try syl_enc.Runner.createOwned(a, mssy_bytes);
+
+    const dec = try Lexicon.create(a, &.{tsv}, "");
+    dec.syl_enc = runner;
+    dec.syl_enc_w = 0.08;
+    dec.syl_enc_calm = true;
+    const rr = try rerank26.Reranker.create(a, try rerank26.testModelDims(a, 102, 16, 32), 1, false);
+    rr.gate = .{ .w = 0.7, .stick = 1.5, .tau = 2.0 };
+    dec.rerank26 = rr;
+    dec.rerank26_toneless = true;
+
+    const eng = try Engine.create(a, threaded.io(), dec);
+    defer eng.release();
+    const s = try Session.create(eng);
+    defer s.destroy();
+
+    var ts: f64 = 1000;
+    const typeKeys = struct {
+        fn go(sess: *Session, t: *f64, ks: []const u8) !void {
+            for (ks) |ch| {
+                t.* += 0.05;
+                _ = try sess.handle(.{ .kind = .character, .label = &.{ch}, .text = &.{ch}, .timestamp = t.* });
+            }
+        }
+    }.go;
+
+    // 1. Ordinary keys must NEVER run the encoder; Return runs it once (and rerank26 hits the cache!).
+    try typeKeys(s, &ts, "a932j/ vu ");
+    try std.testing.expectEqual(@as(u64, 0), runner.passes);
+    ts += 0.05;
+    const c1 = try s.handle(.{ .kind = .enter, .timestamp = ts });
+    try std.testing.expect(c1.commit != null);
+    try std.testing.expectEqual(@as(u64, 1), runner.passes);
+
+    // 2. Multi-clause input (`a，b` with comma): 1 encoder pass per clause (none on ordinary keys before clause boundary).
+    const p_before_multi = runner.passes;
+    try typeKeys(s, &ts, "a932j/ ");
+    try std.testing.expectEqual(p_before_multi, runner.passes);
+    ts += 0.05;
+    const c2a = try s.handle(.{ .kind = .character, .label = "，", .text = "，", .timestamp = ts });
+    try typeKeys(s, &ts, "vu a94");
+    ts += 0.05;
+    const c2b = try s.handle(.{ .kind = .enter, .timestamp = ts });
+    try std.testing.expect(c2a.commit != null or c2b.commit != null);
+    try std.testing.expect(runner.passes >= p_before_multi + 2);
+
+    // 2b. Mixed Chinese + English: ASCII letters with Shift stay intact between clauses, no crash.
+    try typeKeys(s, &ts, "a932j/ ");
+    for ("OK") |ch| {
+        ts += 0.05;
+        _ = try s.handle(.{ .kind = .character, .label = &.{ch}, .text = &.{ch}, .mods = mod_shift, .timestamp = ts });
+    }
+    try typeKeys(s, &ts, "vu ");
+    ts += 0.05;
+    const c2m = try s.handle(.{ .kind = .enter, .timestamp = ts });
+    try std.testing.expect(c2m.commit != null);
+    try std.testing.expect(std.mem.indexOf(u8, c2m.commit.?, "OK") != null);
+
+    // 3. Long sentence (> max_len = 4): cleanly skips encoder without crashing or running passes.
+    const p_before_long = runner.passes;
+    try typeKeys(s, &ts, "a932j/ vu a932j/ ");
+    ts += 0.05;
+    const c3 = try s.handle(.{ .kind = .enter, .timestamp = ts });
+    try std.testing.expect(c3.commit != null);
+    try std.testing.expectEqual(p_before_long, runner.passes);
+
+    // 4. Pinned / explicitly picked candidate: rerank26Guards skips revision and preserves user pick.
+    const p_before_pin = runner.passes;
+    try typeKeys(s, &ts, "a932j/ vu ");
+    if (s.candidates.len >= 2) {
+        const want = try a.dupe(u8, s.candidates[1].text);
+        defer a.free(want);
+        _ = try s.pick(1);
+        ts += 0.05;
+        const c4 = try s.handle(.{ .kind = .enter, .timestamp = ts });
+        try std.testing.expectEqualStrings(want, c4.commit.?);
+        try std.testing.expectEqual(p_before_pin, runner.passes);
+    }
 }

@@ -141,17 +141,32 @@ fn trialFile(dir: []const u8, name: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io(), path, gpa, .limited(1 << 20));
 }
 
-/// Load the signed trial assets together. No worker or decoder state changes
-/// until the model, both exit probes and the skip classifier are ready.
-fn loadTrial(dir: []const u8) !*core.rerank26.Reranker {
+/// Load the signed 8-layer judge assets together (supports both `t83v3.msed` + toneless skip
+/// and `h8bv3.msed`). No worker or decoder state changes until model, probes and skip gates are ready.
+const LoadedTrial = struct {
+    rr: *core.rerank26.Reranker,
+    has_toneless: bool,
+};
+
+fn loadTrial(dir: []const u8) !LoadedTrial {
     const skip = try trialFile(dir, "skip.txt");
     defer gpa.free(skip);
-    const exit = try trialFile(dir, "h8b_p46.msex");
+    // Prefer t83v3.msed; fall back to h8bv3.msed (v0.8.0 V82).
+    const t83_path = try joinPath(dir, "t83v3.msed");
+    defer gpa.free(t83_path);
+    const has_t83 = blk: {
+        std.Io.Dir.cwd().access(io(), t83_path, .{}) catch break :blk false;
+        break :blk true;
+    };
+    const exit = try trialFile(dir, if (has_t83) "t83_p46.msex" else "h8b_p46.msex");
     defer gpa.free(exit);
-    const suspicion = try trialFile(dir, "h8b_own_p46.msex");
+    const suspicion = try trialFile(dir, if (has_t83) "t83_own_0.95.msex" else "h8b_own_p46.msex");
     defer gpa.free(suspicion);
-    const path = try joinPath(dir, "h8bv3.msed");
+    const path = if (has_t83) try gpa.dupe(u8, t83_path) else try joinPath(dir, "h8bv3.msed");
     defer gpa.free(path);
+    const toneless_skip_bytes: ?[]u8 = if (has_t83) (trialFile(dir, "toneless_skip.txt") catch null) else null;
+    defer if (toneless_skip_bytes) |b| gpa.free(b);
+
     const rr = try core.rerank26.Reranker.load(gpa, io(), path, 4, false, .map, null);
     errdefer rr.destroy();
     rr.gate = .{
@@ -165,6 +180,7 @@ fn loadTrial(dir: []const u8) !*core.rerank26.Reranker {
         .near = 8,
         .packed_pass = true,
         .skip = try core.rerank26.SkipModel.parse(skip),
+        .toneless_skip = if (toneless_skip_bytes) |b| try core.rerank26.SkipModel.parse(b) else null,
     };
     rr.eval.share_spans = true;
     rr.exit = try core.rerank26.Base.Exit.parse(gpa, exit, rr.table);
@@ -172,7 +188,7 @@ fn loadTrial(dir: []const u8) !*core.rerank26.Reranker {
     try rr.setSuspicion(suspicion);
     try rr.eval.keepSentence();
     rr.workers = rr.eval.startPoolWithQoS(rr.threads, true);
-    return rr;
+    return .{ .rr = rr, .has_toneless = has_t83 };
 }
 
 export fn misstype_engine_set_trial_reranker(engine_: ?*Engine, dir_: ?[*:0]const u8) callconv(.c) i32 {
@@ -180,19 +196,40 @@ export fn misstype_engine_set_trial_reranker(engine_: ?*Engine, dir_: ?[*:0]cons
     const dec = engine.decoder;
     const enabled = dir_ != null;
     if ((dec.rerank26 != null) == enabled) return 1;
+    var has_toneless = false;
     if (dir_) |dir| {
         if (comptime @import("builtin").os.tag == .wasi) return 0;
         if (dec.word_model == null) return 0;
-        dec.rerank26 = loadTrial(std.mem.span(dir)) catch return 0;
+        const loaded = loadTrial(std.mem.span(dir)) catch return 0;
+        dec.rerank26 = loaded.rr;
+        has_toneless = loaded.has_toneless;
     } else if (dec.rerank26) |rr| {
         rr.destroy();
         dec.rerank26 = null;
     }
+    // Note: toggling the 8-layer judge off MUST leave `dec.syl_enc` / `syl_enc_w` / `syl_enc_calm` intact.
     dec.commit_reuse = enabled;
     dec.commit_one_decode = enabled;
     dec.rerank26_head = enabled;
     dec.rerank26_propose = .{ .positions = if (enabled) 2 else 0 };
+    dec.rerank26_toneless = enabled and has_toneless;
+    dec.rerank26_toneless_partial_prune = enabled and has_toneless;
+    dec.rerank26_toneless_head = enabled and has_toneless;
+    dec.rerank26_toneless_partial_nn_max = if (enabled and has_toneless) 5 else 0;
+    dec.rerank26_toneless_partial_nn_min_len = if (enabled and has_toneless) 17 else 0;
+    if (enabled and has_toneless) dec.slip_recovery_cache = true;
     return 1;
+}
+
+fn installSylEnc(dec: *core.Lexicon, runner: *core.syl_enc.Runner) void {
+    if (dec.syl_enc) |old| old.destroy();
+    dec.syl_enc = runner;
+    dec.syl_enc_w = 0.08;
+    dec.syl_enc_calm = true;
+    dec.slip_recovery_cache = true;
+    // The syllable encoder replaces the embedded small 4-layer judge even when reading an older
+    // `word_model.bin` that still carries an `MSED` section.
+    dec.electra_weight = 0;
 }
 
 fn loadDecoder(dir: []const u8) !?*core.Lexicon {
@@ -232,6 +269,13 @@ fn loadDecoder(dir: []const u8) !?*core.Lexicon {
             defer gpa.free(bytes);
             decoder.setHomophoneTable(bytes) catch {};
         }
+    }
+    // Optional native int8 syllable encoder (`model94b.mssy` in resource dir).
+    // Missing, damaged, or wrong-version files fall back cleanly.
+    if (comptime @import("builtin").os.tag != .wasi) {
+        const syl_path = try joinPath(dir, "model94b.mssy");
+        defer gpa.free(syl_path);
+        if (core.syl_enc.Runner.load(gpa, io(), syl_path, true)) |r| installSylEnc(decoder, r) else |_| {}
     }
     return decoder;
 }
@@ -991,6 +1035,31 @@ export fn misstype_engine_has_word_model(engine_: ?*const Engine) callconv(.c) i
     return @intFromBool(engine.decoder.word_model != null);
 }
 
+/// 1 when the engine has a valid native int8 syllable encoder (`MSSY` v1) loaded.
+export fn misstype_engine_has_syl_enc(engine_: ?*const Engine) callconv(.c) i32 {
+    const engine = engine_ orelse return 0;
+    return @intFromBool(engine.decoder.syl_enc != null);
+}
+
+const max_syl_enc_bytes = 24 * 1024 * 1024;
+
+/// Optional native int8 syllable encoder (`MSSY` v1, at most `max_syl_enc_bytes`, once per engine).
+/// Copies and validates header + CRC32; returns 0 on missing/damaged/wrong-version bytes and leaves
+/// decoding unchanged without losing typed text.
+export fn misstype_engine_load_syl_enc(engine_: ?*Engine, data: ?[*]const u8, len: usize) callconv(.c) i32 {
+    const engine = engine_ orelse return 0;
+    const raw = bytesOf(data, len);
+    if (engine.decoder.syl_enc != null or raw.len < core.syl_enc.header_len or raw.len > max_syl_enc_bytes) return 0;
+    if (!std.mem.eql(u8, raw[0..4], "MSSY")) return 0;
+    const owned = gpa.dupe(u8, raw) catch return 0;
+    const runner = core.syl_enc.Runner.createOwned(gpa, owned) catch {
+        gpa.free(owned);
+        return 0;
+    };
+    installSylEnc(engine.decoder, runner);
+    return 1;
+}
+
 /// english.tsv; replaces any loaded list. 1 on success.
 export fn misstype_engine_load_english(engine_: ?*Engine, data: ?[*]const u8, len: usize) callconv(.c) i32 {
     const engine = engine_ orelse return 0;
@@ -1279,4 +1348,84 @@ comptime {
             @offsetOf(CKeyResult, "beep") == 8 and @offsetOf(CKeyResult, "mode_changed") == 12 and
             @offsetOf(CKeyResult, "latin_toggled") == 16);
     }
+}
+
+test "C ABI failure fallbacks and 8L-judge toggle preserve typed text and encoder" {
+    const tsv =
+        "ㄇㄞˇ\t買\t-3.5\n" ++
+        "ㄇㄞˋ\t賣\t-4.0\n" ++
+        "ㄉㄨㄥ\t東\t-3.5\n" ++
+        "ㄒㄧ\t西\t-3.5\n";
+    const eng = misstype_engine_new_from_data(tsv.ptr, tsv.len, null, 0).?;
+    defer misstype_engine_free(eng);
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_has_syl_enc(eng));
+
+    // 1. Missing / empty encoder bytes -> returns 0, no crash.
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_load_syl_enc(eng, null, 0));
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_has_syl_enc(eng));
+
+    // Build a valid synthetic MSSY v1 model.
+    const valid = try core.syl_enc.buildTestModelForSession(std.testing.allocator, &.{ "", "a9", "2j/", "vu" }, &.{ 0, 0, '買', '賣', '東', '西' }, 8);
+    defer std.testing.allocator.free(valid);
+
+    // 2. Damaged encoder (CRC bit flip) -> returns 0, falls back cleanly.
+    const damaged = try std.testing.allocator.dupe(u8, valid);
+    defer std.testing.allocator.free(damaged);
+    damaged[core.syl_enc.header_len + 5] ^= 0x04;
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_load_syl_enc(eng, damaged.ptr, damaged.len));
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_has_syl_enc(eng));
+
+    // 3. Wrong version (version=2) -> returns 0, falls back cleanly.
+    const wrong_ver = try std.testing.allocator.dupe(u8, valid);
+    defer std.testing.allocator.free(wrong_ver);
+    std.mem.writeInt(u32, wrong_ver[4..8], 2, .little);
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_load_syl_enc(eng, wrong_ver.ptr, wrong_ver.len));
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_has_syl_enc(eng));
+
+    // 4. Truncated encoder -> returns 0, falls back cleanly.
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_load_syl_enc(eng, valid.ptr, valid.len - 8));
+
+    // 5. Valid encoder loads cleanly and disables any embedded small judge from an older word_model.bin.
+    eng.decoder.electra_weight = 0.25;
+    try std.testing.expectEqual(@as(i32, 1), misstype_engine_load_syl_enc(eng, valid.ptr, valid.len));
+    try std.testing.expectEqual(@as(i32, 1), misstype_engine_has_syl_enc(eng));
+    try std.testing.expectEqual(@as(f64, 0), eng.decoder.electra_weight);
+
+    // 6. Missing 8L judge directory -> returns 0, encoder STAYS ON.
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_set_trial_reranker(eng, "/nonexistent/judge/dir"));
+    try std.testing.expectEqual(@as(i32, 1), misstype_engine_has_syl_enc(eng));
+
+    // 7. Mid-typing toggle of 8L judge off/on preserves typed text and keeps encoder on.
+    const sess = misstype_session_new(eng).?;
+    defer misstype_session_free(sess);
+    var ts: f64 = 100.0;
+    for ("a932j/ ") |ch| {
+        ts += 0.05;
+        const lbl: [1:0]u8 = .{ch};
+        const ev: CKeyEvent = .{ .kind = 0, .label = &lbl, .text = &lbl, .modifiers = 0, .is_release = 0, .native_code = 0, .timestamp = ts };
+        var res: CKeyResult = undefined;
+        _ = misstype_session_handle_into(sess, &ev, &res);
+        if (res.commit) |c| misstype_free(c);
+    }
+    // Toggle 8L judge off while composing, then try invalid enable, then off again.
+    try std.testing.expectEqual(@as(i32, 1), misstype_engine_set_trial_reranker(eng, null));
+    try std.testing.expectEqual(@as(i32, 0), misstype_engine_set_trial_reranker(eng, "/nonexistent/judge/dir"));
+    try std.testing.expectEqual(@as(i32, 1), misstype_engine_set_trial_reranker(eng, null));
+    try std.testing.expectEqual(@as(i32, 1), misstype_engine_has_syl_enc(eng));
+    // Finish typing and press Return -> typed text is committed cleanly, nothing lost.
+    for ("vu ") |ch| {
+        ts += 0.05;
+        const lbl: [1:0]u8 = .{ch};
+        const ev: CKeyEvent = .{ .kind = 0, .label = &lbl, .text = &lbl, .modifiers = 0, .is_release = 0, .native_code = 0, .timestamp = ts };
+        var res: CKeyResult = undefined;
+        _ = misstype_session_handle_into(sess, &ev, &res);
+        if (res.commit) |c| misstype_free(c);
+    }
+    ts += 0.05;
+    const ret_ev: CKeyEvent = .{ .kind = 2, .label = null, .text = null, .modifiers = 0, .is_release = 0, .native_code = 0, .timestamp = ts };
+    var ret_res: CKeyResult = undefined;
+    _ = misstype_session_handle_into(sess, &ret_ev, &ret_res);
+    try std.testing.expect(ret_res.commit != null);
+    defer misstype_free(ret_res.commit);
+    try std.testing.expect(std.mem.span(ret_res.commit.?).len > 0);
 }

@@ -184,7 +184,7 @@ void misstype_engine_set_channel_learning(misstype_engine *engine, int32_t enabl
  * it while fuzzy_repair stays 1; fuzzy_repair = 0 means off. */
 void misstype_engine_set_repair_strength(misstype_engine *engine, int32_t level);
 
-/* Optional offline V82 sentence reranker. Pass a trusted bundle directory to enable
+/* Optional offline V82 trial. Pass a trusted bundle directory to enable
  * once, NULL to unload. Call between events, serialized with all engine
  * sessions. 1 on success, 0 on load failure (standard remains active). */
 int32_t misstype_engine_set_trial_reranker(misstype_engine *engine, const char *directory);
@@ -273,6 +273,11 @@ misstype_engine *misstype_engine_new_from_resources(const uint8_t *lexicon, size
                                                     const uint8_t *toneless, size_t toneless_len,
                                                     uint8_t *model, size_t model_len);
 int32_t misstype_engine_has_word_model(const misstype_engine *engine);
+int32_t misstype_engine_has_syl_enc(const misstype_engine *engine);
+/* Optional native int8 syllable encoder ("MSSY" v1, <= 24 MiB, once per engine).
+ * Copies and validates header + CRC32; returns 0 on missing/damaged/wrong-version
+ * input and leaves decoding unchanged without losing typed text. */
+int32_t misstype_engine_load_syl_enc(misstype_engine *engine, const uint8_t *data, size_t len);
 int32_t misstype_engine_load_english(misstype_engine *engine, const uint8_t *data, size_t len);
 int32_t misstype_engine_load_homophone(misstype_engine *engine, const uint8_t *data, size_t len);
 /* Older opt-in path (copies the model; "MSLM"/"MSTL", <= 96 MiB, once per engine), weight 0...1.

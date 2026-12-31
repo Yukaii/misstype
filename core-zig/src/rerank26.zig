@@ -10,10 +10,97 @@
 
 const std = @import("std");
 const electra = @import("electra_rerank.zig");
+const syl_enc = @import("syl_enc.zig");
+const candidate_mod = @import("candidate.zig");
 const storage = @import("storage.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Base = electra.Base;
+
+/// Part 102: per-Return syllable-encoder context passed to `Reranker.chooseWithProposalsForSyl`
+/// when `S_calm + A1` is enabled (null when off -> identical to today's behavior).
+pub const SylEncContext = struct {
+    runner: *const syl_enc.Runner,
+    w_search: f64,
+    /// Per-run encoder results aligned with `shown.runs`; null if a run was skipped (e.g. > max_len).
+    runs: []const ?syl_enc.RunResult,
+    /// Codepoint start index and length in `commit` for each run.
+    run_cp_starts: []const usize,
+    run_cp_lens: []const usize,
+    /// Calm accept-rule weights selected by `(style, commit_cp_len)`.
+    w_j: f64,
+    w_e: f64,
+    stick: f64,
+    tau: f64,
+};
+
+fn sylPosLogP(pos: syl_enc.Pos, cp: u32) f64 {
+    for (pos.entries) |e| {
+        if (e.cp == cp) return @floatCast(e.lp);
+    }
+    return @floatCast(pos.floor_lp);
+}
+
+fn evalCandSylEnc(sc: SylEncContext, cand_cps: []const u21, neutral: ?[]const bool) struct { search_sum: f64, a1_sum: f64 } {
+    var search_sum: f64 = 0;
+    var a1_sum: f64 = 0;
+    for (sc.runs, sc.run_cp_starts, sc.run_cp_lens) |maybe_run, start, len| {
+        const er = maybe_run orelse continue;
+        if (start + len > cand_cps.len or len != er.pos.len) continue;
+        for (0..len) |tp| {
+            const cp_idx = start + tp;
+            const lp = sylPosLogP(er.pos[tp], cand_cps[cp_idx]);
+            search_sum += lp;
+            if (er.base_ids[tp] != 0) {
+                if (neutral) |nm| {
+                    if (nm[cp_idx]) continue;
+                }
+                a1_sum += lp;
+            }
+        }
+    }
+    return .{ .search_sum = search_sum, .a1_sum = a1_sum };
+}
+
+/// Part 102: encoder-only Return rerank used when the 8-layer judge is turned off
+/// (`dec.rerank26 == null`) while `syl_enc` + `syl_enc_calm` are enabled.
+/// Applies the exact same A1 neutral-position mask and `s_plain + w_e * enc_a1` score.
+pub fn chooseSylEncOnly(a: Allocator, list: []const candidate_mod.Candidate, commit: []const u8, sc: SylEncContext) !?usize {
+    if (list.len < 2) return null;
+    const commit_cps = try codepoints(a, commit);
+    const nm = try a.alloc(bool, commit_cps.len);
+    @memset(nm, false);
+    const top_s = list[0].score;
+    const top_rep = list[0].repairs;
+    const cps_arr = try a.alloc([]const u21, list.len);
+    for (list, 0..) |c, i| {
+        cps_arr[i] = try codepoints(a, c.text);
+        if (c.repairs <= 0 or c.repairs > top_rep or c.unresolved != 0 or c.score < top_s - 8.0 or cps_arr[i].len != commit_cps.len) continue;
+        for (sc.runs, sc.run_cp_starts, sc.run_cp_lens) |maybe_run, start, len| {
+            const er = maybe_run orelse continue;
+            if (start + len > commit_cps.len or len != er.pos.len) continue;
+            for (0..len) |tp| {
+                const cp_idx = start + tp;
+                const bid = er.base_ids[tp];
+                if (bid == 0 or !sc.runner.isExactAllowed(bid, er.tone_ids[tp], cps_arr[i][cp_idx])) {
+                    nm[cp_idx] = true;
+                }
+            }
+        }
+    }
+    var best_idx: ?usize = null;
+    var best_score: f64 = -std.math.inf(f64);
+    for (list, 0..) |c, i| {
+        if (c.repairs > top_rep or c.unresolved != 0 or c.score < top_s - 8.0 or cps_arr[i].len != commit_cps.len) continue;
+        const ev = evalCandSylEnc(sc, cps_arr[i], nm);
+        const s_eff = (c.score - sc.w_search * ev.search_sum) + sc.w_e * ev.a1_sum;
+        if (best_idx == null or s_eff > best_score) {
+            best_idx = i;
+            best_score = s_eff;
+        }
+    }
+    return best_idx;
+}
 
 pub const Gate = struct {
     w: f64 = 0.5,
@@ -37,6 +124,9 @@ pub const Gate = struct {
     /// known before scoring) that it would change the commit is below
     /// `skip.thr`. Null = always score.
     skip: ?SkipModel = null,
+    /// Part 89: optional separate call gate for commits with at least one
+    /// toneless syllable. Null = use `skip`. Fully toned commits always use `skip`.
+    toneless_skip: ?SkipModel = null,
     /// Part 42: extra (span re-decode) candidates that may join the pool besides the `cap` decode candidates.
     extra_cap: usize = 0,
     /// 0: extras join the pool and the gate's features (Part 42). 1: the gate sees only the decode pool; when it
@@ -179,7 +269,7 @@ pub const Reranker = struct {
     gate: Gate = .{},
     stats: Stats = .{},
     record: bool = false,
-    /// Part 55: early exits of the packed pass (owned), or null.
+    /// Early exits of the packed pass (owned), or null.
     exit: ?*Base.Exit = null,
     /// Part 71: probes that keep a suspicious sentence going (owned; `setSuspicion`).
     sus: ?*Base.Exit = null,
@@ -364,6 +454,17 @@ pub const Reranker = struct {
     /// `chooseWith` and Part 70 proposals. These skip every pool filter (their score carries their whole handicap).
     /// `list.len + extra.len + k` stands for entry k the proposer returned. Needs `packed_pass` and `eval.keepSentence`.
     pub fn chooseWithProposals(self: *Reranker, a: Allocator, list: []const Entry, extra: []const Entry, proposer: ?Proposer, commit: []const u8, io: std.Io) !?usize {
+        return self.chooseWithProposalsFor(a, list, extra, proposer, commit, false, io);
+    }
+
+    /// `chooseWithProposals` with `has_toneless` selecting `gate.toneless_skip` (when set) instead of `gate.skip`.
+    pub fn chooseWithProposalsFor(self: *Reranker, a: Allocator, list: []const Entry, extra: []const Entry, proposer: ?Proposer, commit: []const u8, has_toneless: bool, io: std.Io) !?usize {
+        return self.chooseWithProposalsForSyl(a, list, extra, proposer, commit, has_toneless, null, io);
+    }
+
+    /// Part 102: `chooseWithProposalsFor` with optional native syllable-encoder `S_calm + A1` context.
+    /// When `syl_ctx == null`, executes the exact pre-Part-102 code path.
+    pub fn chooseWithProposalsForSyl(self: *Reranker, a: Allocator, list: []const Entry, extra: []const Entry, proposer: ?Proposer, commit: []const u8, has_toneless: bool, syl_ctx: ?SylEncContext, io: std.Io) !?usize {
         self.stats.returns += 1;
         if (list.len == 0) return null;
         const g = self.gate;
@@ -438,7 +539,8 @@ pub const Reranker = struct {
         var win = try crop(a, cps, g.pad);
         var keep: []usize = try a.alloc(usize, n);
         for (keep, 0..) |*v, k| v.* = k;
-        if (g.skip) |sk| if (!alone) {
+        const active_skip = if (has_toneless) (g.toneless_skip orelse g.skip) else g.skip;
+        if (active_skip) |sk| if (!alone) {
             // Part 43 (extra_mode 1): the gate sees the decode pool exactly as without extras.
             const skip_now = if (g.extra_mode == 0 or added == 0)
                 sk.prob(poolFeatures(cps, s_app, ci, win)) < sk.thr
@@ -505,6 +607,55 @@ pub const Reranker = struct {
                 cps = sub;
             }
         }
+        // Part 102: when S_calm + A1 is active, compute A1 neutral positions across kept repaired
+        // candidates, recover plain first-stage scores (`s_app - w_search * enc_search`), and add
+        // `w_e * enc_a1` into `s_eff` for early exits, proposals, and `decide`.
+        var s_eff: []f64 = s_app;
+        var neutral_mask: ?[]bool = null;
+        var commit_a1_enc: f64 = 0;
+        const eff_w: f64 = if (syl_ctx) |sc| sc.w_j else g.w;
+        const eff_stick: f64 = if (syl_ctx) |sc| sc.stick else g.stick;
+        const eff_tau: f64 = if (syl_ctx) |sc| sc.tau else g.tau;
+        if (syl_ctx) |sc| {
+            const ci_pos = std.mem.indexOfScalar(usize, keep, ci);
+            const commit_cps = if (ci_pos) |p| cps[p] else try codepoints(a, commit);
+            const nm = try a.alloc(bool, commit_cps.len);
+            @memset(nm, false);
+            for (keep, 0..) |k, x| {
+                const s_idx = src[k];
+                const rep: u32 = if (s_idx < list.len)
+                    list[s_idx].repairs
+                else if (s_idx != std.math.maxInt(usize) and s_idx - list.len < extra.len)
+                    extra[s_idx - list.len].repairs
+                else
+                    0;
+                if (rep == 0 or cps[x].len != commit_cps.len) continue;
+                for (sc.runs, sc.run_cp_starts, sc.run_cp_lens) |maybe_run, start, len| {
+                    const er = maybe_run orelse continue;
+                    if (start + len > commit_cps.len or len != er.pos.len) continue;
+                    for (0..len) |tp| {
+                        const cp_idx = start + tp;
+                        const bid = er.base_ids[tp];
+                        if (bid == 0 or !sc.runner.isExactAllowed(bid, er.tone_ids[tp], cps[x][cp_idx])) {
+                            nm[cp_idx] = true;
+                        }
+                    }
+                }
+            }
+            neutral_mask = nm;
+            s_eff = try a.dupe(f64, s_app);
+            for (keep, 0..) |k, x| {
+                if (cps[x].len != commit_cps.len) continue;
+                const ev = evalCandSylEnc(sc, cps[x], nm);
+                s_eff[k] = (s_app[k] - sc.w_search * ev.search_sum) + sc.w_e * ev.a1_sum;
+                if (k == ci) commit_a1_enc = ev.a1_sum;
+            }
+            if (ci_pos == null) {
+                const ev = evalCandSylEnc(sc, commit_cps, nm);
+                s_eff[ci] = (s_app[ci] - sc.w_search * ev.search_sum) + sc.w_e * ev.a1_sum;
+                commit_a1_enc = ev.a1_sum;
+            }
+        }
         if (g.packed_pass) {
             if (proposer) |pr| {
                 const base = try codepoints(a, commit);
@@ -515,30 +666,33 @@ pub const Reranker = struct {
                     keep[0] = ci;
                     self.stats.proposed_alone += 1;
                 }
-                const q = (try self.packedScores(a, cps, std.mem.indexOfScalar(usize, keep, ci).?, keep, s_app, io)) orelse {
+                const q = (try self.packedScores(a, cps, std.mem.indexOfScalar(usize, keep, ci).?, keep, s_eff, eff_stick, io)) orelse {
                     self.stats.skipped += 1;
                     return null;
                 };
-                const more = try self.judgeProposals(a, pr, base, cps);
+                const more = try self.judgeProposals(a, pr, base, cps, syl_ctx, neutral_mask, commit_a1_enc, eff_stick);
                 const all = try std.mem.concat(a, usize, &.{ keep, more.slots });
                 for (all[keep.len..]) |*k| k.* += n;
                 const s_all = try a.alloc(f64, n + more.score.len);
+                const s_app_all = try a.alloc(f64, n + more.score.len);
                 const src_all = try a.alloc(usize, s_all.len);
-                @memcpy(s_all[0..n], s_app);
+                @memcpy(s_all[0..n], s_eff);
+                @memcpy(s_app_all[0..n], s_app);
                 @memcpy(src_all[0..n], src);
-                for (more.score, s_all[n..], src_all[n..], 0..) |v, *x, *y, k| {
-                    x.* = s_app[ci] + v;
+                for (more.score, s_all[n..], s_app_all[n..], src_all[n..], 0..) |v, *x, *xa, *y, k| {
+                    x.* = s_eff[ci] + v;
+                    xa.* = s_app[ci] + v;
                     y.* = list.len + extra.len + k;
                 }
-                const got = self.decide(all, s_all, src_all, ci, top, try std.mem.concat(a, f64, &.{ q, more.q }), n);
+                const got = self.decideWith(all, s_all, s_app_all, src_all, ci, top, try std.mem.concat(a, f64, &.{ q, more.q }), n, eff_w, eff_stick, eff_tau);
                 if (got) |i| self.stats.proposed_changed += @intFromBool(i != std.math.maxInt(usize) and i >= list.len + extra.len);
                 return got;
             }
-            const q = (try self.packedScores(a, cps, std.mem.indexOfScalar(usize, keep, ci).?, keep, s_app, io)) orelse {
+            const q = (try self.packedScores(a, cps, std.mem.indexOfScalar(usize, keep, ci).?, keep, s_eff, eff_stick, io)) orelse {
                 self.stats.skipped += 1;
                 return null;
             };
-            return self.decide(keep, s_app, src, ci, top, q, n);
+            return self.decideWith(keep, s_eff, s_app, src, ci, top, q, n, eff_w, eff_stick, eff_tau);
         }
         const m = keep.len;
         const ids = try a.alloc([]const u16, m);
@@ -560,13 +714,13 @@ pub const Reranker = struct {
         const dt: u64 = @intCast(t0.untilNow(io).raw.nanoseconds);
         self.stats.scored += 1;
         if (self.record) try self.stats.ns.append(self.gpa, dt);
-        return self.decide(keep, s_app, src, ci, top, q, n);
+        return self.decideWith(keep, s_eff, s_app, src, ci, top, q, n, eff_w, eff_stick, eff_tau);
     }
 
     const Judged = struct { score: []const f64 = &.{}, slots: []const usize = &.{}, q: []const f64 = &.{} };
 
     /// Ask for proposals and score those the pool does not hold: every proposal's score, the ones judged, their q.
-    fn judgeProposals(self: *Reranker, a: Allocator, pr: Proposer, base: []const u21, pool: []const []const u21) !Judged {
+    fn judgeProposals(self: *Reranker, a: Allocator, pr: Proposer, base: []const u21, pool: []const []const u21, syl_ctx: ?SylEncContext, neutral_mask: ?[]const bool, commit_a1_enc: f64, eff_stick: f64) !Judged {
         const E = Base.EvaluatorT;
         const kept = self.eval.kept orelse return .{};
         if (!kept.ready) return .{}; // the pass stopped early
@@ -592,9 +746,13 @@ pub const Reranker = struct {
             };
             const i = at orelse continue;
             if (i < ws or i >= ws + w or openSwap(base, t)) continue;
+            if (syl_ctx) |sc| {
+                const ev = evalCandSylEnc(sc, t, neutral_mask);
+                v.* = e.score + sc.w_e * (ev.a1_sum - commit_a1_enc);
+            }
             try cands.append(a, .{ .at = try a.dupe(u16, &.{@intCast(i - ws)}), .ids = try a.dupe(u16, &.{self.eval.tokenId(t[i])}) });
             try slots.append(a, k);
-            try bonus.append(a, e.score - self.gate.stick);
+            try bonus.append(a, v.* - eff_stick);
         }
         const q = try a.alloc(f64, cands.items.len);
         const work0 = self.eval.work;
@@ -605,7 +763,7 @@ pub const Reranker = struct {
     }
 
     /// Scores relative to `cps[base]` (0 for it, -inf for a text the packed pass cannot hold); null when nothing is left.
-    fn packedScores(self: *Reranker, a: Allocator, cps: []const []const u21, base: usize, keep: []const usize, s_app: []const f64, io: std.Io) !?[]f64 {
+    fn packedScores(self: *Reranker, a: Allocator, cps: []const []const u21, base: usize, keep: []const usize, s_eff: []const f64, eff_stick: f64, io: std.Io) !?[]f64 {
         const E = Base.EvaluatorT;
         const b = cps[base];
         const q = try a.alloc(f64, cps.len);
@@ -646,7 +804,7 @@ pub const Reranker = struct {
         for (ids, w) |*t, cp| t.* = self.eval.tokenId(cp);
         const out = try a.alloc(f64, cands.items.len);
         const bonus = try a.alloc(f64, cands.items.len);
-        for (slot.items, bonus) |k, *v| v.* = s_app[keep[k]] - s_app[keep[base]] - self.gate.stick;
+        for (slot.items, bonus) |k, *v| v.* = s_eff[keep[k]] - s_eff[keep[base]] - eff_stick;
         const t0 = std.Io.Clock.Timestamp.now(io, .awake);
         const work0 = self.eval.work;
         if (!self.eval.scorePacked(self.table, ids, cands.items, out, self.threads, self.exit, bonus)) return null;
@@ -665,7 +823,7 @@ pub const Reranker = struct {
 
     /// The accept rule on the kept subset (the commit always stays in it). Slots from `n_pool` on are proposals, which
     /// the distance to the decode top does not concern.
-    fn decide(self: *Reranker, keep: []const usize, s_app: []const f64, src: []const usize, ci: usize, top: f64, q: []const f64, n_pool: usize) ?usize {
+    fn decideWith(self: *Reranker, keep: []const usize, s_eff: []const f64, s_app: []const f64, src: []const usize, ci: usize, top: f64, q: []const f64, n_pool: usize, eff_w: f64, eff_stick: f64, eff_tau: f64) ?usize {
         const g = self.gate;
         var best: ?usize = null;
         var bv: f64 = 0;
@@ -673,7 +831,7 @@ pub const Reranker = struct {
         for (keep, 0..) |k, x| {
             if (k == ci) cq = q[x];
             if ((k < n_pool and s_app[k] < top - g.gap) or q[x] == -std.math.inf(f64)) continue;
-            const v = s_app[k] + g.w * q[x] - (if (k == ci) 0 else g.stick);
+            const v = s_eff[k] + eff_w * q[x] - (if (k == ci) 0 else eff_stick);
             if (best == null or v > bv) {
                 best = x;
                 bv = v;
@@ -682,7 +840,7 @@ pub const Reranker = struct {
         const bx = best orelse return null;
         const bk = keep[bx];
         if (bk == ci) return null;
-        if (q[bx] - cq.? < g.tau) return null;
+        if (q[bx] - cq.? < eff_tau) return null;
         self.stats.changed += 1;
         return src[bk];
     }
@@ -1589,4 +1747,28 @@ test "rerank26 early exits: file checks, stop and no-stop (Part 55)" {
     try std.testing.expectError(error.BadExitModel, Base.Exit.parse(gpa, try testExit(a, 32, 2, 2, 1, 0, 1), t));
     try std.testing.expectError(error.BadExitModel, Base.Exit.parse(gpa, try testExit(a, 32, 2, 1, 1, std.math.nan(f32), 1), t));
     try std.testing.expectError(error.BadExitModel, Base.Exit.parse(gpa, try testExit(a, 32, 2, 1, 1, 0, std.math.inf(f32)), t));
+}
+
+test "rerank26 toneless_skip applies only when has_toneless is true" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var io_impl: std.Io.Threaded = .init_single_threaded;
+    const rr = try Reranker.create(gpa, try testModel(gpa, 89), 1, false);
+    defer rr.destroy();
+    const never_skip: SkipModel = .{ .mu = @splat(0), .sd = @splat(1), .w = @splat(0), .thr = 0.0 };
+    const always_skip: SkipModel = .{ .mu = @splat(0), .sd = @splat(1), .w = @splat(0), .thr = 1.0 };
+    rr.gate = .{ .w = 1e6, .stick = -1e9, .tau = -std.math.inf(f64), .skip = never_skip, .toneless_skip = always_skip };
+    const list = [_]Entry{
+        .{ .text = "一丁丂七", .score = -10, .repairs = 0, .unresolved = 0 },
+        .{ .text = "一丁七七", .score = -11, .repairs = 0, .unresolved = 0 },
+    };
+    // Toneless commit uses toneless_skip (skips without scoring).
+    try std.testing.expectEqual(@as(?usize, null), try rr.chooseWithProposalsFor(arena.allocator(), &list, &.{}, null, "一丁丂七", true, io_impl.io()));
+    try std.testing.expectEqual(@as(u64, 1), rr.stats.skipped);
+    try std.testing.expectEqual(@as(u64, 0), rr.stats.scored);
+    // Fully toned commit uses skip (scores normally).
+    _ = try rr.chooseWithProposalsFor(arena.allocator(), &list, &.{}, null, "一丁丂七", false, io_impl.io());
+    try std.testing.expectEqual(@as(u64, 1), rr.stats.skipped);
+    try std.testing.expectEqual(@as(u64, 1), rr.stats.scored);
 }

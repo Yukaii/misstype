@@ -293,6 +293,7 @@ const Cli = struct {
                 .near_window = try env.int("MISSTYPE_RERANK26_NEAR_WINDOW", 0) != 0,
                 .packed_pass = try env.int("MISSTYPE_RERANK26_PACKED", 0) != 0,
                 .skip = if (std.c.getenv("MISSTYPE_RERANK26_SKIP")) |v| try core.rerank26.SkipModel.parse(std.mem.span(v)) else null,
+                .toneless_skip = if (std.c.getenv("MISSTYPE_RERANK26_TONELESS_SKIP")) |v| try core.rerank26.SkipModel.parse(std.mem.span(v)) else null,
             };
             rr.eval.share_spans = try env.int("MISSTYPE_RERANK26_SPANS", 0) != 0;
             if (std.c.getenv("MISSTYPE_RERANK26_EXIT")) |x| {
@@ -315,6 +316,11 @@ const Cli = struct {
             lexicon.rerank26_local_per = try env.int("MISSTYPE_RERANK26_LOCAL_PER", 2);
             lexicon.commit_one_decode = try env.int("MISSTYPE_COMMIT_ONE_DECODE", 0) != 0;
             lexicon.rerank26_head = try env.int("MISSTYPE_RERANK26_HEAD", 0) != 0;
+            lexicon.rerank26_toneless = try env.int("MISSTYPE_RERANK26_TONELESS", 0) != 0;
+            lexicon.rerank26_toneless_partial_prune = try env.int("MISSTYPE_RERANK26_TONELESS_PARTIAL_PRUNE", 0) != 0;
+            lexicon.rerank26_toneless_head = try env.int("MISSTYPE_RERANK26_TONELESS_HEAD", 0) != 0;
+            lexicon.rerank26_toneless_partial_nn_max = try env.int("MISSTYPE_RERANK26_TONELESS_PARTIAL_NN_MAX", 0);
+            lexicon.rerank26_toneless_partial_nn_min_len = try env.int("MISSTYPE_RERANK26_TONELESS_PARTIAL_NN_MIN_LEN", 0);
             lexicon.rerank26_propose = .{
                 .positions = try env.int("MISSTYPE_RERANK26_PROPOSE", 0),
                 .per = try env.int("MISSTYPE_RERANK26_PROPOSE_PER", 6),
@@ -331,6 +337,25 @@ const Cli = struct {
         }
         if (std.c.getenv("MISSTYPE_SLIP_RECOVERY")) |v| {
             lexicon.slip_recovery = !std.mem.eql(u8, std.mem.span(v), "0");
+        }
+        if (std.c.getenv("MISSTYPE_SLIP_RECOVERY_CACHE")) |v| {
+            lexicon.slip_recovery_cache = !std.mem.eql(u8, std.mem.span(v), "0");
+        }
+        if (std.c.getenv("MISSTYPE_SYL_ENC")) |path_z| {
+            const path = std.mem.span(path_z);
+            if (path.len > 0) {
+                // Damaged or missing file falls back cleanly to today's behavior.
+                if (core.syl_enc.Runner.load(self.gpa, self.io, path, true)) |r| {
+                    lexicon.syl_enc = r;
+                    lexicon.electra_weight = 0;
+                } else |_| {}
+            }
+        }
+        if (std.c.getenv("MISSTYPE_SYL_ENC_CALM")) |v| {
+            lexicon.syl_enc_calm = !std.mem.eql(u8, std.mem.span(v), "0");
+        }
+        if (std.c.getenv("MISSTYPE_SYL_ENC_W")) |v| {
+            lexicon.syl_enc_w = try std.fmt.parseFloat(f64, std.mem.span(v));
         }
         if (std.c.getenv("MISSTYPE_SLIP_MARGIN")) |v| {
             lexicon.slip_promote_margin = try std.fmt.parseFloat(f64, std.mem.span(v));
