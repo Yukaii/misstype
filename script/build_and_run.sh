@@ -53,6 +53,15 @@ if [[ "${MISSTYPE_SKIP_WORD_MODEL:-0}" != "1" ]]; then
   [[ $model == Resources/word_model.bin ]] && script/require_lfs.sh "$model"
   cp "$model" "$APP_DIR/Contents/Resources/word_model.bin"
   cp Resources/place_names.tsv "$APP_DIR/Contents/Resources/place_names.tsv"
+  v82_dir="${MISSTYPE_V82_DIR:-}"
+  if [[ -z "$v82_dir" && "${MISSTYPE_SKIP_V82:-0}" != "1" && -f models/v82/t83v3.msed ]] && \
+     [[ "$(head -c 4 models/v82/t83v3.msed 2>/dev/null)" == "MSED" ]]; then
+    v82_dir=models/v82
+  fi
+  if [[ -n "$v82_dir" && "${MISSTYPE_SKIP_V82:-0}" != "1" ]]; then
+    python3 script/stage_v82.py "$v82_dir" "$APP_DIR/Contents/Resources"
+    /usr/bin/plutil -replace MisstypeV82Trial -bool true "$APP_DIR/Contents/Info.plist"
+  fi
 fi
 cp -R third_party "$APP_DIR/Contents/Resources/third_party"
 cp LICENSE THIRD_PARTY_NOTICES.md "$APP_DIR/Contents/Resources/"

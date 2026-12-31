@@ -1,18 +1,52 @@
-"""Copy only verified inference files into a new V82 app resource directory."""
-import hashlib, pathlib, shutil, sys
-source, resources = map(pathlib.Path, sys.argv[1:])
-assets = resources / 'V82'
-assets.mkdir()
-def verify(path, digest):
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-        raise SystemExit(f'Unexpected trial asset: {path.name}')
-verify(resources/'word_model.bin', 'a3d7d23cbb043552174e29d420e166dc6b0e1eac20edfebff50b3ded55407993')
-for name, digest in {
-    'h8bv3.msed': '84cbc0afbfb90e02de04abc7430ad700f4ab708ac2bb0656f1d228f1421360ca',
-    'h8b_p46.msex': 'b3c80e393d192146e0f6fdfa4905ea415ac545d42488abb1bacfebc61cbfca88',
-    'h8b_own_p46.msex': '64a45cd1b5853f9dfdbdfbab05bb9911a9d228102cadeca7a162c6ab2277b9c2',
-}.items():
-    shutil.copyfile(source/name, assets/name)
-    verify(assets/name, digest)
-shutil.copyfile(source/'skip.txt', assets/'skip.txt')
-verify(assets/'skip.txt', 'fc1e8c783f37b6e1bc2826ad495cca100103e2cad24d937f8337bd27cdc5d3cd')
+"""Stage verified macOS neural assets (8-layer judge, syllable encoder, stripped word model)."""
+import hashlib
+import pathlib
+import shutil
+import sys
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+import strip_word_model_msed as swm  # noqa: E402
+
+JUDGE_ASSETS = {
+    "t83v3.msed": "bedf64acfb1c7ec00e9689901cc847071bba3bace8827fa977cbd51f1fab3e02",
+    "t83_p46.msex": "38f00f619fd5057ba094e3976e39856d3fb0b0dc91ec2b4c2ee9109e5c645910",
+    "t83_own_0.95.msex": "f0e07a623f816074e60db33ae25673004fabb6cb7d81128eca71bd85fd3520b6",
+    "skip.txt": "fc1e8c783f37b6e1bc2826ad495cca100103e2cad24d937f8337bd27cdc5d3cd",
+    "toneless_skip.txt": "b9482a79caef99382d99c469ef7b041ceade3a9a90b1c34e775b4da7c0a76c7c",
+}
+ENCODER_NAME = "model94b.mssy"
+ENCODER_SHA256 = "db78cda2c67bc992a6319f0cf5d6e334eb5e79c3a086aa7ceaadb3a0ba952ae2"
+
+
+def verify(path: pathlib.Path, digest: str) -> None:
+    got = hashlib.sha256(path.read_bytes()).hexdigest()
+    if got != digest:
+        raise SystemExit(f"Unexpected asset {path.name}: sha256={got}, expected {digest}")
+
+
+def main() -> None:
+    source, resources = map(pathlib.Path, sys.argv[1:])
+    assets = resources / "V82"
+    if assets.exists():
+        shutil.rmtree(assets)
+    assets.mkdir(parents=True)
+
+    # Derive the macOS word_model.bin without the embedded 10.37 MiB small MSED section.
+    wm_path = resources / "word_model.bin"
+    swm.strip_file(wm_path, wm_path)
+
+    # Stage the native int8 syllable encoder alongside word_model.bin so loadDecoder auto-loads it
+    # (and keeps it active even when Settings -> Decoding turns off the 8-layer judge).
+    enc_dst = resources / ENCODER_NAME
+    shutil.copyfile(source / ENCODER_NAME, enc_dst)
+    verify(enc_dst, ENCODER_SHA256)
+
+    for name, digest in JUDGE_ASSETS.items():
+        dst = assets / name
+        shutil.copyfile(source / name, dst)
+        verify(dst, digest)
+
+
+if __name__ == "__main__":
+    main()

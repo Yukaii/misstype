@@ -53,10 +53,10 @@ notarize() {
 # --- The input method -------------------------------------------------------
 SWIFT_BUILD_FLAGS="$ARCHS" ./script/build_and_run.sh --build-only
 set_version "$APP_DIR/Contents/Info.plist"
-# The offline V82 reranker: exact files, staged before signing.
-if [[ -n "${MISSTYPE_V82_DIR:-}" ]]; then
+# The offline 8-layer reranker and syllable encoder: exact files, staged before signing.
+if [[ -n "${MISSTYPE_V82_DIR:-}" && ! -d "$APP_DIR/Contents/Resources/V82" ]]; then
   python3 script/stage_v82.py "$MISSTYPE_V82_DIR" "$APP_DIR/Contents/Resources"
-  /usr/bin/plutil -insert MisstypeV82Trial -bool true "$APP_DIR/Contents/Info.plist"
+  /usr/bin/plutil -replace MisstypeV82Trial -bool true "$APP_DIR/Contents/Info.plist"
 fi
 if [[ -n "$SPARKLE_PUBLIC_KEY" ]]; then
   /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $SPARKLE_PUBLIC_KEY" "$APP_DIR/Contents/Info.plist"
