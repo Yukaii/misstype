@@ -16,8 +16,9 @@ Last reviewed: 2027-01-01 (latest stable release v0.8.0, 2026-12-30; next releas
   separate toneless call gate and early-exit probes), a 4-layer native int8
   bidirectional syllable-to-character encoder (`model94b.mssy`, 9.36 MiB), and
   the word model with its 10.37 MiB embedded small judge stripped at packaging
-  time (`script/strip_word_model_msed.py`, 43.72 MiB). Total shipped models
-  and resources are 124.11 MiB (≤ v0.8.0's 124.8 MiB). Settings → Decoding
+  time (`script/strip_word_model_msed.py`, 43.72 MiB). Total packaged macOS
+  model files (`word_model.bin`, `model94b.mssy`, `V82/*`, `homophone.bin`) are
+  116.25 MiB (down from 117.26 MiB in v0.8.0, −1.01 MiB). Settings → Decoding
   switches off only the 8-layer judge; the syllable encoder stays on so
   Standard mode keeps full-tone accuracy level (81.97 % vs 82.00 % on 9,000
   selection rows) without the small judge. On a frozen evaluation of unseen
@@ -25,8 +26,9 @@ Last reviewed: 2027-01-01 (latest stable release v0.8.0, 2026-12-30; next releas
   no tones +7.67 pp (60.53 → 68.19 %), partial tones +6.42 pp (72.42 → 78.83 %),
   full tones +0.47 pp (81.94 → 82.42 %), all toned slips +0.73 pp (uncorrected
   5-type slips −0.45 pp). Open: slower Return latency when tones are omitted
-  (about 10–11 ms p95 batch, ~30 ms CPU/sentence), Return latency on a busy
-  machine, and Linux/x86_64 CI verification.
+  (batch Return p95 on Apple Silicon: no tones 5.7 → 12.0 ms, partial
+  3.3 → 9.1 ms; ~30 ms CPU/sentence), Return latency on a busy machine,
+  Intel Mac (`x86_64`) parity against Apple Silicon, and Linux CI verification.
 - **Linux**: fcitx5 addon and IBus engine (2026-10-10), both held to the
   conformance scenarios C1–C15 ([`cross-platform.md`](cross-platform.md));
   a core behavior change is not done until Linux still passes. Native

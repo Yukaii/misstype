@@ -9,8 +9,9 @@
   encoder (`model94b.mssy`) that guides Return-time search and scoring.
 - **No increase in app size**: the 10.37 MiB small embedded judge inside
   `word_model.bin` is stripped at macOS packaging time (`54.09 → 43.72 MiB`),
-  keeping total macOS model and resource size at **124.11 MiB** (down from
-  124.8 MiB in v0.8.0).
+  bringing total packaged macOS model files (`word_model.bin`, `model94b.mssy`,
+  `V82/*`, and `homophone.bin`) from **117.26 MiB** (v0.8.0: `word_model.bin`,
+  `V82/*`, `homophone.bin`) down to **116.25 MiB** (**−1.01 MiB**).
 - **Measured accuracy on unseen Taiwan web pages** (`3,600` sentences per style,
   paired against v0.8.0, 95 % CI clustered by document):
   - No tones: **68.19 %** vs 60.53 % (**+7.67 pp**, `[+6.65, +8.69]`)
@@ -26,10 +27,14 @@
 
 - **Slower Return when tones are omitted**: because both the syllable encoder
   and the 8-layer judge now reconsider toneless and partial-tone commits at
-  Return, batch Return p95 rises from ~3–5 ms (v0.8.0, where the 8-layer judge
-  skipped toneless commits) to ~8–11 ms on Apple Silicon (full-tone real-pace
-  Return p95 is unchanged at ~23 ms, and ordinary keystroke latency is
-  unchanged).
+  Return, measured batch Return p95 on Apple Silicon rises from **5.7 → 12.0 ms**
+  with no tones and **3.3 → 9.1 ms** with partial tones (v0.8.0 skipped the
+  8-layer judge when tones were missing; full-tone real-pace Return p95 is
+  unchanged at ~23 ms, and ordinary keystroke latency is unchanged).
+- **Intel Macs (x86_64) not yet tested against Apple Silicon**: all macOS
+  accuracy, latency, and bundle checks in this build ran on Apple Silicon
+  (`arm64`); `x86_64` parity and Linux conformance suites remain open until
+  verified on x86_64 / Linux CI.
 - **Small regression on unnoticed toned typing slips**: on the five uncorrected
   single-key slip modes (neighbor key, transposition, missing key, extra key,
   wrong tone without user correction), whole-sentence accuracy is slightly
