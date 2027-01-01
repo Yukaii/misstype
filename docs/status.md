@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2027-01-01 (latest stable release v0.8.0, 2026-12-30; next release candidate in progress on `feat/syllable-encoder`).
+Last reviewed: 2027-01-01 (latest stable release v0.8.0, 2026-12-30; preview v0.9.0-rc1, 2027-01-01).
 
 ## Platforms
 
