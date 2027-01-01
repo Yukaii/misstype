@@ -101,6 +101,11 @@ free-form text; both only score candidates or lexicon-allowed characters for
 the typed syllables. We have not tested whether training text can be recovered
 from the weights.
 
+`model94b.mssy` itself is released under this repository's MIT license, because
+the file embeds an allowlist built from McBopomofo (MIT) data. Keep the
+McBopomofo notice (`third_party/McBopomofo/LICENSE.txt`) with copies. This
+covers Misstype's own rights in the file, not the web pages it was trained on.
+
 ### Open / unclear license points (not resolved here)
 
 - Underlying web page copyright in HPLT 2.0 `zho_Hant` shards (same open point
@@ -109,9 +114,6 @@ from the weights.
   (which blends CC BY 4.0 ChiaKey and libchewing statistics) creates any
   attribution obligation on the resulting weights; Misstype retains all
   existing CC BY 4.0 notices in the app bundle.
-- Outbound license choice for `model94b.mssy` itself (MIT vs CC0 1.0), given
-  that its binary embeds a lexicon-derived syllable-to-character allowlist
-  built from McBopomofo (MIT) while its parameters are trained on HPLT web text.
 
 ## Take-down
 

@@ -70,7 +70,7 @@ The compact word model includes a modified Chinese ELECTRA small discriminator
 (stripped on macOS at packaging time, kept on Web / Obsidian / current Linux).
 The macOS 8-layer judge (`t83v3.msed`) derives from the base discriminator; the
 companion syllable encoder (`model94b.mssy`) is trained from random
-initialization without Chinese ELECTRA weights. Both upstream ELECTRA model
+initialization without Chinese ELECTRA weights and is released under MIT. Both upstream ELECTRA model
 cards identify Apache-2.0. Ship the license and change notice under
 `third_party/ChineseELECTRA/` with the corresponding models. Training text for
 both models, what HPLT's source terms do not cover, open license points, and
