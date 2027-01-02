@@ -320,6 +320,68 @@ pub const UserLexicon = struct {
         try self.setSingle(option_key, option.text, .{ .count = 1, .updated_at = 0 });
     }
 
+    /// As `pin` for an option that divides its span's keys into other
+    /// syllables: the span's own pins go, later pins of the run move with
+    /// the characters it gains or loses, and with `add` its words are pinned.
+    pub fn pinDivision(self: *UserLexicon, option: CursorOption, top: Candidate, add: bool) !void {
+        const gpa = self.gpa;
+        const division = option.division orelse return;
+        const run = top.runIndex(option.span.start) orelse return;
+        const run_start = top.charOffset(top.runs[run].start) orelse return;
+        const first = top.charOffset(option.span.start) orelse return;
+        const last_word = top.wordAt(option.span.end - 1) orelse return;
+        const end = if (last_word.chars.len() == last_word.syllables.len())
+            (top.charOffset(option.span.end - 1) orelse return) + 1
+        else
+            last_word.chars.end;
+        // Splits the pins the span cuts and keeps the text left of it.
+        try self.pin(option, top);
+        const from = @as(i64, first) - run_start;
+        const to = @as(i64, end) - run_start;
+        const delta = @as(i64, unicode.utf16Len(option.text)) - (to - from);
+        var moved = UserLexicon.init(gpa);
+        errdefer moved.deinit();
+        var key_buf: std.ArrayList(u8) = .empty;
+        defer key_buf.deinit(gpa);
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            var key: []const u8 = entry.key_ptr.*;
+            if (positionOf(key)) |p| if (p.run == run) {
+                if (p.offset >= from and p.offset < to) continue;
+                if (p.offset >= to) {
+                    key_buf.clearRetainingCapacity();
+                    try key_buf.print(gpa, "{d}#{d}@{s}", .{ run, p.offset + delta, p.readings });
+                    key = key_buf.items;
+                }
+            };
+            var texts = entry.value_ptr.iterator();
+            while (texts.next()) |t| try moved.put(key, t.key_ptr.*, t.value_ptr.*);
+        }
+        var at = from;
+        if (add) for (division.words) |word| {
+            key_buf.clearRetainingCapacity();
+            try key_buf.print(gpa, "{d}#{d}@", .{ run, at });
+            try candidate_mod.appendKey(&key_buf, gpa, division.syllables[word.syllables.start..word.syllables.end]);
+            try moved.setSingle(key_buf.items, word.text, .{ .count = 1, .updated_at = 0 });
+            at += unicode.utf16Len(word.text);
+        };
+        self.deinit();
+        self.* = moved;
+    }
+
+    const Position = struct { run: usize, offset: i64, readings: []const u8 };
+
+    /// A positional pin key ("run#offset@readings") taken apart.
+    fn positionOf(key: []const u8) ?Position {
+        const hash = std.mem.indexOfScalar(u8, key, '#') orelse return null;
+        const at = std.mem.indexOfScalarPos(u8, key, hash, '@') orelse return null;
+        return .{
+            .run = std.fmt.parseInt(usize, key[0..hash], 10) catch return null,
+            .offset = std.fmt.parseInt(i64, key[hash + 1 .. at], 10) catch return null,
+            .readings = key[at + 1 ..],
+        };
+    }
+
     /// A pin the typist chose (not a character kept around one).
     pub fn chosen(self: *const UserLexicon, key: []const u8, text: []const u8) bool {
         const texts = self.entries.getPtr(key) orelse return false;

@@ -34,6 +34,8 @@ const Candidate = candidate_mod.Candidate;
 const CursorOption = candidate_mod.CursorOption;
 const Range = candidate_mod.Range;
 const Span = candidate_mod.Span;
+const Split = candidate_mod.Split;
+const Division = candidate_mod.Division;
 const Composition = composition_mod.Composition;
 const Key = composition_mod.Key;
 const Syllable = keyboard.Syllable;
@@ -634,6 +636,11 @@ pub const Session = struct {
     session_pins: UserLexicon,
     learn_pins: UserLexicon,
     settled_pins: UserLexicon,
+    /// Syllable divisions the typist picked, in order; their text is in
+    /// `session_pins`. Strings owned by `gpa`.
+    splits: std.ArrayList(Split) = .empty,
+    /// What the last pick left on screen away from it, so that it stays.
+    held: ?Held = null,
     /// Part 76: the pin-free list `revisedCommit` just decoded, for `rerank26Commit` within the same event.
     commit_list: ?[]const Candidate = null,
     raw_tail: []const u8 = &.{},
@@ -696,6 +703,9 @@ pub const Session = struct {
         self.session_pins.deinit();
         self.learn_pins.deinit();
         self.settled_pins.deinit();
+        self.clearSplits();
+        self.splits.deinit(gpa);
+        self.dropHeld();
         if (self.pinned_pick) |p| gpa.free(p);
         self.dropSpec();
         if (self.retype_before) |r| gpa.free(r);
@@ -1697,6 +1707,15 @@ pub const Session = struct {
                     try copyTexts(&pins_owned, e.key_ptr.*, e.value_ptr);
                 }
             }
+            if (self.held) |held| {
+                const until = held.until(self.composition.keys());
+                for (held.chars, held.offsets, 0..) |char, unshifted, i| {
+                    const offset = unshifted + if (i >= held.right) held.shift else 0;
+                    if (offset >= until) continue;
+                    const key = try std.fmt.allocPrint(a, "{d}#@{d}", .{ held.run, offset });
+                    try pins_owned.setSingle(key, char, .{ .count = 1, .updated_at = 0 });
+                }
+            }
             break :blk &pins_owned;
         };
         const segments = try self.composition.segments(a);
@@ -1706,6 +1725,7 @@ pub const Session = struct {
         const can_live_cache = dec.channel == null;
         if (can_live_cache) {
             try appendLiveCacheKey(&live_key, a, segments, pending[0..cut], before_ctx, pins);
+            for (self.splits.items) |s| try live_key.print(a, "{d}#{d}@{s}|{s}\x1d", .{ s.run, s.start, s.keys, s.lens });
             if (cache_armed and std.meta.eql(self.live_cache_stamp, live_stamp) and std.mem.eql(u8, self.live_cache_key.items, live_key.items)) {
                 const copy = try a.alloc(Candidate, self.live_cache_cands.len);
                 for (self.live_cache_cands, copy) |c, *dst| dst.* = try c.deepCopy(a);
@@ -1719,6 +1739,7 @@ pub const Session = struct {
             .tone_tolerance = settings.tone_tolerance,
             .user_lexicon = user_lex,
             .locked = if (pins.isEmpty()) null else pins,
+            .splits = self.splits.items,
             .before = before_ctx,
             .rerank_electra = false,
             .beam_cache = if (can_live_cache) &self.beam_cache else null,
@@ -2428,6 +2449,7 @@ pub const Session = struct {
                 .tone_tolerance = self.settings.tone_tolerance,
                 .user_lexicon = self.engine.activeUserLexicon(self.settings),
                 .locked = if (self.session_pins.isEmpty()) null else &self.session_pins,
+                .splits = self.splits.items,
                 .before = self.beforeContext(),
             });
             text = if (decoded.len > 0) try r.dupe(u8, decoded[0].text) else try self.composition.rawPhonetic(r);
@@ -2486,6 +2508,8 @@ pub const Session = struct {
         self.clearSegment();
         self.session_pins.clear();
         self.learn_pins.clear();
+        self.clearSplits();
+        self.dropHeld();
         self.selected = 0;
     }
 
@@ -2596,12 +2620,22 @@ pub const Session = struct {
         for (try cursorOptions(self.decoder(), a, top.syllables, c, run, self.settings.fuzzyRepair(), self.settings.tone_tolerance)) |o| {
             if (self.settings.cursor_candidates.lists(o.span, c)) try options.append(a, o);
         }
+        // Other divisions of the same keys: likely ones above the single
+        // characters, the rest below the first few, which fill pages.
+        const singles = for (options.items, 0..) |o, i| {
+            if (o.span.len() == 1) break i;
+        } else options.items.len;
+        const rows = try self.divisionOptions(a, top, c);
+        var near: usize = 0;
+        while (near < @min(rows.len, 2) and rows[near].score >= likely_division) near += 1;
+        try options.insertSlice(a, @min(options.items.len, singles + 5), rows[near..]);
+        try options.insertSlice(a, singles, rows[0..near]);
         const lists = self.settings.cursor_candidates.lists(word.syllables, c);
         const shown_word: ?[]const u8 = if (lists) try top.slice(a, word.chars) else null;
         const shown_char: ?[]const u8 = if (top.charOffset(c)) |off| try top.slice(a, Range.of(off, off + 1)) else null;
         if (shown_word) |sw| {
             const listed = for (options.items) |o| {
-                if (o.span.eql(word.syllables) and unicode.equal(o.text, sw)) break true;
+                if (o.division == null and o.span.eql(word.syllables) and unicode.equal(o.text, sw)) break true;
             } else false;
             if (!listed) {
                 var at = options.items.len;
@@ -2613,11 +2647,11 @@ pub const Session = struct {
             }
         }
         var current: ?usize = null;
-        if (shown_word) |sw| for (options.items, 0..) |o, i| if (o.span.eql(word.syllables) and unicode.equal(o.text, sw)) {
+        if (shown_word) |sw| for (options.items, 0..) |o, i| if (o.division == null and o.span.eql(word.syllables) and unicode.equal(o.text, sw)) {
             current = i;
             break;
         };
-        if (current == null) if (shown_char) |sc| for (options.items, 0..) |o, i| if (o.span.eql(Range.of(c, c + 1)) and unicode.equal(o.text, sc)) {
+        if (current == null) if (shown_char) |sc| for (options.items, 0..) |o, i| if (o.division == null and o.span.eql(Range.of(c, c + 1)) and unicode.equal(o.text, sc)) {
             current = i;
             break;
         };
@@ -2631,6 +2665,269 @@ pub const Session = struct {
         // Typing goes where the caret shows.
         const l = try self.layout();
         self.composition.moveCaret(if (l) |lay| lay.keyIndex(self.cursorBoundary(c)) else null);
+    }
+
+    /// What the keys around the cursor spell when divided into other
+    /// syllables (說 ㄕㄨㄛ as 是我 ㄕ|ㄨㄛ, 是我 as 說), best first: no word
+    /// list of the shown syllables reaches those. Each division is read with
+    /// its neighbors and ranked against the others by that reading.
+    fn divisionOptions(self: *Session, a: Allocator, top: Candidate, c: usize) ![]const CursorOption {
+        const run = top.run(c) orelse return &.{};
+        const dec = self.decoder();
+        const tolerance = self.settings.tone_tolerance;
+        var out: std.ArrayList(CursorOption) = .empty;
+        for (1..max_divided + 1) |length| {
+            for (c + 1 -| length..c + 1) |start| {
+                const span = Range.of(start, start + length);
+                if (start < run.start or span.end > run.end or !self.settings.cursor_candidates.lists(span, c)) continue;
+                const shown = top.syllables[span.start..span.end];
+                const toned = for (shown[0 .. shown.len - 1]) |s| {
+                    if (s.tone != null) break true;
+                } else false;
+                if (toned) continue;
+                const before = top.syllables[@max(run.start, span.start -| division_context)..span.start];
+                const after = top.syllables[span.end..@min(run.end, span.end + division_context)];
+                const base = try self.readDivided(a, before, shown, after);
+                for (try dec.otherDivisions(a, shown, tolerance)) |syllables| {
+                    const read = (try self.readDivided(a, before, syllables, after)) orelse continue;
+                    try out.append(a, .{
+                        .text = read.text,
+                        .span = span,
+                        .score = read.score - if (base) |b| b.score else 0,
+                        .division = .{ .syllables = syllables, .words = read.words },
+                    });
+                }
+            }
+        }
+        std.mem.sort(CursorOption, out.items, {}, struct {
+            fn lt(_: void, x: CursorOption, y: CursorOption) bool {
+                return if (x.score == y.score) unicode.lessThan(x.text, y.text) else x.score > y.score;
+            }
+        }.lt);
+        // Each division's reading, then words that fill it: the reading may
+        // be 是為 where 視為 is wanted.
+        var rows: std.ArrayList(CursorOption) = .empty;
+        // A run toned throughout rarely divides wrong: only likely ones may
+        // move its characters down the list.
+        const all_toned = for (top.syllables[run.start..run.end]) |s| {
+            if (s.tone == null) break false;
+        } else true;
+        for (out.items[0..@min(out.items.len, max_divisions)]) |o| {
+            if (all_toned and o.score < likely_division) break;
+            try rows.append(a, o);
+            const syllables = o.division.?.syllables;
+            const all = Range.of(0, syllables.len);
+            var added: usize = 0;
+            for (try dec.segmentOptions(a, syllables, all, false, tolerance)) |w| {
+                if (added == division_words) break;
+                const listed = for (rows.items) |r| {
+                    if (unicode.equal(r.text, w.text)) break true;
+                } else false;
+                if (listed) continue;
+                added += 1;
+                const words = try a.dupe(Division.Word, &.{.{ .text = w.text, .syllables = all }});
+                try rows.append(a, .{ .text = w.text, .span = o.span, .score = o.score, .division = .{ .syllables = syllables, .words = words } });
+            }
+        }
+        return rows.items;
+    }
+
+    const Divided = struct { text: []const u8, score: f64, words: []const Division.Word };
+
+    /// The best reading of `middle`, as divided, between its neighbors.
+    fn readDivided(self: *Session, a: Allocator, before: []const Syllable, middle: []const Syllable, after: []const Syllable) !?Divided {
+        const syllables = try std.mem.concat(a, Syllable, &.{ before, middle, after });
+        const top = for (try self.decoder().decodeComposition(a, syllables, &.{}, .{
+            .fuzzy = false,
+            .recover = false,
+            .tone_tolerance = self.settings.tone_tolerance,
+            .rerank_electra = false,
+        })) |c| {
+            if (sameKeys(c.syllables, syllables)) break c;
+        } else return null;
+        if (top.unresolved != 0) return null;
+        const span = Range.of(before.len, before.len + middle.len);
+        var words: std.ArrayList(Division.Word) = .empty;
+        var text: std.ArrayList(u8) = .empty;
+        for (top.alignment) |word| {
+            if (!word.syllables.overlaps(span)) continue;
+            const whole = word.syllables.start >= span.start and word.syllables.end <= span.end;
+            if (!whole and word.chars.len() != word.syllables.len()) return null;
+            const lo = @max(word.syllables.start, span.start);
+            const hi = @min(word.syllables.end, span.end);
+            // A word reaching outside is pinned by its characters inside.
+            const step: u32 = if (whole) hi - lo else 1;
+            var i = lo;
+            while (i < hi) : (i += step) {
+                const chars = if (whole) word.chars else Range.of(word.chars.start + i - word.syllables.start, word.chars.start + i - word.syllables.start + 1);
+                const piece = (try top.slice(a, chars)) orelse return null;
+                try text.appendSlice(a, piece);
+                try words.append(a, .{ .text = piece, .syllables = Range.of(i - span.start, i + step - span.start) });
+            }
+        }
+        return .{ .text = text.items, .score = top.score, .words = words.items };
+    }
+
+    /// Characters of one run held in place, by UTF-16 offset in the run.
+    const Held = struct {
+        arena: std.heap.ArenaAllocator,
+        run: usize,
+        offsets: []const i64,
+        chars: []const []const u8,
+        /// The first character right of the pick, and how far those have
+        /// moved because the text next to the pick grew or shrank.
+        right: usize,
+        shift: i64 = 0,
+        /// Offset where the run ended, and the keys then.
+        end: i64,
+        keys: []const Key,
+
+        /// Held characters end here once the composition is `now`. Typing
+        /// on frees the last few, which the new keys may still change, and
+        /// an edit frees everything from it on (a character takes at least
+        /// one key).
+        fn until(self: Held, now: []const Key) i64 {
+            var same: usize = 0;
+            while (same < @min(now.len, self.keys.len) and now[same].eql(self.keys[same])) same += 1;
+            const end = self.end + self.shift;
+            if (same == now.len and same == self.keys.len) return end;
+            return end - settle_distance - @as(i64, @intCast(self.keys.len - same));
+        }
+    };
+
+    fn dropHeld(self: *Session) void {
+        if (self.held) |held| held.arena.deinit();
+        self.held = null;
+    }
+
+    /// Hold what `top` shows in the run of a pick, but for `hold_margin`
+    /// characters on each side, which follow the pick.
+    fn holdRest(self: *Session, option: CursorOption, top: Candidate) !void {
+        const run = top.runIndex(option.span.start) orelse return;
+        const start: i64 = top.charOffset(top.runs[run].start) orelse return;
+        const first: i64 = top.charOffset(option.span.start) orelse return;
+        const last = top.wordAt(option.span.end - 1) orelse return;
+        const end: i64 = if (last.chars.len() == last.syllables.len())
+            (top.charOffset(option.span.end - 1) orelse return) + 1
+        else
+            last.chars.end;
+        const grown = @as(i64, unicode.utf16Len(option.text)) - (end - first);
+        const run_end: i64 = (top.wordAt(top.runs[run].end - 1) orelse return).chars.end;
+        var memory: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        var offsets: std.ArrayList(i64) = .empty;
+        var chars: std.ArrayList([]const u8) = .empty;
+        var right: usize = 0;
+        var unit = start;
+        while (unit < run_end) : (unit += 1) {
+            if (unit >= first - hold_margin and unit < end + hold_margin) continue;
+            const char = (try top.slice(a, Range.of(@intCast(unit), @intCast(unit + 1)))) orelse continue;
+            if (unit < end) right += 1;
+            try chars.append(a, try a.dupe(u8, char));
+            try offsets.append(a, unit - start + if (unit >= end) grown else 0);
+        }
+        const keys = try a.dupe(Key, self.composition.keys());
+        self.dropHeld();
+        self.held = .{
+            .arena = memory,
+            .run = run,
+            .offsets = offsets.items,
+            .chars = chars.items,
+            .right = right,
+            .end = run_end - start + grown,
+            .keys = keys,
+        };
+    }
+
+    /// The characters next to a pick may divide into one more or one fewer
+    /// (八十五還 with 把 picked is 把書還): let what is held right of them move
+    /// along when the whole then reads better. The same characters are held
+    /// either way, so the scores compare.
+    fn fitHeld(self: *Session) !void {
+        if (self.held == null or self.held.?.right == self.held.?.offsets.len) return;
+        const user_lex = self.engine.activeUserLexicon(self.settings);
+        var best: i64 = 0;
+        var best_score = -std.math.inf(f64);
+        for ([_]i64{ 0, -1, 1 }) |shift| {
+            self.held.?.shift = shift;
+            const live = try self.livePreview(self.arena(), user_lex);
+            if (live.candidates.len == 0 or live.candidates[0].score <= best_score) continue;
+            best = shift;
+            best_score = live.candidates[0].score;
+        }
+        self.held.?.shift = best;
+    }
+
+    fn clearSplits(self: *Session) void {
+        for (self.splits.items) |s| self.freeSplit(s);
+        self.splits.clearRetainingCapacity();
+    }
+
+    fn freeSplit(self: *Session, split: Split) void {
+        self.gpa.free(split.keys);
+        self.gpa.free(split.lens);
+    }
+
+    /// Hold `syllables` for the keys of `span`. What an earlier pick divided
+    /// outside the span stays.
+    fn holdDivision(self: *Session, top: Candidate, span: Range, syllables: []const Syllable) !void {
+        const a = self.arena();
+        const run = top.runIndex(span.start) orelse return;
+        var start: usize = 0;
+        for (top.syllables[top.runs[run].start..span.start]) |s| start += s.keys.len;
+        var end = start;
+        for (syllables) |s| end += s.keys.len;
+        var next: std.ArrayList(Split) = .empty;
+        for (self.splits.items) |old| {
+            if (old.run != run or old.start >= end or old.start + old.keys.len <= start) {
+                try next.append(a, old);
+                continue;
+            }
+            // Spans end on shown boundaries, which are the old pick's too.
+            for ([_]bool{ true, false }) |left| {
+                var lens: std.ArrayList(u8) = .empty;
+                var from: ?usize = null;
+                var at = old.start;
+                for (old.lens) |len| {
+                    if (if (left) at + len <= start else at >= end) {
+                        from = from orelse at;
+                        try lens.append(a, len);
+                    }
+                    at += len;
+                }
+                const first = from orelse continue;
+                var size: usize = 0;
+                for (lens.items) |len| size += len;
+                try next.append(a, .{ .run = run, .start = first, .keys = old.keys[first - old.start ..][0..size], .lens = lens.items });
+            }
+        }
+        var keys: std.ArrayList(u8) = .empty;
+        const lens = try a.alloc(u8, syllables.len);
+        for (syllables, lens) |s, *len| {
+            try keys.appendSlice(a, s.keys);
+            len.* = @intCast(s.keys.len);
+        }
+        try next.append(a, .{ .run = run, .start = start, .keys = keys.items, .lens = lens });
+        std.mem.sort(Split, next.items, {}, struct {
+            fn lt(_: void, x: Split, y: Split) bool {
+                return if (x.run == y.run) x.start < y.start else x.run < y.run;
+            }
+        }.lt);
+        var owned: std.ArrayList(Split) = .empty;
+        errdefer {
+            for (owned.items) |s| self.freeSplit(s);
+            owned.deinit(self.gpa);
+        }
+        try owned.ensureTotalCapacity(self.gpa, next.items.len);
+        for (next.items) |s| {
+            const own_keys = try self.gpa.dupe(u8, s.keys);
+            errdefer self.gpa.free(own_keys);
+            owned.appendAssumeCapacity(.{ .run = s.run, .start = s.start, .keys = own_keys, .lens = try self.gpa.dupe(u8, s.lens) });
+        }
+        self.clearSplits();
+        self.splits.deinit(self.gpa);
+        self.splits = owned;
     }
 
     fn dropCursor(self: *Session) void {
@@ -2778,6 +3075,7 @@ pub const Session = struct {
         // in 請把健保寄給我). A pick is not an edit; the refresh parks the
         // caret again at the new cursor, as Return's `confirmSegment` does.
         self.composition.moveCaret(null);
+        try self.fitHeld();
         try self.refresh(true);
     }
 
@@ -2786,11 +3084,12 @@ pub const Session = struct {
     /// is; the next Return commits. Walking past a word without changing it
     /// does not pin it.
     fn confirmSegment(self: *Session, index: usize) !void {
-        _ = try self.pinSegment(index, true);
+        const picked = try self.pinSegment(index, true);
         self.cursor = null;
         self.selecting = false;
         self.clearSegment();
         self.composition.moveCaret(null);
+        if (picked != null) try self.fitHeld();
         try self.refresh(false);
     }
 
@@ -2798,12 +3097,27 @@ pub const Session = struct {
         if (index >= self.segment_options.len) return null;
         const top = self.focusFrame() orelse return null;
         const option = self.segment_options[index];
+        if (option.division) |division| {
+            try self.noteUnpicked();
+            try self.holdDivision(top, option.span, division.syllables);
+            try self.holdRest(option, top);
+            // Which keys made a syllable is no word choice to learn from.
+            try self.learn_pins.pinDivision(option, top, false);
+            try self.session_pins.pinDivision(option, top, true);
+            self.settled_pins.clear();
+            self.setPinnedPick(null);
+            self.explicit_pick = true;
+            var picked = option;
+            picked.span.end = option.span.start + @as(u32, @intCast(division.syllables.len));
+            return picked;
+        }
         const shown = try self.spanTextOf(option.span, top);
         const changed = shown == null or !unicode.equal(shown.?, option.text);
         if (only_if_changed and !changed) return null;
         try self.noteUnpicked();
         if (changed) try self.learn_pins.pin(option, top);
         try self.session_pins.pin(option, top);
+        try self.holdRest(option, top);
         self.settled_pins.clear();
         self.setPinnedPick(null);
         self.explicit_pick = true;
@@ -2934,6 +3248,20 @@ fn pendingIn(keys: []const Key) bool {
     return false;
 }
 
+/// Characters on each side of a pick that may still follow it; text farther
+/// away stays as shown.
+const hold_margin = 2;
+
+/// Divisions offered at the cursor: at most this many, of at most
+/// `max_divided` shown syllables, read with `division_context` neighbors on
+/// each side, each with up to `division_words` more words. One is likely
+/// when its reading scores at most this far below the shown one.
+const max_divisions = 4;
+const division_words = 2;
+const likely_division: f64 = -6;
+const max_divided = 3;
+const division_context = 3;
+
 /// Every word covering syllable `cursor`: longest spans first, then
 /// earlier starts, each span best-first (multi-syllable spans keep 4, and up
 /// to 4 more in the typed tones).
@@ -3049,6 +3377,95 @@ test "words in the typed tones stay listed behind frequent words one tone away" 
     } else return error.TestExpectedListed;
     try session.pick(at);
     try std.testing.expectEqualStrings("閑適", (try session.view()).preedit);
+}
+
+test "a pick divides the keys into other syllables and holds them" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const dec = try Lexicon.create(a, &.{"ㄊㄚ\t他\t-3\nㄕㄨㄛ\t說\t-3\nㄕˋ\t是\t-4\nㄨㄛˇ\t我\t-4\nㄉㄜ˙\t的\t-2\nㄉㄜ˙\t得\t-3\nㄍㄠ\t高\t-4\nㄍㄠ\t糕\t-5\n"}, "");
+    const engine = try Engine.create(a, threaded.io(), dec);
+    defer engine.release();
+    const T = struct {
+        fn type_(s: *Session, keys: []const u8) !void {
+            for (keys) |key| {
+                const label = [_]u8{key};
+                _ = try s.handle(.{ .kind = .character, .label = &label, .text = &label, .timestamp = 1000 });
+            }
+        }
+        fn left(s: *Session, n: usize) !void {
+            for (0..n) |_| _ = try s.handle(.{ .kind = .left, .timestamp = 1001 });
+        }
+        fn pick(s: *Session, text: []const u8) !void {
+            for ((try s.view()).candidates, 0..) |t, i| {
+                if (std.mem.eql(u8, t, text)) return s.pick(i);
+            }
+            return error.TestExpectedListed;
+        }
+        fn shows(s: *Session, text: []const u8) !void {
+            try std.testing.expectEqualStrings(text, (try s.view()).preedit);
+        }
+    };
+    const session = try Session.create(engine);
+    defer session.destroy();
+    // 他說的高 for 他是我得糕: the later picks move with the longer text.
+    try T.type_(session, "w8gji2kel");
+    try T.shows(session, "他說的高");
+    try T.left(session, 1);
+    try T.pick(session, "糕");
+    try T.left(session, 2);
+    try T.pick(session, "得");
+    _ = try session.handle(.{ .kind = .escape, .timestamp = 1001 });
+    try T.left(session, 3);
+    try T.pick(session, "是我");
+    try T.shows(session, "他是我得糕");
+    // Typing on, and the tone that ends the run, keep it.
+    _ = try session.handle(.{ .kind = .escape, .timestamp = 1001 });
+    try T.type_(session, "2k7");
+    try T.shows(session, "他是我得糕的");
+    // And back: two shown syllables joined into one.
+    try T.left(session, 5);
+    try T.pick(session, "說");
+    try T.shows(session, "他說得糕的");
+    _ = try session.commit();
+    try std.testing.expectEqual(@as(usize, 0), session.splits.items.len);
+}
+
+test "a pick holds the text away from it, and typing on frees the end" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const dec = try Lexicon.create(a, &.{"ㄊㄚ\t他\t-3\nㄊㄚ\t她\t-4\nㄉㄜ˙\t的\t-2\nㄍㄠ\t高\t-4\nㄍㄠ\t糕\t-5\n"}, "");
+    const engine = try Engine.create(a, threaded.io(), dec);
+    defer engine.release();
+    const session = try Session.create(engine);
+    defer session.destroy();
+    const T = struct {
+        fn type_(s: *Session, keys: []const u8) !void {
+            for (keys) |key| {
+                const label = [_]u8{key};
+                _ = try s.handle(.{ .kind = .character, .label = &label, .text = &label, .timestamp = 1000 });
+            }
+        }
+    };
+    try T.type_(session, "w8w8w82kelelelelel"); // 他他他的高高高高高
+    for (0..6) |_| _ = try session.handle(.{ .kind = .left, .timestamp = 1001 });
+    for ((try session.view()).candidates, 0..) |text, i| if (std.mem.eql(u8, text, "的")) {
+        try session.pick(i);
+        break;
+    };
+    const held = session.held.?;
+    // Two characters on each side of 的 (offset 3) stay free.
+    try std.testing.expectEqualSlices(i64, &.{ 0, 6, 7, 8 }, held.offsets);
+    try std.testing.expectEqual(@as(i64, 9), held.until(session.composition.keys()));
+    _ = try session.handle(.{ .kind = .escape, .timestamp = 1001 });
+    try T.type_(session, "2");
+    try std.testing.expectEqual(@as(i64, 6), session.held.?.until(session.composition.keys()));
+    // Backspace to where the pick was made holds all again; past it, less.
+    _ = try session.handle(.{ .kind = .backspace, .timestamp = 1002 });
+    try std.testing.expectEqual(@as(i64, 9), session.held.?.until(session.composition.keys()));
+    _ = try session.handle(.{ .kind = .backspace, .timestamp = 1002 });
+    try std.testing.expectEqual(@as(i64, 5), session.held.?.until(session.composition.keys()));
+    _ = try session.commit();
+    try std.testing.expect(session.held == null);
 }
 
 test "first page key opens a multi-page list without advancing it" {

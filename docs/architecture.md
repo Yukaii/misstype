@@ -154,7 +154,17 @@ highlight. Return on a focused word pins the highlighted option if it
 differs from the shown text, then ends the walk: caret back at the end,
 however far back the cursor was (with return-confirms on, the next Return
 commits; decision 2026-11-12 — Return used to pin-and-advance like a pick,
-one press per word after the correction). Any
+one press per word after the correction). The list also offers what the
+same keys spell when divided into other syllables (ㄕㄨㄛ 說 as ㄕ|ㄨㄛ 是我;
+`Session.divisionOptions`): likely ones above the single characters, others
+below the first five, none but likely ones in a fully toned run. Such a pick
+pins its words and keeps the division as a `Split` (run, symbol-key offset,
+keys, syllable lengths; `DecodeOptions.splits`), which rules out every
+syllable crossing it in later decodes until its keys change or the
+composition ends. It is never learned. A pick also holds the text shown in
+its run, but for two characters on each side (`Session.held`, settled-style
+character pins): typing on frees the last three characters, an edit frees what
+follows it. Any
 composition edit returns the cursor to end; pins survive tail typing.
 Insertion caret (decision 2026-10-07, issues #32/#33): the cursor also sets
 `Composition.caret`, a raw-key index, and typing goes there

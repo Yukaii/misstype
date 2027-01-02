@@ -160,6 +160,38 @@ pub const CursorOption = struct {
     text: []const u8,
     span: Range,
     score: f64,
+    /// Set when the option divides the keys of `span` into other syllables.
+    division: ?Division = null,
+};
+
+/// The keys of a cursor option's span read as other syllables (ㄕㄨㄛ 說 as
+/// ㄕ|ㄨㄛ 是我), with the words its text is made of.
+pub const Division = struct {
+    syllables: []const Syllable,
+    words: []const Word,
+
+    /// `syllables` counts from the division's first syllable.
+    pub const Word = struct { text: []const u8, syllables: Range };
+};
+
+/// A division the typist picked, held while its keys stay: in Zhuyin run
+/// `run`, from symbol key `start` (tones not counted), `keys` read as
+/// syllables of `lens` keys each.
+pub const Split = struct {
+    run: usize,
+    start: usize,
+    keys: []const u8,
+    lens: []const u8,
+
+    /// Whether `syllables`, a reading of the whole run, divide there as picked.
+    pub fn heldBy(self: Split, syllables: []const Syllable) bool {
+        var at: usize = 0;
+        var i: usize = 0;
+        while (i < syllables.len and at < self.start) : (i += 1) at += syllables[i].keys.len;
+        if (at != self.start or i + self.lens.len > syllables.len) return false;
+        for (self.lens, syllables[i..][0..self.lens.len]) |len, s| if (s.keys.len != len) return false;
+        return true;
+    }
 };
 
 /// Best score first, text ascending on ties.

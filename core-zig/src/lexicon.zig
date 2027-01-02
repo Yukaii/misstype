@@ -26,6 +26,7 @@ const Syllable = keyboard.Syllable;
 const Candidate = candidate_mod.Candidate;
 const Span = candidate_mod.Span;
 const Range = candidate_mod.Range;
+const Split = candidate_mod.Split;
 const UserLexicon = user_lexicon.UserLexicon;
 const Segment = composition_mod.Segment;
 const Allocator = std.mem.Allocator;
@@ -1461,6 +1462,42 @@ pub const Lexicon = struct {
     /// Split pending symbol keys into syllable hypotheses, cheapest first
     /// (at most 12).
     pub fn segmentations(self: *const Lexicon, arena: Allocator, keys: []const u8, fuzzy: bool, tone_tolerance: bool) ![]const []const Syllable {
+        return self.segmentationsHolding(arena, keys, fuzzy, tone_tolerance, .{});
+    }
+
+    /// Divisions the typist picked inside one body (keys up to a tone, or the
+    /// pending keys): rules out every syllable that divides them otherwise.
+    const Held = struct {
+        /// By position in the body: where the picked syllable holding that
+        /// key starts and ends; empty ranges where the keys divide freely.
+        syllables: []const Range = &.{},
+
+        /// `keys` start at the run's symbol key `at`. A pick whose keys
+        /// changed or that the body's end cuts no longer holds.
+        fn init(arena: Allocator, splits: []const Split, at: usize, keys: []const u8) !Held {
+            if (splits.len == 0) return .{};
+            const out = try arena.alloc(Range, keys.len);
+            @memset(out, Range.of(0, 0));
+            for (splits) |split| {
+                if (split.start < at or split.start + split.keys.len > at + keys.len) continue;
+                var start = split.start - at;
+                if (!std.mem.eql(u8, keys[start..][0..split.keys.len], split.keys)) continue;
+                for (split.lens) |len| {
+                    @memset(out[start..][0..len], Range.of(start, start + len));
+                    start += len;
+                }
+            }
+            return .{ .syllables = out };
+        }
+
+        fn allows(self: Held, start: usize, end: usize) bool {
+            if (self.syllables.len == 0) return true;
+            for (self.syllables[start..end]) |s| if (!s.isEmpty() and !s.eql(Range.of(start, end))) return false;
+            return true;
+        }
+    };
+
+    fn segmentationsHolding(self: *const Lexicon, arena: Allocator, keys: []const u8, fuzzy: bool, tone_tolerance: bool, held: Held) ![]const []const Syllable {
         if (keys.len == 0) {
             const out = try arena.alloc([]const Syllable, 1);
             out[0] = &.{};
@@ -1474,6 +1511,7 @@ pub const Lexicon = struct {
             lattice[start].shrinkRetainingCapacity(@min(lattice[start].items.len, 24));
             if (lattice[start].items.len == 0) continue;
             for (1..@min(max_syllable_keys, keys.len - start) + 1) |len| {
+                if (!held.allows(start, start + len)) continue;
                 const slice = keys[start .. start + len];
                 const all_symbols = for (slice) |k| {
                     if (!keyboard.isSymbol(k)) break false;
@@ -1698,17 +1736,19 @@ pub const Lexicon = struct {
 
     /// Split an invalid tone-terminated run, or a valid one with an exact
     /// dictionary-backed apical-initial split.
-    fn repairComplete(self: *const Lexicon, arena: Allocator, syllable: Syllable, fuzzy: bool, tone_tolerance: bool) ![]const []const Syllable {
+    fn repairComplete(self: *const Lexicon, arena: Allocator, syllable: Syllable, fuzzy: bool, tone_tolerance: bool, held: Held) ![]const []const Syllable {
         var out: std.ArrayList([]const Syllable) = .empty;
         // Swift passes no toneTolerance here: the default (true) applies.
-        if ((try self.alternatives(arena, syllable, false, true)).len > 0) {
+        const whole = held.allows(0, syllable.keys.len);
+        if (whole and (try self.alternatives(arena, syllable, false, true)).len > 0) {
             try out.append(arena, try one(arena, syllable));
             // An apical initial can be a complete syllable before a vowel
             // in a valid tone-closed run (十 + 五 / 屬). Explore this only
             // when an exact dictionary word supports the two syllables;
             // arbitrary char splits crowd the beam and cost every later key.
             if (!self.split_valid_tone_runs or syllable.keys.len < 2 or
-                std.mem.indexOfScalar(u8, "5tgbyhn", syllable.keys[0]) == null)
+                std.mem.indexOfScalar(u8, "5tgbyhn", syllable.keys[0]) == null or
+                !held.allows(0, 1) or !held.allows(1, syllable.keys.len))
                 return out.items;
             const head = Syllable{ .keys = syllable.keys[0..1], .tone = null };
             const tail = Syllable{ .keys = syllable.keys[1..], .tone = syllable.tone };
@@ -1731,9 +1771,10 @@ pub const Lexicon = struct {
         if (keys.len <= 1) return out.items;
         var by_tail: std.ArrayList([]const []const Syllable) = .empty;
         for (1..@min(max_syllable_keys, keys.len - 1) + 1) |tail_len| {
+            if (!held.allows(keys.len - tail_len, keys.len)) continue;
             const tail = Syllable{ .keys = keys[keys.len - tail_len ..], .tone = syllable.tone };
             if ((try self.alternativesWith(arena, tail, false, tone_tolerance, false)).len == 0) continue;
-            const leads = try self.segmentations(arena, keys[0 .. keys.len - tail_len], false, tone_tolerance);
+            const leads = try self.segmentationsHolding(arena, keys[0 .. keys.len - tail_len], false, tone_tolerance, held);
             const options = try arena.alloc([]const Syllable, @min(leads.len, 6));
             for (leads[0..options.len], options) |lead, *o| o.* = try concat(arena, lead, &.{tail});
             try by_tail.append(arena, options);
@@ -1742,7 +1783,7 @@ pub const Lexicon = struct {
         // medial + final). Keep atomic 2-3 key invalid syllables alongside
         // multi-syllable splits so single-syllable typos (u-6 -> 延, k, -> 約)
         // can repair instead of being forced into accidental 2-syllable splits.
-        const keep_atomic = keys.len <= 3;
+        const keep_atomic = keys.len <= 3 and whole;
         const cap: usize = if (keep_atomic) 11 else 12;
         ranks: for (0..6) |rank| {
             for (by_tail.items) |options| {
@@ -1753,10 +1794,11 @@ pub const Lexicon = struct {
         }
         var readable_lead = out.items.len > 0;
         if (out.items.len == 0) {
-            if (keys.len <= max_syllable_keys) try out.append(arena, try one(arena, syllable));
+            if (keys.len <= max_syllable_keys and whole) try out.append(arena, try one(arena, syllable));
             const max_tail: usize = @min(3, keys.len - 1);
             for (1..max_tail + 1) |tail_len| {
-                const leads = try self.segmentations(arena, keys[0 .. keys.len - tail_len], false, tone_tolerance);
+                if (!held.allows(keys.len - tail_len, keys.len)) continue;
+                const leads = try self.segmentationsHolding(arena, keys[0 .. keys.len - tail_len], false, tone_tolerance, held);
                 if (leads.len == 0) continue;
                 readable_lead = true;
                 try out.append(arena, try concat(arena, leads[0], &.{.{ .keys = keys[keys.len - tail_len ..], .tone = syllable.tone }}));
@@ -1768,7 +1810,7 @@ pub const Lexicon = struct {
         // Zhuyin: split it as the pending run was. `livePendingCut` keeps
         // 注音文 raw.
         if (fuzzy and !readable_lead and keys.len > 3 and try self.livePendingCut(arena, keys, true, tone_tolerance) == keys.len) {
-            for (try self.segmentations(arena, keys, true, tone_tolerance)) |split| {
+            for (try self.segmentationsHolding(arena, keys, true, tone_tolerance, held)) |split| {
                 const ended = try arena.dupe(Syllable, split);
                 ended[ended.len - 1].tone = syllable.tone;
                 try out.append(arena, ended);
@@ -1781,6 +1823,49 @@ pub const Lexicon = struct {
             if (!has) try out.append(arena, try one(arena, syllable));
         }
         return out.items;
+    }
+
+    /// Ways to read the keys of neighboring syllables `shown` as other
+    /// syllables, all clean readings, sharing none of the boundaries between
+    /// them (a division that shares one is found from fewer syllables). Only
+    /// the last of `shown` may carry a tone.
+    pub fn otherDivisions(self: *const Lexicon, arena: Allocator, shown: []const Syllable, tone_tolerance: bool) ![]const []const Syllable {
+        var keys: std.ArrayList(u8) = .empty;
+        var boundaries: std.ArrayList(usize) = .empty;
+        for (shown) |s| {
+            try keys.appendSlice(arena, s.keys);
+            try boundaries.append(arena, keys.items.len);
+        }
+        const Walker = struct {
+            lexicon: *const Lexicon,
+            arena: Allocator,
+            keys: []const u8,
+            boundaries: []const usize,
+            tone: ?u8,
+            tone_tolerance: bool,
+            path: std.ArrayList(Syllable) = .empty,
+            out: std.ArrayList([]const Syllable) = .empty,
+
+            fn walk(w: *@This(), at: usize) !void {
+                if (at == w.keys.len) {
+                    if (w.boundaries.len == 1 and w.path.items.len == 1) return; // as shown
+                    return w.out.append(w.arena, try w.arena.dupe(Syllable, w.path.items));
+                }
+                for (1..@min(max_syllable_keys, w.keys.len - at) + 1) |len| {
+                    const end = at + len;
+                    const last = end == w.keys.len;
+                    if (!last and std.mem.indexOfScalar(usize, w.boundaries, end) != null) continue;
+                    const s = Syllable{ .keys = w.keys[at..end], .tone = if (last) w.tone else null };
+                    if ((try w.lexicon.alternativesWith(w.arena, s, false, w.tone_tolerance, false)).len == 0) continue;
+                    try w.path.append(w.arena, s);
+                    try w.walk(end);
+                    _ = w.path.pop();
+                }
+            }
+        };
+        var walker: Walker = .{ .lexicon = self, .arena = arena, .keys = keys.items, .boundaries = boundaries.items, .tone = shown[shown.len - 1].tone, .tone_tolerance = tone_tolerance };
+        try walker.walk(0);
+        return walker.out.items;
     }
 
     fn one(arena: Allocator, syllable: Syllable) ![]const Syllable {
@@ -2196,6 +2281,9 @@ pub const Lexicon = struct {
         allow_partial_toneless_search: bool = false,
         /// Part 94A: add external syllable-encoder `syl_enc_w * log_p` inside this Return search.
         use_syl_enc: bool = false,
+        /// Divisions the typist picked, in order and not overlapping;
+        /// `decodeSegments` hands each run its own.
+        splits: []const Split = &.{},
     };
 
     /// Decode tone-terminated syllables plus an unsegmented pending key run.
@@ -2206,8 +2294,11 @@ pub const Lexicon = struct {
         try expanded.append(arena, &.{});
         try expanded_cost.append(arena, 0);
         const Next = struct { syllables: []const Syllable, cost: f64, order: usize };
+        var symbols: usize = 0;
         for (complete) |syllable| {
-            const options = try self.repairComplete(arena, syllable, opts.fuzzy, tone_tolerance);
+            const held = try Held.init(arena, opts.splits, symbols, syllable.keys);
+            const options = try self.repairComplete(arena, syllable, opts.fuzzy, tone_tolerance, held);
+            symbols += syllable.keys.len;
             const chosen = if (options.len == 0) try arena.dupe([]const Syllable, &.{try one(arena, syllable)}) else options;
             const costs = try arena.alloc(f64, chosen.len);
             for (chosen, costs) |option, *c| c.* = try self.splitCost(arena, option, tone_tolerance);
@@ -2230,10 +2321,11 @@ pub const Lexicon = struct {
             }
         }
         var segment_options: []const []const Syllable = &.{&.{}};
+        const held = try Held.init(arena, opts.splits, symbols, pending);
         if (pending.len > 0) {
-            segment_options = try self.segmentations(arena, pending, false, tone_tolerance);
+            segment_options = try self.segmentationsHolding(arena, pending, false, tone_tolerance, held);
             if (segment_options.len == 0 and opts.fuzzy) {
-                segment_options = try self.segmentations(arena, pending, true, tone_tolerance);
+                segment_options = try self.segmentationsHolding(arena, pending, true, tone_tolerance, held);
             }
             if (segment_options.len == 0) {
                 return self.decode(arena, try concat(arena, complete, &.{.{ .keys = pending, .tone = null }}), opts);
@@ -2318,7 +2410,7 @@ pub const Lexicon = struct {
             var clean_forms: std.StringHashMapUnmanaged(void) = .empty;
             for (segment_options) |s| try clean_forms.put(arena, try form(arena, s), {});
             var extra: usize = 0;
-            for (try self.segmentations(arena, pending, true, tone_tolerance)) |segmentation| {
+            for (try self.segmentationsHolding(arena, pending, true, tone_tolerance, held)) |segmentation| {
                 if (extra >= 6 or merger.budget <= 0) break;
                 if (clean_forms.contains(try form(arena, segmentation))) continue;
                 extra += 1;
@@ -2343,6 +2435,7 @@ pub const Lexicon = struct {
         // candidate exists; the recovery lane is repair search too.
         if (opts.fuzzy and opts.recover and !(self.repair_requires_no_clean and has_clean))
             try run_lex.recover(arena, &merger, tone_tolerance, &alt_cache);
+        if (opts.splits.len > 0) merger.dropOtherDivisions(opts.splits, symbols + pending.len);
         const out = merger.finish();
         run_lex.rerankTrigrams(out, opts.before, opts.after);
         if (opts.rerank_neural) run_lex.rerankNeural(out, opts.before, opts.after);
@@ -2475,6 +2568,19 @@ pub const Lexicon = struct {
                 }
             }.lt);
             return items;
+        }
+
+        /// Recovery joins neighbors on its own; what the typist divided stays.
+        fn dropOtherDivisions(m: *Merger, splits: []const Split, symbols: usize) void {
+            var kept: usize = 0;
+            next: for (m.merged.items) |c| {
+                if (c.recovered) for (splits) |split| {
+                    if (split.start + split.keys.len <= symbols and !split.heldBy(c.syllables)) continue :next;
+                };
+                m.merged.items[kept] = c;
+                kept += 1;
+            }
+            m.merged.shrinkRetainingCapacity(kept);
         }
 
         pub fn sameSplit(a: []const Syllable, b: []const Syllable) bool {
@@ -2919,13 +3025,18 @@ pub const Lexicon = struct {
             run_opts.lane_beam_cache = if (trailing) opts.lane_beam_cache else null;
             run_opts.variant_beam_caches = if (trailing) opts.variant_beam_caches else null;
             run_opts.beam_run_index = index;
+            if (opts.splits.len > 0) {
+                var own: std.ArrayList(Split) = .empty;
+                for (opts.splits) |split| if (split.run == index) try own.append(arena, split);
+                run_opts.splits = own.items;
+            }
             var pins: ?UserLexicon = null;
             if (opts.locked) |locked| pins = try locked.pinsForRun(index);
             defer if (pins) |*p| p.deinit();
             run_opts.locked = if (pins) |*p| p else null;
             const run_pending = if (trailing) pending else &.{};
             const syl_enc_here = opts.use_syl_enc and self.syl_enc_w > 0 and (self.syl_enc_cur != null or self.syl_enc != null);
-            const can_cache = opts.run_cache != null and !run_opts.recover and run_opts.locked == null and run_opts.before != .word and !syl_enc_here;
+            const can_cache = opts.run_cache != null and !run_opts.recover and run_opts.locked == null and run_opts.splits.len == 0 and run_opts.before != .word and !syl_enc_here;
             var tops: []const Candidate = &.{};
             var cache_hit = false;
             if (can_cache) {
@@ -4976,7 +5087,7 @@ test "unknown tone-terminated run keeps fallback tails without overflow" {
     defer lexicon.destroy();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const options = try lexicon.repairComplete(arena.allocator(), .{ .keys = "suqqq", .tone = '3' }, true, true);
+    const options = try lexicon.repairComplete(arena.allocator(), .{ .keys = "suqqq", .tone = '3' }, true, true, .{});
     try testing.expect(options.len > 0);
     try testing.expectEqualStrings("qqq", options[options.len - 1][options[options.len - 1].len - 1].keys);
 }

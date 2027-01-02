@@ -4440,3 +4440,95 @@ cursor list grows, and sessions that pick by position then learn other words).
 Still open: a pick cannot change where syllables are divided (叔伯 shown as
 是吳博, 說 for 是我), and picking a word next to a syllable with no tone can
 re-divide that neighbour (14 of 9,561 random picks).
+
+## 2027-01-02: picking another division of the same keys
+
+Report: 他是我的 typed without tones shows 他說的, and no pick gets 是我 back.
+
+Cause. The cursor list holds words over the shown syllables, so once ㄕㄨㄛ is
+read as one syllable 是我 (ㄕ|ㄨㄛ) is not in it. In `typing_eval` every clean
+toneless sentence that picks could not fix was of this kind.
+
+Hypothesis: listing other divisions of one to three shown syllables, and
+holding the picked one, makes them reachable without changing any first
+choice. Each division is read with three neighbors on each side and ranked
+by that reading; up to four are listed, each with two more dictionary words
+(the reading may be 是為 where 視為 is wanted).
+
+Measured offline (ReleaseFast, word model on, no LLM) with the simulated
+typist of `misstype-dev --session-batch`, chunked auto-commit off, on 1,496
+public web sentences per style (a development set read before; not a fresh
+test):
+
+| sentences no pick fixes | before | after |
+|---|---:|---:|
+| no tones | 121 | 66 |
+| of these, shown with the wrong number of characters | 77 | 23 |
+| some tones | 41 | 25 |
+| all tones | 20 | 19 |
+
+No sentence became unfixable and no text before a pick changed. Where both
+versions reach the sentence, correction keys rise 0.9 % (no tones), 1.2 %
+(some) and 0.3 % (all), because the new rows push some characters down.
+`typing_eval.py`: 0 cases need more picks; clean-toneless unreachable
+1.0 -> 0.0 %. Left / Right on a word: p50 0.14 -> 1.1 ms, p95 0.3 -> 3.2 ms,
+worst 13 ms; typing keys do no extra work.
+
+5,265 random picks of the new rows: all show the picked text, none is lost at
+Return, 4 (one sentence) are lost when later typing re-divides text before
+them, since pins count characters from the start of the run.
+
+Tried and dropped: holding the division of every ordinary pick (no more
+sentences fixed, one lost); splitting the keys at the pick and dividing each
+part on its own, which dropped good divisions elsewhere from the 12 kept.
+
+Goldens: the four replay transcripts regenerated (in 400/1, one list gains
+one row); `decode.tsv` and `parity.tsv.gz` identical. Of what is still
+unreachable with no tones, 19 had a right preview that the n-gram commit
+revision changed at Return; `misstype-dev` ran without the sentence judge and
+the syllable encoder here, so that count does not describe the app (next
+entry).
+
+## 2027-01-02: what Return breaks, and picks that changed distant text
+
+**Return, shipped models (judge and encoder on), same 1,496 sentences per
+style.** Return fixes / breaks a sentence whose preview was wrong / right:
+179 / 27 with no tones, 203 / 38 with some, 126 / 20 with all. A confidence
+guard was not retried: it already failed twice on unseen data (it blocks more
+fixes than breaks). New hypothesis: keep the shown character when Return only
+swaps two spellings of one word (台臺, 作做, 份分). Set before the run: no style
+may lose, and breaks must fall 20 %. On a second development set all-tones
+lost 5 sentences and breaks fell about 10 %. Falsified; nothing changed.
+
+**Picks.** A pick dropped the settled pins of its run, so the whole run was
+decoded again and text far from the pick could change: picking 反 in
+…一樣的飯自然 turned 強制 at the start into 槍枝. With no tones 54 of 1,503
+picks broke characters left of the pick that were already right; to the right
+about as many got worse as better. Fix: a pick holds the displayed text of its
+run except two characters on each side (`Session.holdRest`). Typing on frees
+the last three, an edit frees everything after it, and the held text right of
+the pick may move by one character when the text beside the pick divides into
+one more or fewer (`fitHeld`).
+
+Two simulated typists, one fixing the first error and one the last
+(development set, used to choose the margin; not a fresh test):
+
+| typist, sentences | picks that broke text over 4 characters away | picks (both reach) | not reached |
+|---|---:|---:|---:|
+| first error, no tones | 226 -> 0 | 2,028 -> 1,970 | 100 -> 97 |
+| last error, no tones | 238 -> 0 | 2,375 -> 2,254 | 95 -> 92 |
+| first error, some tones | 78 -> 0 | 1,408 -> 1,352 | 30 -> 27 |
+| last error, some tones | 88 -> 0 | 1,512 -> 1,443 | 30 -> 29 |
+| first error, all tones | 47 -> 0 | 1,113 -> 1,076 | 4 -> 3 |
+| last error, all tones | 54 -> 0 | 1,170 -> 1,123 | 4 -> 2 |
+
+Fixing one error mid-sentence and then typing the rest, with or without a
+Backspace: exact previews rise in all six groups (full 132 -> 142 of 290,
+partial 149 -> 158 of 349, toneless 157 -> 161 of 460; with a Backspace
+104 -> 106, 108 -> 109, 167 -> 171). With both changes of this day, the
+`misstype-dev` typist cannot fix 63 toneless sentences (121 before), 20
+partial (41) and 15 toned (20). `typing_eval.py`: 73 cases need fewer picks, 3
+more, all with a stray or wrong key that the full re-decode used to absorb.
+A pick now takes p50 41 / p95 55 / max 65 ms without tones (10 / 18 / 24
+before, `fitHeld` decodes three times) and 7 / 15 / 28 ms with all tones
+(3 / 5 / 12); typing keys after a pick 3.1 -> 3.7 ms p50 without tones.
