@@ -2935,7 +2935,8 @@ fn pendingIn(keys: []const Key) bool {
 }
 
 /// Every word covering syllable `cursor`: longest spans first, then
-/// earlier starts, each span best-first (multi-syllable spans keep 4).
+/// earlier starts, each span best-first (multi-syllable spans keep 4, and up
+/// to 4 more in the typed tones).
 pub fn cursorOptions(dec: *const Lexicon, a: Allocator, syllables: []const Syllable, cursor: usize, within: ?Range, fuzzy: bool, tone_tolerance: bool) ![]CursorOption {
     var bounds = within orelse Range.of(0, syllables.len);
     bounds.start = @min(bounds.start, @as(u32, @intCast(syllables.len)));
@@ -2951,8 +2952,17 @@ pub fn cursorOptions(dec: *const Lexicon, a: Allocator, syllables: []const Sylla
             while (start <= last) : (start += 1) {
                 const span = Range.of(@intCast(start), @as(usize, @intCast(start)) + length);
                 const words = try dec.segmentOptions(a, syllables, span, fuzzy, tone_tolerance);
-                const keep = if (length == 1) words.len else @min(words.len, 4);
-                for (words[0..keep]) |w| try out.append(a, .{ .text = w.text, .span = span, .score = w.score });
+                // Four words per span, plus up to four more in exactly the typed
+                // tones: frequent words one tone away must not push those out
+                // (閑適 behind 閒事, 顯示, 賢士, 閒適).
+                var extra: usize = 0;
+                for (words, 0..) |w, i| {
+                    if (length > 1 and i >= 4) {
+                        if (!w.as_typed or extra == 4) continue;
+                        extra += 1;
+                    }
+                    try out.append(a, .{ .text = w.text, .span = span, .score = w.score });
+                }
             }
         }
         if (length == 1) break;
@@ -2980,6 +2990,65 @@ test "session retains engine and frees refresh and selection allocations" {
     _ = try session.handle(.{ .kind = .backspace, .timestamp = 1002 });
     _ = try session.commit();
     try std.testing.expectEqualStrings("", (try session.view()).preedit);
+}
+
+test "a typo inside a toneless run stays converted when a key ends the run" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const dec = try Lexicon.create(a, &.{"ㄐㄧㄣ\t今\t-4\nㄖㄢˊ\t然\t-4\nㄊㄧㄢ\t天\t-4\nㄑㄧˋ\t氣\t-4\nㄏㄣˇ\t很\t-4\nㄏㄠˇ\t好\t-4\nㄋㄧˇ\t你\t-4\nㄐㄧㄣ-ㄊㄧㄢ\t今天\t-3\nㄊㄧㄢ-ㄑㄧˋ\t天氣\t-3\n"}, "");
+    const engine = try Engine.create(a, threaded.io(), dec);
+    defer engine.release();
+    // wb0 (ㄊㄖㄢ) for wu0; each ending closes the run another way.
+    for ([_][]const u8{ "3", " ", "," }, [_][]const u8{ "", "", "，" }) |end, tail| {
+        const session = try Session.create(engine);
+        defer session.destroy();
+        for ("rupwb0wu0fucpcl") |key| {
+            const label = [_]u8{key};
+            _ = try session.handle(.{ .kind = .character, .label = &label, .text = &label, .timestamp = 1000 });
+        }
+        const before = try a.dupe(u8, (try session.view()).preedit);
+        defer a.free(before);
+        try std.testing.expect(std.mem.endsWith(u8, before, "天氣很好"));
+        _ = try session.handle(.{
+            .kind = if (end[0] == ' ') .space else .character,
+            .label = end,
+            .text = end,
+            .mods = if (end[0] == ',') mod_shift else 0,
+            .timestamp = 1001,
+        });
+        const want = try std.mem.concat(a, u8, &.{ before, tail });
+        defer a.free(want);
+        try std.testing.expectEqualStrings(want, (try session.view()).preedit);
+    }
+    // 注音文 stays raw.
+    const session = try Session.create(engine);
+    defer session.destroy();
+    for ("cccc3") |key| {
+        const label = [_]u8{key};
+        _ = try session.handle(.{ .kind = .character, .label = &label, .text = &label, .timestamp = 1000 });
+    }
+    try std.testing.expectEqualStrings("ㄏㄏㄏㄏˇ", (try session.view()).preedit);
+}
+
+test "words in the typed tones stay listed behind frequent words one tone away" {
+    const a = std.testing.allocator;
+    var threaded: Io.Threaded = .init_single_threaded;
+    const dec = try Lexicon.create(a, &.{"ㄒㄧㄢˇ\t顯\t-4\nㄒㄧㄢˊ\t閒\t-5\nㄕˋ\t是\t-3\nㄒㄧㄢˇ-ㄕˋ\t顯示\t-2\nㄒㄧㄢˋ-ㄕˋ\t現世\t-2.1\nㄒㄧㄢ-ㄕˋ\t先世\t-2.2\nㄒㄧㄢˊ-ㄕˋ\t閒事\t-2\nㄒㄧㄢˊ-ㄕˋ\t賢士\t-2.1\nㄒㄧㄢˊ-ㄕˋ\t閒適\t-2.2\nㄒㄧㄢˊ-ㄕˋ\t閑適\t-15\n"}, "");
+    const engine = try Engine.create(a, threaded.io(), dec);
+    defer engine.release();
+    const session = try Session.create(engine);
+    defer session.destroy();
+    for ("vu06g4") |key| {
+        const label = [_]u8{key};
+        _ = try session.handle(.{ .kind = .character, .label = &label, .text = &label, .timestamp = 1000 });
+    }
+    _ = try session.handle(.{ .kind = .left, .timestamp = 1001 });
+    const view = try session.view();
+    const at = for (view.candidates, 0..) |text, i| {
+        if (std.mem.eql(u8, text, "閑適")) break i;
+    } else return error.TestExpectedListed;
+    try session.pick(at);
+    try std.testing.expectEqualStrings("閑適", (try session.view()).preedit);
 }
 
 test "first page key opens a multi-page list without advancing it" {

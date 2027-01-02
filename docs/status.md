@@ -6,7 +6,7 @@ for working in the repository live in `AGENTS.md`; goals and milestones in
 [`project-outline.md`](project-outline.md); experiments and measurements in
 [`lab-notebook.md`](lab-notebook.md).
 
-Last reviewed: 2027-01-01 (latest stable release v0.8.0, 2026-12-30; preview v0.9.0-rc1, 2027-01-01).
+Last reviewed: 2027-01-02 (latest stable release v0.8.0, 2026-12-30; preview v0.9.0-rc2, 2027-01-02).
 
 ## Platforms
 
@@ -402,8 +402,12 @@ Last reviewed: 2027-01-01 (latest stable release v0.8.0, 2026-12-30; preview v0.
   first choice unchanged, 160 fewer / 1 more pick cases, unreachable
   -2.0 / -1.5 points dev / holdout, at +27 % per-key p95 on dev
   (`lab-notebook.md`, `tools/typo_reach.py`). Issue #143 (a tone repair
-  that cannot be picked back) is not reproduced yet: 400 wrong-tone words
-  all stay reachable; needs the reporter's keys. A typed tone key is
+  that cannot be picked back), 2027-01-02: words typed in exactly their own
+  tones stay in the cursor list behind frequent words one tone away
+  (unlisted 17 -> 4 of 6,400), and a toneless run with a typo no longer
+  turns back into Zhuyin when a tone, Space, punctuation or edit ends it
+  (177 -> 0 of 1,936 typo sentences). Open: a pick cannot move a syllable
+  boundary (說 for 是我). A typed tone key is
   stronger evidence than Space (2026-12-08): reading it as another tone
   costs 5.0 instead of 4.0, so ㄗˋㄩㄢˊ stays 字元 instead of 資源; 25
   fewer / 17 more pick cases, every loss an injected wrong tone

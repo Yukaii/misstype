@@ -4397,3 +4397,46 @@ and per-key views in 0 cases. With the setting on, the same traces differ in
 1,254 / 27 / 26 commits (word model) and 326 / 9 / 9 (no word model), as
 measured above. Zig test `commit revision off commits exactly the preview`
 covers the same thing on a synthetic lexicon.
+
+## 2027-01-02: a run that turned back into Zhuyin, and toned words missing from the cursor list (#143)
+
+Report: after a fuzzy tone correction the intended word sometimes cannot be
+picked back; separately, the whole composition sometimes turns into Zhuyin and
+never recovers.
+
+Cause 1, Zhuyin. A pending toneless run is split with repairs allowed, but
+once a tone, Space, punctuation or a caret ended it `repairComplete` accepted
+only splits whose earlier syllables all read as typed. One typo more than
+three keys from the end left no split, so the whole run became one unresolved
+syllable, and with an unresolved syllable the word cursor is off too:
+`rupwb0wu0fucpcl` showed 盡然天氣很好, and a further `3` showed
+ㄐㄧㄣㄊㄖㄢㄊㄧㄢㄑㄧㄏㄣㄏㄠˇ. Fix: when no split has a readable lead and
+live conversion converts the same keys (`livePendingCut`, so 注音文 such as
+ㄏㄏㄏㄏˇ stays raw), split it with repairs, the ending tone on the last
+syllable. With repair off nothing changes.
+
+Cause 2, toned words. The cursor list keeps four words per multi-syllable
+span, so four words, some one tone away, could push out a word typed in
+exactly its own tones (閑適 behind 閒事, 顯示, 賢士, 閒適). Fix: up to four
+more words per span that match every typed tone without repair
+(`WordOption.as_typed`), listed in score order. First choices do not change.
+
+Measured offline (ReleaseFast, word model on, no LLM):
+
+| | before | after |
+|---|---:|---:|
+| 1,936 sentences with a typo then a tone, punctuation, Space or edit: five or more Zhuyin left on screen | 177 | 0 |
+| 6,400 dictionary words typed fully toned, alone and mid-sentence: not listed anywhere | 17 | 4 |
+| `typing_eval.py`, 12,600 cases | | 33 need fewer picks, 0 more |
+| partial-tones persona: exact / unreachable | 83.7 / 9.7 % | 85.0 / 8.1 % |
+| per-key p50 / p99, typo sentences | 0.24 / 5.3 ms | 0.28 / 5.7 ms |
+
+English typed without a Shift tap is unchanged (738 of 780 probes). Goldens:
+`decode.tsv` identical; 599 `parity.tsv.gz` candidate records in 48
+noisy touch cases change (460 held raw Zhuyin before, 16 after; of 32 changed
+first choices 26 were raw); the four replay transcripts regenerated (raw runs convert, the
+cursor list grows, and sessions that pick by position then learn other words).
+
+Still open: a pick cannot change where syllables are divided (叔伯 shown as
+是吳博, 說 for 是我), and picking a word next to a syllable with no tone can
+re-divide that neighbour (14 of 9,561 random picks).

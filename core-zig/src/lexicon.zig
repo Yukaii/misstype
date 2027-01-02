@@ -109,7 +109,13 @@ pub const Option = struct {
     on_valid: bool = false,
 };
 
-pub const WordOption = struct { text: []const u8, score: f64 };
+pub const WordOption = struct {
+    text: []const u8,
+    score: f64,
+    /// Some reading of it needs no repair and matches every typed tone (only
+    /// set when the span has a typed tone).
+    as_typed: bool = false,
+};
 
 pub const beam_width = 16;
 /// Decode-time entries per node for multi-syllable input.
@@ -1585,20 +1591,24 @@ pub const Lexicon = struct {
     // MARK: - Word lists
 
     /// Distinct word options covering exactly `span` (best first; all for
-    /// one syllable, else 16).
+    /// one syllable, else 16 plus up to 8 more in the typed tones).
     pub fn segmentOptions(self: *const Lexicon, arena: Allocator, syllables: []const Syllable, span: Range, fuzzy: bool, tone_tolerance: bool) ![]WordOption {
         if (span.isEmpty() or span.len() > 8 or span.end > syllables.len) return &.{};
         const options = try arena.alloc([]Option, syllables.len);
         for (span.start..span.end) |i| options[i] = try self.alternatives(arena, syllables[i], fuzzy, tone_tolerance);
-        var found: std.StringArrayHashMapUnmanaged(f64) = .empty;
+        const toned = for (syllables[span.start..span.end]) |s| {
+            if (s.tone != null) break true;
+        } else false;
+        const Found = struct { score: f64, as_typed: bool };
+        var found: std.StringArrayHashMapUnmanaged(Found) = .empty;
         const Walker = struct {
             lexicon: *const Lexicon,
             arena: Allocator,
             options: []const []Option,
             span: Range,
-            found: *std.StringArrayHashMapUnmanaged(f64),
+            found: *std.StringArrayHashMapUnmanaged(Found),
 
-            fn walk(w: @This(), node: u32, index: usize, penalty: f64, valid_repair: bool) !void {
+            fn walk(w: @This(), node: u32, index: usize, penalty: f64, valid_repair: bool, as_typed: bool) !void {
                 if (index == w.span.end) {
                     const entries = w.lexicon.nodeEntries(node, false);
                     for (0..entries.len()) |i| {
@@ -1606,27 +1616,35 @@ pub const Lexicon = struct {
                         if (valid_repair and entry.is_user) continue;
                         const score = entry.score - penalty;
                         const slot = try w.found.getOrPut(w.arena, entry.text);
-                        if (slot.found_existing and slot.value_ptr.* >= score) continue;
-                        slot.value_ptr.* = score;
+                        if (!slot.found_existing) slot.value_ptr.* = .{ .score = score, .as_typed = as_typed };
+                        slot.value_ptr.score = @max(slot.value_ptr.score, score);
+                        slot.value_ptr.as_typed = slot.value_ptr.as_typed or as_typed;
                     }
                     return;
                 }
                 for (w.options[index]) |o| {
                     if (o.word_only and w.span.len() == 1) continue;
                     const next = w.lexicon.child(node, o.reading) orelse continue;
-                    try w.walk(next, index + 1, penalty + o.cost, valid_repair or o.on_valid);
+                    try w.walk(next, index + 1, penalty + o.cost, valid_repair or o.on_valid, as_typed and o.correction == 0);
                 }
             }
         };
-        try (Walker{ .lexicon = self, .arena = arena, .options = options, .span = span, .found = &found }).walk(0, span.start, 0, false);
+        try (Walker{ .lexicon = self, .arena = arena, .options = options, .span = span, .found = &found }).walk(0, span.start, 0, false, toned);
         const out = try arena.alloc(WordOption, found.count());
-        for (found.keys(), found.values(), out) |text, score, *o| o.* = .{ .text = text, .score = score };
+        for (found.keys(), found.values(), out) |text, hit, *o| o.* = .{ .text = text, .score = hit.score, .as_typed = hit.as_typed };
         std.mem.sort(WordOption, out, {}, struct {
             fn lt(_: void, a: WordOption, b: WordOption) bool {
                 return if (a.score == b.score) unicode.lessThan(a.text, b.text) else a.score > b.score;
             }
         }.lt);
-        return if (span.len() == 1) out else out[0..@min(out.len, 16)];
+        if (span.len() == 1) return out;
+        // Words in the typed tones stay reachable past the cut.
+        var kept: usize = @min(out.len, 16);
+        for (out[kept..]) |o| if (o.as_typed and kept < 24) {
+            out[kept] = o;
+            kept += 1;
+        };
+        return out[0..kept];
     }
 
     /// The toned readings (hyphen-joined trie path) under which `text` is a
@@ -1680,7 +1698,7 @@ pub const Lexicon = struct {
 
     /// Split an invalid tone-terminated run, or a valid one with an exact
     /// dictionary-backed apical-initial split.
-    fn repairComplete(self: *const Lexicon, arena: Allocator, syllable: Syllable, tone_tolerance: bool) ![]const []const Syllable {
+    fn repairComplete(self: *const Lexicon, arena: Allocator, syllable: Syllable, fuzzy: bool, tone_tolerance: bool) ![]const []const Syllable {
         var out: std.ArrayList([]const Syllable) = .empty;
         // Swift passes no toneTolerance here: the default (true) applies.
         if ((try self.alternatives(arena, syllable, false, true)).len > 0) {
@@ -1733,13 +1751,27 @@ pub const Lexicon = struct {
                 if (out.items.len >= cap) break :ranks;
             }
         }
+        var readable_lead = out.items.len > 0;
         if (out.items.len == 0) {
             if (keys.len <= max_syllable_keys) try out.append(arena, try one(arena, syllable));
             const max_tail: usize = @min(3, keys.len - 1);
             for (1..max_tail + 1) |tail_len| {
                 const leads = try self.segmentations(arena, keys[0 .. keys.len - tail_len], false, tone_tolerance);
                 if (leads.len == 0) continue;
+                readable_lead = true;
                 try out.append(arena, try concat(arena, leads[0], &.{.{ .keys = keys[keys.len - tail_len ..], .tone = syllable.tone }}));
+            }
+        }
+        // A toneless run with a typo further in has no clean lead at all.
+        // Live conversion already shows it repaired, so the key that ends it
+        // (tone, Space, punctuation, a caret) must not turn it back into
+        // Zhuyin: split it as the pending run was. `livePendingCut` keeps
+        // 注音文 raw.
+        if (fuzzy and !readable_lead and keys.len > 3 and try self.livePendingCut(arena, keys, true, tone_tolerance) == keys.len) {
+            for (try self.segmentations(arena, keys, true, tone_tolerance)) |split| {
+                const ended = try arena.dupe(Syllable, split);
+                ended[ended.len - 1].tone = syllable.tone;
+                try out.append(arena, ended);
             }
         }
         if (keep_atomic) {
@@ -2175,7 +2207,7 @@ pub const Lexicon = struct {
         try expanded_cost.append(arena, 0);
         const Next = struct { syllables: []const Syllable, cost: f64, order: usize };
         for (complete) |syllable| {
-            const options = try self.repairComplete(arena, syllable, tone_tolerance);
+            const options = try self.repairComplete(arena, syllable, opts.fuzzy, tone_tolerance);
             const chosen = if (options.len == 0) try arena.dupe([]const Syllable, &.{try one(arena, syllable)}) else options;
             const costs = try arena.alloc(f64, chosen.len);
             for (chosen, costs) |option, *c| c.* = try self.splitCost(arena, option, tone_tolerance);
@@ -4944,7 +4976,7 @@ test "unknown tone-terminated run keeps fallback tails without overflow" {
     defer lexicon.destroy();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const options = try lexicon.repairComplete(arena.allocator(), .{ .keys = "suqqq", .tone = '3' }, true);
+    const options = try lexicon.repairComplete(arena.allocator(), .{ .keys = "suqqq", .tone = '3' }, true, true);
     try testing.expect(options.len > 0);
     try testing.expectEqualStrings("qqq", options[options.len - 1][options[options.len - 1].len - 1].keys);
 }
